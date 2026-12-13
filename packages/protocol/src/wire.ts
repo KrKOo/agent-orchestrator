@@ -23,6 +23,13 @@ export type CatalogEntry = z.infer<typeof CatalogEntry>;
 export const ModelEntry = z.object({ id: z.string(), name: z.string() });
 export type ModelEntry = z.infer<typeof ModelEntry>;
 
+/**
+ * Sandbox backends a runner can host runs in (advertised in hello). Runs do not pick one: a flow's
+ * `sandbox.provider` is always "docker" (container sandbox), and placement goes through `runnerLabels`.
+ */
+export const SandboxProviderId = z.enum(["docker", "kubernetes"]);
+export type SandboxProviderId = z.infer<typeof SandboxProviderId>;
+
 export const RunnerCapabilities = z.object({
   labels: z.array(z.string()),
   /** Non-manager runs at once; manager runs (tasks) do not count against it (see `maxManagers`). */
@@ -36,7 +43,7 @@ export const RunnerCapabilities = z.object({
   harnesses: z.array(z.object({ id: z.string(), version: z.string() })),
   /** Optional on the wire (defaults empty) so pre-model runners still parse; runners advertise it in hello. */
   models: z.array(ModelEntry).default([]),
-  sandboxProviders: z.array(z.literal("docker")),
+  sandboxProviders: z.array(SandboxProviderId),
   acceptUntrusted: z.boolean(),
   skills: z.array(CatalogEntry),
   commands: z.array(CatalogEntry),

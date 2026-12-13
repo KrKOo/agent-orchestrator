@@ -37,6 +37,8 @@ function sh(cwd: string, ...argv: string[]): string {
 /** Same sandbox fake as job.test.ts: the ACP agent runs on the host (`bun fake-agent.ts`). */
 class FakeSandboxProvider implements SandboxProvider {
   readonly id = "docker" as const;
+  readonly sandboxHost = "host.docker.internal";
+  reap = async () => {};
   specs: CreateSandbox[] = [];
   argvs: string[][] = [];
   destroyed = 0;
@@ -174,6 +176,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: {},
+    sandbox: { provider: "docker" },
   };
 });
 
@@ -338,7 +341,7 @@ describe("manager loop", () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events } = managerDeps(sandboxes);
     deps.config = { ...config, ports: { ...config.ports, mcp: 7831 } };
-    deps.mcp = await startMcpServer(deps.config);
+    deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
     const rpcCalls: { method: string; params: unknown }[] = [];
     deps.rpc = async <T>(method: string, params: unknown) => {
       rpcCalls.push({ method, params });
@@ -364,7 +367,7 @@ describe("manager loop", () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events } = managerDeps(sandboxes);
     deps.config = { ...config, ports: { ...config.ports, mcp: 7832 } };
-    deps.mcp = await startMcpServer(deps.config);
+    deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
     const calls: { method: string; params: unknown }[] = [];
     deps.rpc = async <T>(method: string, params: unknown) => {
       calls.push({ method, params });

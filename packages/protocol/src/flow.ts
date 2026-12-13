@@ -165,6 +165,10 @@ export const NETWORK_PRESETS: Record<string, { label: string; domains: string[] 
 };
 
 export const SandboxSpec = z.object({
+  /**
+   * "docker" means "container sandbox": docker and kubernetes runners both accept it. Choose the runner
+   * (and with it the backend) through `runnerLabels`.
+   */
   provider: z.literal("docker").default("docker"),
   image: z.string().min(1).default("orch/sandbox-omp:latest"),
   network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }),

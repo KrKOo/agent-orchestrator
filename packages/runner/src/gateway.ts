@@ -2,6 +2,7 @@ import type { ModelEntry } from "@orch/protocol";
 import type { Subprocess } from "bun";
 import { z } from "zod";
 import type { RunnerConfig } from "./config";
+import { hostPort, hostUrl } from "./sandbox/files";
 
 export interface Gateway {
   /** Gateway bearer token: the only secret handed to sandboxes. */
@@ -170,36 +171,39 @@ function modelsFrom(body: unknown): ModelEntry[] | null {
 }
 
 /**
- * Starts `omp auth-broker serve` and `omp auth-gateway serve` on `hostBind`, waits for both to be healthy,
- * and reads the gateway bearer token. Throws `PortInUseError` when a configured port is taken.
+ * Starts `omp auth-broker serve` and `omp auth-gateway serve`, waits for both to be healthy, and reads the gateway
+ * bearer token. The gateway binds `hostBind`. The broker does too for docker; for kubernetes, where `hostBind` is
+ * pod-wide (0.0.0.0 or the pod IP), it stays on loopback: only the gateway in this pod talks to it.
+ * Throws `PortInUseError` when a configured port is taken.
  */
 export async function startGateway(cfg: RunnerConfig): Promise<Gateway> {
   const host = cfg.hostBind;
+  const brokerHost = cfg.sandbox.provider === "kubernetes" ? "127.0.0.1" : host;
   const { broker: brokerPort, gateway: gatewayPort } = cfg.ports;
-  for (const [key, port, label] of [
-    ["broker", brokerPort, "auth-broker"],
-    ["gateway", gatewayPort, "auth-gateway"],
+  for (const [key, bind, port, label] of [
+    ["broker", brokerHost, brokerPort, "auth-broker"],
+    ["gateway", host, gatewayPort, "auth-gateway"],
   ] as const) {
-    if (!(await portFree(host, port))) {
+    if (!(await portFree(bind, port))) {
       throw new PortInUseError(`Port ${port} in use (${label}); set ports.${key} in runner.json`);
     }
   }
 
-  const brokerUrl = `http://${host}:${brokerPort}`;
-  const gatewayUrl = `http://${host}:${gatewayPort}`;
+  const brokerUrl = hostUrl(brokerHost, brokerPort);
+  const gatewayUrl = hostUrl(host, gatewayPort);
   const baseEnv: Record<string, string | undefined> = { ...process.env };
   delete baseEnv.OMP_AUTH_BROKER_URL;
   const gatewayEnv = { ...baseEnv, OMP_AUTH_BROKER_URL: brokerUrl };
 
   const broker = new Supervised(
     "auth-broker",
-    [OMP, "auth-broker", "serve", `--bind=${host}:${brokerPort}`],
+    [OMP, "auth-broker", "serve", `--bind=${hostPort(brokerHost, brokerPort)}`],
     baseEnv,
     `${brokerUrl}/v1/healthz`,
   );
   const gateway = new Supervised(
     "auth-gateway",
-    [OMP, "auth-gateway", "serve", `--bind=${host}:${gatewayPort}`],
+    [OMP, "auth-gateway", "serve", `--bind=${hostPort(host, gatewayPort)}`],
     gatewayEnv,
     `${gatewayUrl}/healthz`,
   );

@@ -1,0 +1,117 @@
+# Kubernetes sandbox provider
+
+A runner with `"sandbox": {"provider": "kubernetes"}` runs inside a cluster and starts each run's sandbox as pods
+in its own namespace instead of Docker containers. Flows don't change: `sandbox.provider` stays `"docker"` (it means
+"container sandbox"), and `runnerLabels` decide which runner, and so which backend, takes a run.
+
+Example config: [`runner.kubernetes.example.json`](runner.kubernetes.example.json).
+
+## What a run creates
+
+All objects are labelled `orch.runner=<runnerId>`, `orch.run=<runId>`, `orch.role=sandbox|egress`,
+`app.kubernetes.io/managed-by=orch-runner`. `<r>` is the lowercased run id and `<t>` a short hash of the runner id, so
+an unpinned retry on another runner cannot collide with a live attempt. Pod selectors also include `orch.runner`.
+
+| Object | Name | Purpose |
+|---|---|---|
+| NetworkPolicy | `orch-run-<r>-<t>` | Sandbox pod: no ingress; egress only to its egress pod on TCP 3128 (no DNS). |
+| NetworkPolicy | `orch-egress-<r>-<t>` | Egress pod: ingress from its sandbox on 3128; egress to the runner's MCP and gateway ports (`sandboxHost`), DNS, and in `allowlist`/`open` mode 80/443 anywhere except link-local (`169.254.0.0/16`, `fe80::/10`). |
+| Secret | `orch-egress-<r>-<t>` | squid.conf, mounted at `/etc/squid/orch.conf`. |
+| Pod + Service | `orch-egress-<r>-<t>` | squid (`orch/egress`); the sandbox's proxy URL holds the Service's ClusterIP. |
+| Secret | `orch-run-<r>-<t>` | The run env (the gateway bearer), loaded with `envFrom`; never in kubectl argv or the Pod spec. |
+| Pod | `orch-run-<r>-<t>` | The sandbox: `sleep infinity` under the image entrypoint, runner uid/gid, restricted pod security. |
+
+The policies are created first, so no pod of a run ever runs unpoliced. Squid still enforces the domain allowlist and
+the runner ports; the policies bound what squid can reach at all. The run's objects are deleted when the sandbox is
+destroyed, and every object with the runner's label is deleted when the runner starts.
+
+Sandbox mounts are subPaths of the runner's data PVC (`dataClaim`): worktrees, PR checkouts, run sessions/context/
+config, `allowedRoots` repos and skill dirs. A mount whose source is outside `dataDir` fails the run, except the
+optional omp user dirs (`~/.omp/agent/{agents,skills}`), which are skipped with a line in the run log.
+
+## Runner pod
+
+- `kubectl` ≥ 1.30 on `PATH`, against an API server ≥ 1.30 (exec over WebSocket forwards stdin EOF).
+- The service-account token is mounted (kubectl uses it; the namespace defaults to the service account's).
+- `POD_IP` and `NODE_NAME` from the downward API (`status.podIP`, `spec.nodeName`). `POD_IP` is the default
+  `sandboxHost`; `NODE_NAME` pins sandbox pods to the runner's node. Without `NODE_NAME` the runner warns at
+  startup and does not pin, so `dataClaim` must be ReadWriteMany.
+- The PVC root is mounted at `dataDir`.
+- `HOME` under `dataDir` (e.g. `/data/home`), so `omp login` state and `~/.omp/agent/{agents,skills}` land on the
+  PVC. Otherwise those optional mounts are skipped with a run-log warning.
+- The run's `$HOME` is `runs/<runId>/home-<runnerId>` on the data PVC (created fresh per attempt by the runner);
+  `/tmp` is an in-memory emptyDir. Sessions (`runs/<runId>/sessions`) stay on the PVC for retries.
+- A non-root uid: sandboxes run as the runner's uid/gid (no `fsGroup`, so kubelet never chowns the PVC). The runner
+  refuses to start as root.
+- `hostBind` `0.0.0.0` or the pod IP; a loopback `hostBind` is a config error (egress pods could not connect). The
+  auth-broker stays on `127.0.0.1`.
+- `runnerId` must be a valid label value (≤ 63 characters). `dockerRuntime` is rejected; use
+  `sandbox.kubernetes.runtimeClassName`.
+
+```yaml
+env:
+  - name: POD_IP
+    valueFrom: { fieldRef: { fieldPath: status.podIP } }
+  - name: NODE_NAME
+    valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+  - name: HOME
+    value: /data/home
+volumeMounts:
+  - { name: data, mountPath: /data }
+```
+
+## Paths
+
+`allowedRoots` and `skillDirs` must be under `dataDir`; entries outside it are dropped at startup with a warning.
+`commandDirs` are unrestricted: commands are read on the runner, never mounted.
+
+## `sandbox.kubernetes` fields
+
+| Field | Default | |
+|---|---|---|
+| `namespace` | service-account namespace | Where run objects are created. |
+| `dataClaim` | `orch-runner-data` | PVC mounted at `dataDir` in the runner pod. |
+| `sandboxHost` | `POD_IP` | IP or DNS name egress pods reach the runner on. |
+| `runtimeClassName` | none | Sandbox pod only (e.g. gVisor). |
+| `imagePullSecrets` | `[]` | Both pods. |
+| `egressImage` | `orch/egress:latest` | |
+| `nodeSelector`, `tolerations` | `{}`, `[]` | Both pods. |
+
+`sandboxHost` must be the runner pod's IP or a name that resolves to pod IPs (a headless Service). Loopback,
+unspecified addresses and `localhost` are rejected. It is resolved when a sandbox is created and written into the
+egress policy as `/32` (`/128`) ipBlocks. A ClusterIP Service name
+does not work: policies apply after DNAT, so traffic to the Service IP never matches the pod-IP ipBlock.
+
+## Cluster requirements
+
+- **A CNI that enforces NetworkPolicy** (Calico, Cilium, …). Without one the policies are accepted and ignored, and
+  sandboxes are not isolated; the runner cannot detect this.
+- The data PVC: ReadWriteOnce with node pinning (`NODE_NAME`), or ReadWriteMany without. ReadWriteOncePod does not
+  work: sandbox pods mount the same claim as the runner pod.
+- `egressImage` and every flow's `sandbox.image` must be pullable from the cluster (`imagePullSecrets`).
+- Docker's `--pids-limit 1024` has no per-pod field: set the kubelet's `podPidsLimit`.
+- The egress pod has a TCP readiness probe: the CNI must let the kubelet reach pods despite their NetworkPolicies
+  (the default in Calico and Cilium).
+- Upgrade the server before connecting kubernetes runners: an older server drops a hello advertising `kubernetes`.
+
+## RBAC
+
+A namespaced Role bound to the runner's service account:
+
+| apiGroup | resource | verbs | provider call |
+|---|---|---|---|
+| `""` | pods | create, delete, get, list | `create` (stdin), `delete -l … --wait`, `get pod` |
+| `""` | pods/exec | create, get | `kubectl exec` |
+| `""` | pods/log | get | failure diagnostics |
+| `""` | services | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
+| `""` | secrets | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
+| `networking.k8s.io` | networkpolicies | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
+
+Selector delete needs `list` and `delete`; `kubectl delete --wait` polls each object with `get`. It does not issue
+`deletecollection` or require `watch` (verified against a fake API server with kubectl v1.31.9). `pods/exec` needs
+`create`, plus `get` on API server versions where WebSocket exec authorizes as `get`. No other resource is accessed.
+
+## Hardening
+
+Restrict ingress to the runner pod to egress pods (`orch.role=egress`, `app.kubernetes.io/managed-by=orch-runner`)
+on the MCP and gateway ports. Each run's MCP endpoint and the gateway also require their bearer secrets.

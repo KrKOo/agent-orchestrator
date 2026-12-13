@@ -63,6 +63,7 @@ import { ManagerInbox, MANAGER_IDLE_MS, runManagerLoop } from "./manager-loop";
 import { HarnessModelState, sameModels } from "./model-switch";
 import { OmpJsonTranslator } from "./omp-json";
 import { TRUNCATED_MARK } from "./outbox";
+import { hostUrl } from "./sandbox/files";
 import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
@@ -74,7 +75,7 @@ export interface JobDeps {
   library: Library;
   gateway: Gateway;
   mcp: McpOutputServer;
-  /** DockerSandboxProvider in prod, FakeSandbox in tests. */
+  /** DockerSandboxProvider or KubernetesSandboxProvider in prod, FakeSandbox in tests. */
   sandboxes: SandboxProvider;
   /** Outbox for seq continuation on resume (`seed`); emits go through `emit`. */
   seedOutbox(runId: string, seqFrom: number): void;
@@ -1247,7 +1248,7 @@ export async function runJob(
         deps.gateway.listGatewayModels(modelFallback),
       ]);
       // A copy: switches append the models they wrote (`keepRoutable`).
-      gatewayModels = { url: `http://host.docker.internal:${deps.config.ports.gateway}`, providers, models: [...gwModels] };
+      gatewayModels = { url: hostUrl(deps.sandboxes.sandboxHost, deps.config.ports.gateway), providers, models: [...gwModels] };
       const skillMounts: Mount[] = [];
       for (const step of def.steps) {
         if (step.kind !== "skill") continue;
@@ -1268,6 +1269,7 @@ export async function runJob(
         network: def.sandbox.network,
         cpus: def.sandbox.cpus,
         memoryMb: def.sandbox.memoryMb,
+        log: (text) => emit({ type: "sandbox.log", payload: { stream: "stderr", text: `${text}\n` } }),
       });
       models.state.filesWritten(initialModels);
       keepRoutable(initialModels);

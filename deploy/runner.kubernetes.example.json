@@ -1,0 +1,23 @@
+{
+  "serverUrl": "wss://orch.example.com/runner/ws",
+  "token": "<token from: runner-token create --name k8s --labels k8s>",
+  "runnerId": "<runnerId printed by runner-token create>",
+  "labels": ["k8s"],
+  "maxConcurrentJobs": 4,
+  "maxManagers": 1,
+  "acceptUntrusted": true,
+  "dataDir": "/data",
+  "allowedRoots": ["/data/repos"],
+  "skillDirs": ["/data/home/.omp/agent/skills", "/data/home/.claude/skills"],
+  "hostBind": "0.0.0.0",
+  "sandbox": {
+    "provider": "kubernetes",
+    "kubernetes": {
+      "dataClaim": "orch-runner-data",
+      "imagePullSecrets": ["regcred"],
+      "egressImage": "registry.example.com/orch/egress:latest",
+      "nodeSelector": {},
+      "tolerations": []
+    }
+  }
+}

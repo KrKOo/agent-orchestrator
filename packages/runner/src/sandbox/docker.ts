@@ -1,7 +1,8 @@
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
-import { dirname, join, normalize } from "node:path";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
+import { HOME_HINT, waitFor, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
 
 export const EGRESS_IMAGE = "orch/egress:latest";
@@ -35,38 +36,44 @@ function assertMountPath(p: string): void {
   if (/[,"\n]/.test(p) || !p.startsWith("/")) throw new Error(`Unsupported mount path: ${p}`);
 }
 
-/**
- * Writes `files` under `configDir` (the sandbox's `/orch/config`). Each file goes to a temp name beside its target
- * and is renamed over it: the dir is bind-mounted, so a process in the sandbox opening the file mid-update reads
- * either version, never a truncated one.
- */
-async function writeConfigFiles(configDir: string, files: SandboxFile[]): Promise<void> {
-  await mkdir(configDir, { recursive: true });
-  for (const file of files) {
-    const target = normalize(join(configDir, file.path));
-    if (!target.startsWith(`${configDir}/`)) throw new Error(`Sandbox file escapes config dir: ${file.path}`);
-    await mkdir(dirname(target), { recursive: true });
-    const tmp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    await writeFile(tmp, file.content);
-    await chmod(tmp, 0o644);
-    await rename(tmp, target);
-  }
-}
-
-/** Polls `check` until it returns true or the timeout elapses. */
-async function waitFor(what: string, check: () => Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + READY_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await Bun.sleep(200);
-  }
-  throw new Error(`Timed out waiting for ${what}`);
-}
-
 export class DockerSandboxProvider implements SandboxProvider {
   readonly id = "docker" as const;
+  /** Mapped to the docker host (`--add-host host-gateway`) in the egress container. */
+  readonly sandboxHost = "host.docker.internal";
 
   constructor(private readonly config: RunnerConfig) {}
+
+  /** Removes containers, networks and home volumes left behind by a previous runner process. */
+  async reap(): Promise<void> {
+    const label = `label=orch.runner=${this.config.runnerId}`;
+    try {
+      const containers = await docker(["ps", "-aq", "--filter", label]);
+      if (containers.code !== 0) {
+        console.warn(`[main] docker unavailable, skipping cleanup: ${containers.stderr.trim()}`);
+        return;
+      }
+      const ids = containers.stdout.split("\n").filter(Boolean);
+      if (ids.length) {
+        console.log(`[main] removing ${ids.length} leftover container(s)`);
+        await docker(["rm", "-f", ...ids]);
+      }
+      const networks = await docker(["network", "ls", "-q", "--filter", label]);
+      const netIds = networks.stdout.split("\n").filter(Boolean);
+      if (netIds.length) {
+        console.log(`[main] removing ${netIds.length} leftover network(s)`);
+        await docker(["network", "rm", ...netIds]);
+      }
+      // Volumes last: they cannot be removed while a container still uses them.
+      const volumes = await docker(["volume", "ls", "-q", "--filter", label]);
+      const volNames = volumes.stdout.split("\n").filter(Boolean);
+      if (volNames.length) {
+        console.log(`[main] removing ${volNames.length} leftover volume(s)`);
+        await docker(["volume", "rm", ...volNames]);
+      }
+    } catch (err) {
+      console.warn(`[main] docker unavailable, skipping cleanup: ${(err as Error).message}`);
+    }
+  }
 
   async create(spec: CreateSandbox): Promise<Sandbox> {
     const { runId } = spec;
@@ -90,11 +97,11 @@ export class DockerSandboxProvider implements SandboxProvider {
       // Egress proxy: default bridge for the way out, plus the run's internal network.
       await mkdir(runDir, { recursive: true });
       const squidConf = join(runDir, "squid.conf");
-      await writeFile(squidConf, renderSquidConf(spec.network, this.config.ports));
+      await writeFile(squidConf, renderSquidConf(spec.network, this.config.ports, this.sandboxHost));
       await chmod(squidConf, 0o644);
       await dockerOk([
         "run", "-d", "--name", names.egress, ...labels,
-        "--add-host", "host.docker.internal:host-gateway",
+        "--add-host", `${this.sandboxHost}:host-gateway`,
         // host-gateway also maps to an IPv6 address (Docker Desktop) that squid prefers and that cannot reach
         // services bound to 127.0.0.1; IPv4-only egress keeps squid on the IPv4 route.
         "--sysctl", "net.ipv6.conf.all.disable_ipv6=1",
@@ -145,28 +152,32 @@ export class DockerSandboxProvider implements SandboxProvider {
         env,
       );
 
-      await waitFor(`egress proxy ${names.egress}`, async () => {
-        const logs = await docker(["logs", names.egress]);
-        if (/FATAL|Bungled/.test(logs.stderr)) throw new Error(`Egress proxy failed: ${logs.stderr.trim().slice(-500)}`);
-        return logs.stderr.includes("Accepting HTTP Socket connections");
-      });
+      await waitFor(
+        `egress proxy ${names.egress}`,
+        async () => {
+          const logs = await docker(["logs", names.egress]);
+          if (/FATAL|Bungled/.test(logs.stderr)) throw new Error(`Egress proxy failed: ${logs.stderr.trim().slice(-500)}`);
+          return logs.stderr.includes("Accepting HTTP Socket connections");
+        },
+        READY_TIMEOUT_MS,
+      );
       // The image entrypoint prepares $HOME, then execs the CMD; wait until PID 1 is `sleep`. A container that
       // exits instead fails the run right away, with the entrypoint's output.
-      await waitFor(`sandbox ${names.run}`, async () => {
-        const res = await docker(["exec", names.run, "cat", "/proc/1/cmdline"]);
-        if (res.code === 0) return res.stdout.startsWith("sleep\0");
-        const state = await docker(["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", names.run]);
-        const [status, exitCode] = state.stdout.trim().split(" ");
-        if (status !== "exited" && status !== "dead") return false;
-        const logs = await docker(["logs", "--tail", "20", names.run]);
-        const output = `${logs.stdout}${logs.stderr}`.trim();
-        // The home volume copies the image's /home/agent; without one it is root-owned and the host uid can't write.
-        throw new Error(
-          `Sandbox exited with code ${exitCode} before it was ready${output ? `: ${output.slice(-1000)}` : ""}. ` +
-            "If $HOME was not writable: the image needs a /home/agent writable by any uid; rebuild " +
-            "orch/sandbox-omp (`bun run images`) or build custom images FROM it.",
-        );
-      });
+      await waitFor(
+        `sandbox ${names.run}`,
+        async () => {
+          const res = await docker(["exec", names.run, "cat", "/proc/1/cmdline"]);
+          if (res.code === 0) return res.stdout.startsWith("sleep\0");
+          const state = await docker(["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", names.run]);
+          const [status, exitCode] = state.stdout.trim().split(" ");
+          if (status !== "exited" && status !== "dead") return false;
+          const logs = await docker(["logs", "--tail", "20", names.run]);
+          const output = `${logs.stdout}${logs.stderr}`.trim();
+          // The home volume copies the image's /home/agent; without one it is root-owned and the host uid can't write.
+          throw new Error(`Sandbox exited with code ${exitCode} before it was ready${output ? `: ${output.slice(-1000)}` : ""}. ${HOME_HINT}`);
+        },
+        READY_TIMEOUT_MS,
+      );
       return sandbox;
     } catch (err) {
       await sandbox.destroy();
