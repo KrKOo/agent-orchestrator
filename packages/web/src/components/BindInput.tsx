@@ -63,14 +63,15 @@ function renameInputBindings(def: FlowDefinition, from: string, to: string | und
     }
     return Object.keys(next).length ? next : undefined;
   };
-  return {
-    ...def,
-    bindings: remap(def.bindings),
-    steps: def.steps.map((s) => {
-      const bindings = remap(s.bindings);
-      return bindings === s.bindings ? s : { ...s, bindings };
-    }),
-  };
+  const bindings = remap(def.bindings);
+  let changed = bindings !== def.bindings;
+  const steps = def.steps.map((s) => {
+    const stepBindings = remap(s.bindings);
+    if (stepBindings === s.bindings) return s;
+    changed = true;
+    return { ...s, bindings: stepBindings };
+  });
+  return changed ? { ...def, bindings, steps } : def;
 }
 
 /**
