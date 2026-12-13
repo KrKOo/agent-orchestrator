@@ -1,0 +1,44 @@
+# Site overlay: copy this directory (e.g. overlays/<site>), edit gitea.env and the patches, then
+#   kubectl apply -k deploy/gitea/kubernetes/overlays/<site>
+# Never list a Secret here: gitea-secrets is created out of band (../../README.md, "Install").
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: gitea
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+configMapGenerator:
+  - name: gitea-env
+    behavior: merge
+    envs:
+      - gitea.env
+
+# The public host is set once, as GITEA__server__DOMAIN in gitea.env, and copied into the Ingress.
+replacements:
+  - source:
+      kind: ConfigMap
+      name: gitea-env
+      fieldPath: data.GITEA__server__DOMAIN
+    targets:
+      - select:
+          kind: Ingress
+          name: gitea
+        fieldPaths:
+          - spec.rules.0.host
+          - spec.tls.0.hosts.0
+
+patches:
+  - path: ingress-patch.yaml
+  - path: pvc-patch.yaml
+  - path: service-ssh-patch.yaml
+    target:
+      kind: Service
+      name: gitea-ssh
+
+# Override the pinned tag here instead of editing the base (keep the -rootless suffix; README.md, "Upgrades").
+# images:
+#   - name: docker.gitea.com/gitea
+#     newTag: 1.24.5-rootless

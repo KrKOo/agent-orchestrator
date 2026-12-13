@@ -6,7 +6,7 @@ Runs multi-step AI-agent **flows** (prompt → skill → command → slash comma
 - `packages/server` — Hono API, SQLite (drizzle), scheduler, runner/browser WebSockets, GitHub (PAT or App: login, webhooks, Checks, reviews).
 - `packages/runner` — connects out to the server, supervises `omp auth-broker`/`auth-gateway`, runs jobs: workspace (git worktree or PR checkout), Docker sandbox + squid egress proxy, `omp acp` over ACP, MCP output server, subagent transcript tail.
 - `packages/web` — React UI (flow editor, run view, runners).
-- `docker/` — sandbox (`orch/sandbox-omp`) and egress (`orch/egress`) images. `deploy/` — server image, compose + Caddy, runner systemd unit, example configs.
+- `docker/` — sandbox (`orch/sandbox-omp`) and egress (`orch/egress`) images. `deploy/` — server image, compose + Caddy, runner systemd unit, example configs, `gitea/` (shared Gitea).
 
 ## Local setup (M1)
 
@@ -125,6 +125,8 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 ## Public control plane (M2)
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
+
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Kustomize manifests in `deploy/gitea/kubernetes/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
 Delete a runner from its card on the Runners page (`DELETE /api/runners/:id`): its token is revoked, a connected runner is
 disconnected, and the runs it holds are cancelled on the runner and marked `failed` (`runner_deleted`; queued retries pinned

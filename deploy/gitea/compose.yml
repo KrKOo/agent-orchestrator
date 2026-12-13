@@ -1,0 +1,94 @@
+# Shared Gitea: artifact store and workspace for repos without upstream write access.
+# Separate compose project (`orch-gitea`), independent of deploy/compose.yml (`orch`).
+#
+#   cp deploy/gitea/.env.example deploy/gitea/.env   # then edit
+#   docker compose -f deploy/gitea/compose.yml up -d                 # Gitea only, HTTP on loopback
+#   docker compose -f deploy/gitea/compose.yml --profile tls up -d   # + Caddy TLS (dedicated host only)
+#
+# Before the first start, generate SECRET_KEY into the config volume (see README.md, "Startup").
+# Gitea refuses to start while /etc/gitea/secret_key is missing.
+
+name: orch-gitea
+
+services:
+  gitea:
+    # Pinned: bump deliberately (README.md, "Upgrades"); Gitea migrates the DB on start and cannot downgrade.
+    # Rootless: runs as an unprivileged uid with no s6/root; the built-in SSH server listens on 2222.
+    image: docker.gitea.com/gitea:1.24.5-rootless
+    # Keep 1000:1000 with the default named volumes (they take the image's 1000:1000 ownership); any other
+    # uid/gid needs bind mounts owned by it (README.md, "Startup").
+    user: "${GITEA_UID:-1000}:${GITEA_GID:-1000}"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Only unprivileged ports are bound, so no capability is needed.
+    cap_drop:
+      - ALL
+    environment:
+      GITEA__server__DOMAIN: ${GITEA_DOMAIN:?set GITEA_DOMAIN in deploy/gitea/.env}
+      GITEA__server__ROOT_URL: ${GITEA_ROOT_URL:?set GITEA_ROOT_URL in deploy/gitea/.env}
+      GITEA__server__HTTP_PORT: "3000"
+      GITEA__server__START_SSH_SERVER: "true"
+      GITEA__server__SSH_DOMAIN: ${GITEA_DOMAIN}
+      # Port shown in clone URLs (the published host port); the server itself listens on 2222.
+      GITEA__server__SSH_PORT: ${GITEA_SSH_PORT:-2222}
+      GITEA__server__SSH_LISTEN_PORT: "2222"
+      GITEA__server__LFS_START_SERVER: "true"
+      GITEA__database__DB_TYPE: sqlite3
+      # Without a key Gitea falls back to a well-known built-in SECRET_KEY; read a generated one instead.
+      # The file lives on the config volume, so it is backed up and restored with app.ini.
+      GITEA__security__SECRET_KEY_URI: file:/etc/gitea/secret_key
+      # No web installer: otherwise the first visitor configures the instance and becomes admin.
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__service__SHOW_REGISTRATION_BUTTON: "false"
+      GITEA__service__REQUIRE_SIGNIN_VIEW: "true"
+      GITEA__openid__ENABLE_OPENID_SIGNIN: "false"
+      GITEA__openid__ENABLE_OPENID_SIGNUP: "false"
+      GITEA__repository__DEFAULT_PRIVATE: private
+      # Smaller attack surface: no CI runners, no outbound mail.
+      GITEA__actions__ENABLED: "false"
+      GITEA__mailer__ENABLED: "false"
+      # Path inside the container; keep it under /var/lib/gitea so it is on the data volume.
+      GITEA__lfs__PATH: ${GITEA_LFS_PATH:-/var/lib/gitea/data/lfs}
+    volumes:
+      # Named volumes by default; set the variable to an absolute path (or ./path) for a bind mount
+      # owned by GITEA_UID:GITEA_GID.
+      - ${GITEA_DATA_PATH:-gitea-data}:/var/lib/gitea
+      - ${GITEA_CONFIG_PATH:-gitea-config}:/etc/gitea
+    ports:
+      # Loopback by default: TLS comes from a reverse proxy (the `tls` profile or the orch Caddy).
+      - "${GITEA_HTTP_BIND:-127.0.0.1}:${GITEA_HTTP_PORT:-3000}:3000"
+      - "${GITEA_SSH_BIND:-0.0.0.0}:${GITEA_SSH_PORT:-2222}:2222"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Opt-in TLS proxy for a dedicated Gitea host. Never enable it next to deploy/compose.yml:
+  # only one Caddy can own host ports 80/443 (README.md, "Same host as the orch control plane").
+  caddy:
+    profiles: [tls]
+    image: caddy:2.10.0
+    restart: unless-stopped
+    depends_on:
+      gitea:
+        condition: service_healthy
+    environment:
+      GITEA_DOMAIN: ${GITEA_DOMAIN:?set GITEA_DOMAIN in deploy/gitea/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  gitea-data:
+  gitea-config:
+  caddy-data:
+  caddy-config:

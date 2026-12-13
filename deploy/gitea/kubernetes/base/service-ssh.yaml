@@ -1,0 +1,13 @@
+# Git over SSH. ClusterIP here; the overlay exposes it (LoadBalancer or NodePort), since an Ingress carries HTTP only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea-ssh
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/component: server
+  ports:
+    - name: ssh
+      port: 2222
+      targetPort: ssh
