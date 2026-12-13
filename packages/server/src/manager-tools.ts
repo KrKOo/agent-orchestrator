@@ -127,11 +127,13 @@ function repoForPath(task: TaskRecord, path: string): TaskRecord["settings"]["re
 
 /**
  * Flows the manager may see (`list_flows`, `get_flow`): its own and user flows (not other tasks'), whose
- * `local_path` workspace lies in a task repo; PR-checkout flows have no host path.
+ * `local_path` workspace lies in a task repo; PR-checkout flows have no host path. `github_repo` flows are hidden:
+ * task runs work in the task's local repositories.
  */
 function flowInScope(task: TaskRecord, flow: typeof flows.$inferSelect): boolean {
   if (flow.taskId !== null && flow.taskId !== task.id) return false;
   const ws = flow.definition.workspace;
+  if (ws.kind === "github_repo") return false;
   return ws.kind !== "local_path" || repoForPath(task, ws.path) !== null;
 }
 
@@ -163,6 +165,7 @@ function runText(run: RunRecord, text: string): string {
  * review, outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed.
  */
 function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRecord["settings"]["repos"][number] | null {
+  if (def.workspace.kind === "github_repo") throw new ManagerToolError("task runs use the task's local repositories");
   if (def.workspace.kind !== "local_path") return null;
   const repo = repoForPath(task, def.workspace.path);
   if (repo === null) throw new ManagerToolError(`workspace ${def.workspace.path} is not inside a task repository`);

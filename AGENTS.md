@@ -8,7 +8,7 @@ Glossary:
 - **flow**: versioned pipeline definition (zod `FlowDefinition`).
 - **run**: one execution of a flow; it has one `run_steps` row per step.
 - **runner**: worker host that executes runs.
-- **workspace**: git worktree (`local_path`) or PR checkout (`github_checkout`).
+- **workspace**: where a run works: a git worktree or direct mount of a host path (`local_path`), a PR checkout (`github_checkout`), or a GitHub repo prepared in the runner data dir (`github_repo`).
 - **intervention**: step that pauses the run (`awaiting_input`) for human chat; optionally offers choices; the pick is `structured.choice`.
 - **loop**: step (`kind: "loop"`) that jumps back to an earlier step `to`, repeating the body up to `maxIterations` (stop: fixed count, a body value, or ask).
 - **condition**: step (`kind: "condition"`, "If…") that compares a template path (`ref`) and runs its then-block (through `thenEnd`) or its optional else-block (through `elseEnd`); the other branch is `skipped`.
@@ -37,12 +37,12 @@ flowchart LR
 - **Run lifecycle**:
   1. Flow stored in `flows` (JSON `definition`).
   2. `createRun.ts:insertRun` creates the run and its pending `runSteps`. Its `runs.definition` is the materialized copy (`materializeFlow`: input values written into bound fields, bindings removed, revalidated), so scheduler, runner and retry only see final values.
-  3. `scheduler.ts` (`kick()` every 5s + on demand) assigns queued runs, oldest first, to the least-loaded eligible runner. Eligibility checks: labels, `maxConcurrentJobs` (manager runs count against `maxManagers` instead, so a manager never blocks its own children), `maxConcurrentPerRepo`, trust, and `allowedRoots` containment.
+  3. `scheduler.ts` (`kick()` every 5s + on demand) assigns queued runs, oldest first, to the least-loaded eligible runner. Eligibility checks: labels, `maxConcurrentJobs` (manager runs count against `maxManagers` instead, so a manager never blocks its own children), `maxConcurrentPerRepo`, trust, and `allowedRoots` containment (`local_path` only; a `github_repo` lives in the runner's own `dataDir`).
   4. The runner streams `job.events`.
   5. `RunService.ingest` (`runs.ts`) persists into `run_events` and projects into `runs`/`run_steps`/`findings`.
   6. `Hub` (`hub.ts`) fans out to browser subscribers.
   - `runs.definition` is the run's own copy of the flow; `PUT /api/runs/:id/models` rewrites its `harness` models even while the run is live. For a live run the holding runner switches first (`job.setModels`); its `run.models` event is projected into `runs.definition` too, so the stored models follow the runner even when the API call timed out.
-- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 9`):
+- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 10`):
   - Handshake: `hello` → `welcome {lastAckedSeq}` → runner replays its outbox → `replayed`. The server assigns no jobs before `replayed` (`hub.setReplayed`). On `welcome` the runner reconciles (`JobManager.reconcileHeld`): runs listed that it has no job for (it restarted) are reported as `job.rejected` `runner_restarted`, so they end with a `run.status` event instead of staying live; local jobs the server no longer lists (it ended them) are silenced and aborted, freeing their slot.
   - Events are at-least-once, deduped by `(runId, seq)`, and acked via `job.ack`.
   - The runner re-sends `hello` when capabilities change (skills/commands rescan, gateway models).
@@ -59,12 +59,14 @@ flowchart LR
   - Re-validates trust runner-side (`rejectReason`), then loops over steps with a `TemplateContext` (`{{inputs.x}}`, `{{steps.<id>.output}}` via `renderTemplate`).
   - Agent steps run `omp acp` over ACP (`acp-session.ts`). Output and findings come back through the per-run MCP server (`mcp-output.ts`, `/mcp/<runId>`, bearer secret).
   - Model switches (`model-switch.ts` `HarnessModelState`, `applyModels` in `job.ts`): config files are rewritten at once, the main model switches live via `session/set_config_option`; other roles restart `omp acp` before the next agent turn and `session/load` the same session (omp 18.22.2 only finds it after `prepareLoadArgv` links it into its default session dir).
+  - `github_repo` runs (`workspace.ts:prepareGitHubRepo`) use a shared bare cache `dataDir/repos/<owner>/<name>.git` (lowercased, no configured remote, no token on disk, `gc.auto=0`/`maintenance.auto=false`, never pruned) and one independent run repo `dataDir/worktrees/<runId>` (`git init` plus `.git/objects/info/alternates`, not a `git worktree`). The host fetches under a per-repo lock; the sandbox mounts the cache read-only. Host git on the run repo pins `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`; `git_commit` for `github_repo` runs inside the sandbox (`commitInSandbox`) so host git never writes into a `.git` the sandbox can modify.
 - **Sandbox** (`SandboxProvider` in `runner/src/sandbox/types.ts`; `config.sandbox.provider` picks docker or kubernetes in `main.ts`). The provider's `sandboxHost` is where the sandbox reaches the runner's MCP/gateway ports (`hostUrl` in `sandbox/files.ts`; squid acl, MCP URL, models.yml); `reap()` removes leftovers at startup.
   - Docker (`sandbox/docker.ts`), per run: `--internal` network `orch-net-<runId>`, squid `orch-egress-<runId>` (`renderSquidConf` in `sandbox/egress.ts`), run container `orch-run-<runId>`, home volume `orch-home-<runId>` (removed in `destroy()` and by `reap()`). `sandboxHost` is `host.docker.internal`.
   - Hardening: `--cap-drop ALL`, no-new-privileges, host uid, no root inside; `$HOME` is the per-run volume (not tmpfs, which counts against `--memory`), `/tmp` tmpfs.
   - Secrets: passed via `-e NAME` (docker env), never in argv. The gateway bearer is the only secret inside the sandbox; GitHub credentials stay on the server.
   - Kubernetes (`sandbox/kubernetes.ts`, design comment at the top; `deploy/kubernetes.md`): `kubectl` behind `KubeClient`. Per run (`<r>` lowercased run id, labels `orch.runner`/`orch.run`/`orch.role`): NetworkPolicies `orch-run-<r>`/`orch-egress-<r>` first, then squid.conf Secret + egress Pod + ClusterIP Service `orch-egress-<r>`, then env Secret (`envFrom`) + sandbox Pod `orch-run-<r>` (restricted pod security, runner uid, pinned to `NODE_NAME`). Mounts are subPaths of the data PVC (`dataClaim`, mounted at `dataDir` in the runner pod; `mountToSubPath`); `$HOME` is `runs/<runId>/home`, recreated per attempt and seeded from the image's `/home/agent` by an init container; `/tmp` is a memory emptyDir. `destroy()`/`reap()` delete `RUN_OBJECT_KINDS` by label. The provider's `sandboxHost` comes from `sandbox.kubernetes.sandboxHost` (default `POD_IP`).
-- **Retry**: reuses the same run id with a `resumeFrom` cursor. `resumeRunnerId` pins `local_path` runs to the runner that holds the worktree. ACP sessions do not resume; agent steps restart fresh.
+  - Runner `dataDir` layout: `repos/<owner>/<name>.git` (shared bare caches), `worktrees/<runId>` (independent `github_repo` run repos), `runs/<runId>` (run dirs, snapshots, context), `checkouts/<runId>` (PR checkouts). Never prune `repos/`: live run repos borrow its objects through alternates.
+- **Retry**: reuses the same run id with a `resumeFrom` cursor. `resumeRunnerId` pins `local_path` and `github_repo` runs to the runner holding the worktree/run repo. ACP sessions do not resume; agent steps restart fresh.
 
 ## Key Directories
 
@@ -126,7 +128,7 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
   - Web: TanStack Query for REST state; a pure reducer `applyRunEvent` (`runState.ts`) folds `RunEvent`s for the run view. Keep it pure, because it must stay replay- and dedupe-safe.
 - **Comments**: explain *why*, especially protocol contracts and security constraints. Keep that style.
 - **Security invariants (do not weaken)**:
-  - Untrusted runs: no `local_path` workspace, no action steps, no `approval: ask`, no open network. These are checked on both server and runner.
+  - Untrusted runs: no `local_path` or `github_repo` workspace, no action steps, no `approval: ask`, no open network. These are checked on both server and runner.
   - PR title/body are wrapped in `<untrusted_pr_text>`; comments go through `neutralizeMentions`.
   - Runner paths must pass `allowedRoots` (realpathed); mount paths go through `assertMountPath` (docker).
   - Kubernetes sandboxes mount only realpathed subPaths of the data PVC; a non-`optional` mount outside `dataDir` fails the run. Pods are created only after the run's NetworkPolicies; the run env goes through a Secret, never argv or the Pod spec.

@@ -80,9 +80,9 @@ class FakeSandboxProvider implements SandboxProvider {
           const proc = Bun.spawn(["true"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
           return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
         }
-        // `bash -c <script>` (shell steps): run real bash on the host — the sandbox is faked anyway.
+        // `bash -c <script> [args]` (shell steps, run-repo commits): run real bash on the host — the sandbox is faked anyway.
         if (argv[0] === "bash" && argv[1] === "-c") {
-          const proc = Bun.spawn(["bash", "-c", argv[2] ?? ""], { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+          const proc = Bun.spawn(["bash", "-c", argv[2] ?? "", ...argv.slice(3)], { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
           return {
             stdin: sinkToWritable(proc.stdin),
             stdout: proc.stdout,
@@ -2877,5 +2877,127 @@ describe("runJob: mid-run model switches", () => {
     expect(ofType(events, "step.finished")[0]!.payload.output).toContain(`model: ${OPUS}`);
     await manager.shutdown();
     await expect(manager.setModels(run.runId, { model: OPUS })).rejects.toThrow("not running on this runner");
+  });
+});
+
+describe("runJob: github_repo workspaces", () => {
+  /** `<ghRoot>/acme/gadget.git`, default branch `main`. */
+  let gadget: string;
+  let gadgetWork: string;
+  const pushGadget = (file: string): string => {
+    writeFileSync(join(gadgetWork, file), `${file}\n`);
+    sh(gadgetWork, "git", "add", ".");
+    sh(gadgetWork, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+    sh(gadgetWork, "git", "push", "-q", gadget, "main");
+    return sh(gadgetWork, "git", "rev-parse", "HEAD");
+  };
+  const repoRun = (steps: FlowDefinitionInput["steps"], over: Partial<AssignedRun> = {}, trust: AssignedRun["trust"] = "owner"): AssignedRun =>
+    assigned({ workspace: { kind: "github_repo", repo: "acme/gadget" }, steps }, trust, over);
+  /** Deps whose `rpc` hands out tokens and records every call. */
+  const repoDeps = (sandboxes = new FakeSandboxProvider()) => {
+    const h = harnessDeps(sandboxes);
+    const calls: GitHubTokenParams[] = [];
+    h.deps.githubGitUrl = `file://${ghRoot}`;
+    h.deps.rpc = async <T>(_method: string, params: unknown) => {
+      calls.push(params as GitHubTokenParams);
+      return { token: "tok" } as T;
+    };
+    return { ...h, calls };
+  };
+
+  beforeAll(() => {
+    gadget = join(ghRoot, "acme", "gadget.git");
+    sh(root, "git", "init", "-q", "--bare", "-b", "main", gadget);
+    gadgetWork = join(root, "gadget-work");
+    mkdirSync(gadgetWork);
+    sh(gadgetWork, "git", "init", "-q", "-b", "main");
+    pushGadget("readme.txt");
+  });
+
+  test("prompt → git_commit (inside the sandbox) → git_push to the run branch", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps, events, sent, calls } = repoDeps(sandboxes);
+    const run = repoRun([
+      { kind: "prompt", id: "impl", name: "Implement", prompt: "write hello.txt" },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "git_push", id: "push", name: "Push" },
+    ]);
+    await runJob(run, deps, new AbortController().signal);
+
+    expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+    const branch = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const dir = join(config.dataDir, "worktrees", run.runId);
+    expect(ofType(events, "run.status")[0]!.payload).toEqual({ status: "running", workspace: { path: dir, branch, repo: "acme/gadget" } });
+    expect(calls).toEqual([
+      { runId: run.runId, repo: "acme/gadget", access: "read" },
+      { runId: run.runId, repo: "acme/gadget", access: "write" },
+    ]);
+    // The commit ran in the sandbox, not as host git on the run repo.
+    expect(sandboxes.argvs.some((a) => a[0] === "bash" && a[3] === "orch-commit" && a[4] === "Orch Test" && a[5] === "orch@test")).toBe(true);
+    const sha = ofType(events, "step.finished")[2]!.payload.output;
+    expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${branch}`)).toBe(sha!);
+    expect(sh(root, "git", "--git-dir", gadget, "log", "-1", "--format=%s|%an", branch)).toBe("Hello, world|Orch Test");
+    expect(sh(root, "git", "--git-dir", gadget, "show", "--name-only", "--format=", branch)).toBe("hello.txt");
+    // The cache never sees the run's commit.
+    expect(Bun.spawnSync(["git", "--git-dir", join(config.dataDir, "repos", "acme", "gadget.git"), "cat-file", "-e", sha!]).exitCode).not.toBe(0);
+  });
+
+  test("git_commit with nothing to commit fails the step", async () => {
+    const { deps, events, sent } = repoDeps();
+    const run = repoRun([
+      { kind: "prompt", id: "impl", name: "Implement", prompt: "echo nothing" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "impl" },
+    ]);
+    await runJob(run, deps, new AbortController().signal);
+    expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed" });
+    expect(ofType(events, "step.finished").at(-1)!.payload).toMatchObject({ status: "failed", error: "No changes to commit" });
+  });
+
+  test("untrusted runs and workspaceRoot overrides are rejected", async () => {
+    const untrusted = repoDeps();
+    untrusted.deps.config = { ...config, acceptUntrusted: true };
+    const run = repoRun([{ kind: "prompt", id: "p", name: "P", prompt: "x" }], {}, "untrusted");
+    await runJob(run, untrusted.deps, new AbortController().signal);
+    expect(untrusted.sent).toEqual([{ t: "job.rejected", runId: run.runId, reason: "Untrusted runs cannot use a github_repo workspace" }]);
+
+    const rooted = repoDeps();
+    const run2 = repoRun([{ kind: "prompt", id: "p", name: "P", prompt: "x" }], { overrides: { workspaceRoot: root } });
+    await runJob(run2, rooted.deps, new AbortController().signal);
+    expect(rooted.sent).toEqual([{ t: "job.rejected", runId: run2.runId, reason: "workspaceRoot requires a local_path workspace" }]);
+  });
+
+  test("a retry keeps the run repo; a retry from step 0 recreates it from a fresh fetch", async () => {
+    const steps: FlowDefinitionInput["steps"] = [
+      { kind: "prompt", id: "write", name: "Write", prompt: "write hello.txt" },
+      { kind: "slash", id: "break", name: "Break", command: "review", args: "fail" },
+      { kind: "prompt", id: "fix", name: "Fix", prompt: "read hello.txt" },
+    ];
+    const first = repoDeps();
+    const run = repoRun(steps);
+    await runJob(run, first.deps, new AbortController().signal);
+    expect(first.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed" });
+    const dir = join(config.dataDir, "worktrees", run.runId);
+    expect(existsSync(join(dir, "hello.txt"))).toBe(true);
+
+    // From step 2: same tree, no fetch (no token).
+    const second = repoDeps();
+    const resume = { ...run, resume: { fromStepIdx: 2, prior: [{ stepId: "write", output: "w" }, { stepId: "break", output: "b" }] } };
+    await runJob(resume, second.deps, new AbortController().signal);
+    expect(second.sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+    expect(second.calls).toEqual([]);
+    expect(ofType(second.events, "step.finished")[0]!.payload.output).toContain("hi");
+
+    // From step 0: a fresh run repo at the remote's new head, without attempt 1's file.
+    const newHead = pushGadget("later.txt");
+    const third = repoDeps();
+    const restart = repoRun([{ kind: "prompt", id: "again", name: "Again", prompt: "echo again" }]);
+    restart.runId = run.runId;
+    restart.resume = { fromStepIdx: 0, prior: [] };
+    await runJob(restart, third.deps, new AbortController().signal);
+    expect(third.sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+    expect(third.calls).toEqual([{ runId: run.runId, repo: "acme/gadget", access: "read" }]);
+    expect(sh(dir, "git", "rev-parse", "HEAD")).toBe(newHead);
+    expect(existsSync(join(dir, "hello.txt"))).toBe(false);
   });
 });

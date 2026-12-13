@@ -1,0 +1,298 @@
+// `github_repo` workspaces (issue #48): a shared read-only bare cache per repository plus an independent run repo
+// per run that borrows the cache's objects through alternates.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
+import { ulid } from "ulid";
+import type { RunnerConfig } from "../src/config";
+import { pushBranch } from "../src/git";
+import { forcePushLease, prepareWorkspace, repoCacheDir, type WorkspaceContext } from "../src/workspace";
+
+let root: string;
+let config: RunnerConfig;
+/** Stand-in for github.com: `<ghRoot>/acme/widget.git` (default branch `main`, plus `dev` and `orch/task-1`). */
+let ghRoot: string;
+let work: string;
+let mainSha: string;
+let devSha: string;
+let taskSha: string;
+
+function sh(cwd: string, ...argv: string[]): string {
+  const res = Bun.spawnSync(argv, { cwd, stdout: "pipe", stderr: "pipe" });
+  if (res.exitCode !== 0) throw new Error(`${argv.join(" ")}: ${res.stderr.toString()}`);
+  return res.stdout.toString().trim();
+}
+
+/** Commits a new file on `branch` of the work clone and pushes it to the fake GitHub remote; returns its sha. */
+function pushCommit(branch: string, file: string): string {
+  if (sh(work, "git", "symbolic-ref", "--short", "HEAD") !== branch) sh(work, "git", "checkout", "-q", branch);
+  writeFileSync(join(work, file), `${file}\n`);
+  sh(work, "git", "add", ".");
+  sh(work, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+  sh(work, "git", "push", "-q", join(ghRoot, "acme", "widget.git"), branch);
+  return sh(work, "git", "rev-parse", "HEAD");
+}
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => join(e.parentPath, e.name));
+}
+
+/** A workspace context whose `rpc` records every call and hands out `read-token`. */
+function wctx(runId: string): WorkspaceContext & { calls: GitHubTokenParams[] } {
+  const calls: GitHubTokenParams[] = [];
+  return {
+    calls,
+    runDir: join(config.dataDir, "runs", runId),
+    rpc: async <T>(_method: string, params: GitHubTokenParams) => {
+      calls.push(params);
+      return { token: "read-token" } as T;
+    },
+    gitUrl: `file://${ghRoot}`,
+    log: () => {},
+  };
+}
+
+function repoRun(workspace: Record<string, unknown> = {}, over: Partial<AssignedRun> = {}, steps: unknown[] = []): AssignedRun {
+  const definition = FlowDefinition.parse({
+    name: "gh",
+    workspace: { kind: "github_repo", repo: "acme/widget", ...workspace },
+    harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+    steps: [{ kind: "prompt", id: "p", name: "P", prompt: "x" }, ...steps],
+  });
+  return { runId: ulid(), trust: "owner", definition, inputs: {}, ...over };
+}
+
+beforeAll(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "wsghrepo-")));
+  config = {
+    serverUrl: "ws://127.0.0.1:1/runner/ws",
+    token: "t",
+    runnerId: "test-runner",
+    labels: [],
+    maxConcurrentJobs: 1,
+    maxManagers: 1,
+    allowedRoots: [],
+    acceptUntrusted: true,
+    dataDir: join(root, "data"),
+    skillDirs: [],
+    commandDirs: [],
+    ports: { mcp: 7802, broker: 7803, gateway: 7804 },
+    hostBind: "127.0.0.1",
+    git: { authorName: "Orch Test", authorEmail: "orch@test" },
+  };
+  ghRoot = join(root, "gh");
+  mkdirSync(join(ghRoot, "acme"), { recursive: true });
+  sh(root, "git", "init", "-q", "--bare", "-b", "main", join(ghRoot, "acme", "widget.git"));
+  work = join(root, "work");
+  mkdirSync(work);
+  sh(work, "git", "init", "-q", "-b", "main");
+  mainSha = pushCommit("main", "a.txt");
+  sh(work, "git", "checkout", "-q", "-b", "dev");
+  devSha = pushCommit("dev", "dev.txt");
+  sh(work, "git", "checkout", "-q", "-b", "orch/task-1", "main");
+  taskSha = pushCommit("orch/task-1", "task.txt");
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe("github_repo workspace", () => {
+  test("an independent run repo on its own branch at the remote default branch, borrowing the cache's objects", async () => {
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    const dir = join(config.dataDir, "worktrees", run.runId);
+    const cache = join(config.dataDir, "repos", "acme", "widget.git");
+    expect(repoCacheDir(config, "Acme/Widget")).toBe(cache);
+
+    expect(ws.hostPath).toBe(dir);
+    expect(ws.branch).toBe(`orch/${run.runId.slice(0, 10).toLowerCase()}`);
+    expect(ws.repo).toEqual({ owner: "acme", name: "widget" });
+    expect(ws.gitEnv).toEqual({ GIT_DIR: join(dir, ".git"), GIT_COMMON_DIR: join(dir, ".git"), GIT_WORK_TREE: dir });
+    expect(ctx.calls).toEqual([{ runId: run.runId, repo: "acme/widget", access: "read" }]);
+
+    // Its own repo, not a worktree of the cache.
+    expect(sh(dir, "git", "rev-parse", "--git-common-dir")).toBe(".git");
+    expect(statSync(join(dir, ".git")).isDirectory()).toBe(true);
+    expect(existsSync(join(cache, "worktrees"))).toBe(false);
+    expect(readFileSync(join(dir, ".git", "objects", "info", "alternates"), "utf8")).toBe(`${join(cache, "objects")}\n`);
+    expect(sh(cache, "git", "config", "gc.auto")).toBe("0");
+    expect(sh(cache, "git", "config", "maintenance.auto")).toBe("false");
+    // No remote configured anywhere: fetches and pushes name the URL.
+    expect(sh(cache, "git", "remote")).toBe("");
+    expect(sh(dir, "git", "remote")).toBe("");
+
+    expect(sh(dir, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(ws.branch!);
+    expect(sh(dir, "git", "rev-parse", "HEAD")).toBe(mainSha);
+    expect(sh(dir, "git", "rev-parse", "refs/orch/remote/main")).toBe(mainSha);
+    expect(existsSync(join(dir, "a.txt"))).toBe(true);
+  });
+
+  test("baseRef and the baseBranch override pick the start branch", async () => {
+    const run = repoRun({ baseRef: "dev" });
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(devSha);
+
+    const task = repoRun({ baseRef: "dev" }, { overrides: { baseBranch: "orch/task-1", fetchBranches: ["main"] } });
+    const tws = await prepareWorkspace(task, config, wctx(task.runId));
+    expect(tws.overrides).toEqual({ baseBranch: "orch/task-1", fetchBranches: ["main"] });
+    expect(sh(tws.hostPath, "git", "rev-parse", "HEAD")).toBe(taskSha);
+    expect(sh(tws.hostPath, "git", "rev-parse", "refs/orch/remote/main")).toBe(mainSha);
+    expect(sh(tws.hostPath, "git", "rev-parse", "refs/orch/remote/orch/task-1")).toBe(taskSha);
+  });
+
+  test("forcePush records the push target's remote sha as the lease", async () => {
+    const run = repoRun({}, { overrides: { pushBranch: "orch/task-1", forcePush: true } });
+    const ctx = wctx(run.runId);
+    await prepareWorkspace(run, config, ctx);
+    expect(await forcePushLease(ctx.runDir)).toBe(taskSha);
+  });
+
+  test("rw mounts: the run repo and its .git writable, hooks/config/alternates and the cache read-only", async () => {
+    const run = repoRun({}, {}, [{ kind: "git_snapshot", id: "snap", name: "Snap" }]);
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const dir = ws.hostPath;
+    const gitDir = join(dir, ".git");
+    const cache = repoCacheDir(config, "acme/widget");
+    const mount = (p: string, readonly: boolean) => ({ hostPath: p, containerPath: p, readonly });
+    expect(ws.mounts).toEqual([
+      mount(dir, false),
+      mount(gitDir, false),
+      mount(join(gitDir, "hooks"), true),
+      mount(join(gitDir, "config"), true),
+      mount(join(gitDir, "objects", "info", "alternates"), true),
+      mount(cache, true),
+      { hostPath: join(config.dataDir, "runs", run.runId, "context"), containerPath: "/orch/context", readonly: true },
+    ]);
+  });
+
+  test("ro: the run repo is mounted read-only with a detached HEAD", async () => {
+    const run = repoRun({ access: "ro" });
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const cache = repoCacheDir(config, "acme/widget");
+    expect(ws.branch).toBeUndefined();
+    expect(ws.mounts).toEqual([
+      { hostPath: ws.hostPath, containerPath: ws.hostPath, readonly: true },
+      { hostPath: cache, containerPath: cache, readonly: true },
+    ]);
+    expect(sh(ws.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
+    expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(mainSha);
+  });
+
+  test("the token never lands on disk", async () => {
+    const run = repoRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const cache = repoCacheDir(config, "acme/widget");
+    const basic = Buffer.from("x-access-token:read-token").toString("base64");
+    for (const file of [...filesUnder(cache), ...filesUnder(ws.hostPath)]) {
+      const text = readFileSync(file, "latin1");
+      expect(text.includes("read-token") || text.includes(basic), file).toBe(false);
+    }
+  });
+
+  test("the host only reads the run repo: a push works with its .git read-only, the cache is untouched", async () => {
+    const run = repoRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    expect(ws.commitInSandbox).toBe(true);
+    const cache = repoCacheDir(config, "acme/widget");
+    const refsBefore = sh(cache, "git", "for-each-ref");
+    const objectsBefore = filesUnder(join(cache, "objects")).sort();
+    // The agent's commit, made in the sandbox.
+    writeFileSync(join(ws.hostPath, "new.txt"), "new\n");
+    sh(ws.hostPath, "git", "add", "-A");
+    sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "agent change");
+    const sha = sh(ws.hostPath, "git", "rev-parse", "HEAD");
+
+    sh(root, "chmod", "-R", "a-w", join(ws.hostPath, ".git"));
+    try {
+      await pushBranch(ws.hostPath, ws.repo!, ws.branch!, "write-token", undefined, undefined, `file://${ghRoot}`, ws.gitEnv);
+    } finally {
+      sh(root, "chmod", "-R", "u+w", join(ws.hostPath, ".git"));
+    }
+
+    expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(sha);
+    expect(sh(cache, "git", "for-each-ref")).toBe(refsBefore);
+    expect(filesUnder(join(cache, "objects")).sort()).toEqual(objectsBefore);
+  });
+
+  test("a sandbox-planted .git/index or refs symlink redirects host writes into the cache: commitInSandbox avoids it", async () => {
+    const run = repoRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    expect(ws.commitInSandbox).toBe(true);
+    const cache = repoCacheDir(config, "acme/widget");
+    const gitEnv = { ...process.env, ...ws.gitEnv, GIT_TERMINAL_PROMPT: "0" };
+    const hostGit = (...args: string[]) => {
+      const res = Bun.spawnSync(["git", ...args], { cwd: ws.hostPath, env: gitEnv, stdout: "pipe", stderr: "pipe" });
+      return { code: res.exitCode, out: res.stdout.toString().trim(), err: res.stderr.toString().trim() };
+    };
+    // A commit that exists only in the run repo, the kind a sandboxed agent makes.
+    writeFileSync(join(ws.hostPath, "agent.txt"), "agent\n");
+    sh(ws.hostPath, "git", "add", "-A");
+    sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "agent change");
+    const agentSha = sh(ws.hostPath, "git", "rev-parse", "HEAD");
+
+    // What the sandbox could plant in the .git it owns. GIT_DIR/GIT_COMMON_DIR cannot stop these: git still reads a
+    // symlinked index and refs directory. `commitInSandbox` is why the host never writes here.
+    rmSync(join(ws.hostPath, ".git", "index"));
+    symlinkSync(join(cache, "index"), join(ws.hostPath, ".git", "index"));
+    rmSync(join(ws.hostPath, ".git", "refs"), { recursive: true });
+    symlinkSync(join(cache, "refs"), join(ws.hostPath, ".git", "refs"));
+
+    const added = hostGit("add", "-A");
+    const updated = hostGit("update-ref", "refs/heads/orch/host-write", agentSha);
+    expect({ add: added.code, update: updated.code, err: updated.err }).toEqual({ add: 0, update: 0, err: "" });
+    expect(sh(cache, "git", "rev-parse", "refs/heads/orch/host-write")).toBe(agentSha);
+    // The cache now points at an object it does not have: a corrupt shared cache.
+    expect(Bun.spawnSync(["git", "--git-dir", cache, "cat-file", "-e", agentSha]).exitCode).not.toBe(0);
+
+    // Restore the shared cache for the tests that follow: the corrupt ref is exactly the damage the design prevents.
+    // The cache is bare; it has no index of its own.
+    rmSync(join(cache, "refs", "heads", "orch", "host-write"));
+    rmSync(join(cache, "index"), { force: true });
+  });
+  test("concurrent prepares of one repository both succeed, each at the sha it fetched", async () => {
+    const a = repoRun();
+    const b = repoRun({ baseRef: "dev" });
+    const [wa, wb] = await Promise.all([prepareWorkspace(a, config, wctx(a.runId)), prepareWorkspace(b, config, wctx(b.runId))]);
+    expect(sh(wa.hostPath, "git", "rev-parse", "HEAD")).toBe(sh(wa.hostPath, "git", "rev-parse", "refs/orch/remote/main"));
+    expect(sh(wa.hostPath, "git", "rev-parse", "HEAD")).toBe(mainSha);
+    expect(sh(wb.hostPath, "git", "rev-parse", "HEAD")).toBe(devSha);
+  });
+
+  test("untrusted runs are refused", async () => {
+    const run = repoRun({}, { trust: "untrusted" });
+    await expect(prepareWorkspace(run, config, wctx(run.runId))).rejects.toThrow("Untrusted runs cannot use a github_repo workspace");
+  });
+
+  test("a continuing resume keeps the tree without fetching; a retry from step 0 recreates it from a fresh fetch", async () => {
+    const run = repoRun({ baseRef: "dev" });
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    writeFileSync(join(ws.hostPath, "wip.txt"), "wip\n");
+    const planted = join(ws.hostPath, ".git", "objects", "planted");
+    writeFileSync(planted, "x");
+
+    const resume = { ...run, resume: { fromStepIdx: 1, prior: [] } };
+    const ctx = wctx(run.runId);
+    const again = await prepareWorkspace(resume, config, ctx);
+    expect(ctx.calls).toEqual([]);
+    expect(again.hostPath).toBe(ws.hostPath);
+    expect(existsSync(join(ws.hostPath, "wip.txt"))).toBe(true);
+
+    const newDev = pushCommit("dev", "later.txt");
+    const restart = { ...run, resume: { fromStepIdx: 0, prior: [] } };
+    const fresh = await prepareWorkspace(restart, config, wctx(run.runId));
+    expect(sh(fresh.hostPath, "git", "rev-parse", "HEAD")).toBe(newDev);
+    expect(existsSync(join(fresh.hostPath, "wip.txt"))).toBe(false);
+    expect(existsSync(planted)).toBe(false);
+  });
+
+  test("a continuing resume without the run repo on this runner fails", async () => {
+    const run = repoRun({}, { resume: { fromStepIdx: 1, prior: [] } });
+    await expect(prepareWorkspace(run, config, wctx(run.runId))).rejects.toThrow("is not on this runner");
+  });
+});

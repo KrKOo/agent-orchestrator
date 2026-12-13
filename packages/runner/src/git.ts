@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { isSafeBranch } from "@orch/protocol";
 
 export interface GitResult {
   code: number;
@@ -91,6 +93,15 @@ export async function commitAll(
   ];
   await gitOk(worktree, [...identity, "commit", "-F", messageFile], { signal });
   return gitOk(worktree, ["rev-parse", "HEAD"], { signal });
+}
+
+/**
+ * The identity commits are made with: the runner's configured author, else the host user's global git config
+ * (what `commitAll` falls back to on the host). Empty when neither sets it.
+ */
+export async function commitIdentity(author: { authorName?: string; authorEmail?: string }): Promise<{ name: string; email: string }> {
+  const global = async (key: string) => (await git(homedir(), ["config", "--global", "--get", key])).stdout.trim();
+  return { name: author.authorName ?? (await global("user.name")), email: author.authorEmail ?? (await global("user.email")) };
 }
 
 /**
@@ -340,7 +351,7 @@ function tokenEnv(token: string): Record<string, string> {
 /** Pushes HEAD to `branch` on GitHub, authenticated with `token` (see `tokenEnv`).
  * `leaseSha` (or `null` for "ref must not exist") turns the push into `--force-with-lease`, refusing
  * to overwrite remote work the runner has not seen. `baseUrl` defaults to `https://github.com`
- * (tests point it at a local `file://` dir, like the PR checkout's `gitUrl`). */
+ * (tests point it at a local `file://` dir, like the PR checkout's `gitUrl`). `env` pins the repo for host git. */
 export async function pushBranch(
   worktree: string,
   repo: { owner: string; name: string },
@@ -349,6 +360,7 @@ export async function pushBranch(
   signal?: AbortSignal,
   leaseSha?: string | null,
   baseUrl: string = "https://github.com",
+  env?: Record<string, string>,
 ): Promise<void> {
   await gitOk(
     worktree,
@@ -362,7 +374,7 @@ export async function pushBranch(
       `${baseUrl}/${repo.owner}/${repo.name}.git`,
       `HEAD:refs/heads/${branch}`,
     ],
-    { signal, env: tokenEnv(token) },
+    { signal, env: { ...env, ...tokenEnv(token) } },
   );
 }
 
@@ -400,4 +412,16 @@ export async function remoteBranchSha(dir: string, url: string, branch: string, 
   const ref = `refs/heads/${branch}`;
   const line = out.split("\n").find((l) => l.split("\t")[1] === ref);
   return line ? line.split("\t")[0]! : null;
+}
+
+/**
+ * The default branch of the remote at `url` (what its `HEAD` points at), read with `ls-remote --symref`. Throws
+ * when the remote has no branch HEAD (empty repository) or names one we would not put into argv.
+ */
+export async function remoteDefaultBranch(dir: string, url: string, token: string, signal?: AbortSignal): Promise<string> {
+  const out = await gitOk(dir, ["-c", "credential.helper=", "ls-remote", "--symref", url, "HEAD"], { signal, env: tokenEnv(token) });
+  const m = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(out);
+  if (!m) throw new Error("The repository has no default branch (is it empty?)");
+  if (!isSafeBranch(m[1]!)) throw new Error(`Unsupported default branch name: ${m[1]}`);
+  return m[1]!;
 }
