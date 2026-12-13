@@ -9,8 +9,9 @@ import { FlowDefinition, HarnessModels, InterventionAction } from "./flow";
  * 5: condition steps, intervention choices (`intervention.respond.choice`).
  * 6: server→runner RPCs are a union (`job.setModels` switches a live run's models), `run.models` events.
  * 7: `git_snapshot` steps.
+ * 8: typed inputs (select/model/path/number/boolean) and bindings.
  */
-export const WIRE_PROTOCOL = 7;
+export const WIRE_PROTOCOL = 8;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
