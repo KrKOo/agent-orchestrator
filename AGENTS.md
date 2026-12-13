@@ -16,6 +16,7 @@ Glossary:
 - **task**: a chat with a long-lived **manager agent** (`tasks`, `task_messages`); the manager plans work and drives **child runs** (`runs.taskId`, `role: "worker"`) but never implements: its workspace is read-only and every write goes through the manager tools.
 - **manager run**: the run behind a task (`runs.role = "manager"`, flow id `builtin:manager`); it idles out after 30 min and is respawned on the next inbox item.
 - **integration branch**: `orch/task-<task id, lowercased>` per task and repo; worker PRs target it, the manager squash-merges them and opens one final PR to the default branch.
+- **binding**: `bindings` entry (flow-level field path or step field → input key) that lets a non-GitHub input set a flow setting; applied by `materializeFlow` at run creation, an empty input keeps the field's value.
 
 ## Architecture & Data Flow
 
@@ -35,13 +36,13 @@ flowchart LR
 
 - **Run lifecycle**:
   1. Flow stored in `flows` (JSON `definition`).
-  2. `createRun.ts:insertRun` creates the run and its pending `runSteps`.
+  2. `createRun.ts:insertRun` creates the run and its pending `runSteps`. Its `runs.definition` is the materialized copy (`materializeFlow`: input values written into bound fields, bindings removed, revalidated), so scheduler, runner and retry only see final values.
   3. `scheduler.ts` (`kick()` every 5s + on demand) assigns queued runs, oldest first, to the least-loaded eligible runner. Eligibility checks: labels, `maxConcurrentJobs` (manager runs count against `maxManagers` instead, so a manager never blocks its own children), `maxConcurrentPerRepo`, trust, and `allowedRoots` containment.
   4. The runner streams `job.events`.
   5. `RunService.ingest` (`runs.ts`) persists into `run_events` and projects into `runs`/`run_steps`/`findings`.
   6. `Hub` (`hub.ts`) fans out to browser subscribers.
   - `runs.definition` is the run's own copy of the flow; `PUT /api/runs/:id/models` rewrites its `harness` models even while the run is live. For a live run the holding runner switches first (`job.setModels`); its `run.models` event is projected into `runs.definition` too, so the stored models follow the runner even when the API call timed out.
-- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 7`):
+- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 9`):
   - Handshake: `hello` → `welcome {lastAckedSeq}` → runner replays its outbox → `replayed`. The server assigns no jobs before `replayed` (`hub.setReplayed`). On `welcome` the runner reconciles (`JobManager.reconcileHeld`): runs listed that it has no job for (it restarted) are reported as `job.rejected` `runner_restarted`, so they end with a `run.status` event instead of staying live; local jobs the server no longer lists (it ended them) are silenced and aborted, freeing their slot.
   - Events are at-least-once, deduped by `(runId, seq)`, and acked via `job.ack`.
   - The runner re-sends `hello` when capabilities change (skills/commands rescan, gateway models).
