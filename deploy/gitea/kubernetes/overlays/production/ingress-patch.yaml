@@ -1,0 +1,16 @@
+# Hosts stay as placeholders: the replacement in kustomization.yaml overwrites them with GITEA__server__DOMAIN.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gitea
+  # annotations:
+  #   # cert-manager issues the certificate into the TLS secret below.
+  #   cert-manager.io/cluster-issuer: letsencrypt
+  #   # ingress-nginx: git pushes and LFS uploads arrive as single large request bodies (compose Caddyfile: 2GB).
+  #   nginx.ingress.kubernetes.io/proxy-body-size: 2g
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - git.example.com
+      secretName: gitea-tls

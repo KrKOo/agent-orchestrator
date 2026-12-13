@@ -126,7 +126,7 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
 
-A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project: see [`deploy/gitea/README.md`](deploy/gitea/README.md).
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Kustomize manifests in `deploy/gitea/kubernetes/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
 Delete a runner from its card on the Runners page (`DELETE /api/runners/:id`): its token is revoked, a connected runner is
 disconnected, and the runs it holds are cancelled on the runner and marked `failed` (`runner_deleted`; queued retries pinned

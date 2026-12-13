@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea-data
+spec:
+  # ReadWriteOnce: one pod only (see deployment.yaml). No storageClassName: the cluster default applies unless the
+  # overlay sets one (it cannot be changed after the claim exists).
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
