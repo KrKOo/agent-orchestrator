@@ -598,6 +598,42 @@ describe("manager.tool authorization", () => {
     ).rejects.toThrow("not inside a task repository");
   });
 
+  test("start_run checks the workspace an input sets, not the flow's own path", async () => {
+    const deps = testDeps();
+    const { taskId, managerRunId } = await createTask(deps, client(deps));
+    const now = Date.now();
+    const definition = flowDef({
+      inputs: [{ key: "dir", label: "Dir", type: "path", required: false }],
+      workspace: { kind: "local_path", path: "/Users/me/Documents/repo", isolation: "direct", access: "ro" },
+      bindings: { "workspace.path": "dir" },
+      steps: [{ id: "p", name: "P", kind: "prompt", prompt: "look" }],
+    });
+    deps.db.insert(schema.flows).values({ id: "bound", name: "look", definition, version: 1, createdAt: now, updatedAt: now }).run();
+    const start = (dir: string) => dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId: "bound", inputs: { dir } } });
+    await expect(start("/Users/me/Documents/other-repo")).rejects.toThrow("not inside a task repository");
+    await start("/Users/me/Documents/repo/pkg");
+    const children = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, taskId)).all().filter((r) => r.role === "worker");
+    expect(children.map((r) => r.definition.workspace)).toMatchObject([{ path: "/Users/me/Documents/repo/pkg" }]);
+  });
+
+  test("a manager-created flow cannot pick a network mode the task forbids through an input", async () => {
+    const deps = testDeps();
+    const { managerRunId } = await createTask(deps, client(deps));
+    const definition = {
+      name: "net",
+      inputs: [{ key: "net", label: "Net", type: "select", options: [{ value: "gateway_only" }, { value: "open" }], required: false }],
+      workspace: { kind: "local_path", path: "/Users/me/Documents/repo", isolation: "direct", access: "ro" },
+      harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+      bindings: { "sandbox.network.mode": "net" },
+      steps: [{ id: "p", name: "P", kind: "prompt", prompt: "look" }],
+    };
+    const { flowId } = (await dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition } })) as { flowId: string };
+    await expect(
+      dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, inputs: { net: "open" } } }),
+    ).rejects.toThrow('network mode "open" is not allowed');
+    await dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, inputs: { net: "gateway_only" } } });
+  });
+
   test("concurrent start_run calls cannot exceed maxParallelRuns; child runs carry the repo root", async () => {
     const deps = testDeps();
     const { taskId, managerRunId } = await createTask(deps, client(deps));

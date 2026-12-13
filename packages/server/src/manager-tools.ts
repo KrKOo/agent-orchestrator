@@ -4,7 +4,9 @@
 import {
   fetchedBranchRef,
   integrationBranch,
+  isGitHubInput,
   isSafeBranch,
+  materializeFlow,
   ORCH_BRANCH_PREFIX,
   validateFlow,
   wrapUntrustedData,
@@ -21,7 +23,7 @@ import { GitHubError, parseIssueUrl, parsePullUrl } from "./github/api";
 import { neutralizeMentions } from "./github/sanitize";
 import { RESOLVE_CONFLICTS_FLOW_ID, resolveConflictsDefinition } from "./builtin-flows";
 import { isTerminal } from "./runs";
-import { cancelRun, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
+import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
 import { childPrUrls } from "./tasks";
 
 const { flows, runSteps, runs } = schema;
@@ -177,6 +179,10 @@ function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   }
   checkWorkspace(task, def);
   if (def.trigger.kind !== "manual") throw new ManagerToolError("manager-created flows cannot have a GitHub trigger");
+  checkNetworkMode(task, def);
+}
+
+function checkNetworkMode(task: TaskRecord, def: FlowDefinition): void {
   if (!task.settings.allowNetworkModes.includes(def.sandbox.network.mode)) {
     throw new ManagerToolError(
       `network mode "${def.sandbox.network.mode}" is not allowed for this task (allowed: ${task.settings.allowNetworkModes.join(", ")})`,
@@ -184,11 +190,24 @@ function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   }
 }
 
+/**
+ * The flow a run of `inputs` executes (`materializeFlow`): inputs bound to the workspace or the network set them per
+ * run, so the start checks apply to this, not to the saved flow. GitHub inputs cannot be bound, so the value inputs
+ * are enough and no lookup runs before the checks.
+ */
+function runDefinition(def: FlowDefinition, inputs: Record<string, string>): FlowDefinition {
+  const checked = checkRawInputs(def.inputs, inputs);
+  if (!checked.ok) throw new ManagerToolError(checked.errors.join("; "));
+  const materialized = materializeFlow(def, checked.inputs);
+  if (!materialized.ok) throw new ManagerToolError(materialized.errors.join("; "));
+  return materialized.flow;
+}
+
 /** Issue and pull request inputs must point into the task's repos (checked before any GitHub lookup). */
 function checkGitHubInputs(task: TaskRecord, def: FlowDefinition, inputs: Record<string, string>): void {
   for (const input of def.inputs) {
     const value = inputs[input.key]?.trim();
-    if (!value || input.type === "text") continue;
+    if (!value || !isGitHubInput(input)) continue;
     const ref = input.type === "github_issue" ? parseIssueUrl(value) : parsePullUrl(value);
     // An unparsable URL is reported by input resolution itself.
     if (ref) assertTaskRepo(task, ref.repo);
@@ -261,7 +280,8 @@ async function childOverrides(
  * `workspaceRoot` for the runner's realpath check) and issue/PR inputs must point into the task's repos. Code
  * runs (writable worktrees) get branch overrides: `merge === "auto"` defaults to the integration branch (picking
  * `base: "default"` for a single-change task is the manager's call). Starts of one task are serialized, so the
- * `maxParallelRuns` check and the insert cannot interleave with another start.
+ * `maxParallelRuns` check and the insert cannot interleave with another start. The checks apply to the flow with
+ * the inputs' bindings applied (`runDefinition`), which is also what the run stores.
  */
 async function startChildRun(
   deps: ManagerToolDeps,
@@ -272,20 +292,25 @@ async function startChildRun(
 ): Promise<string> {
   const { task } = scope;
   if (flow.taskId !== null && flow.taskId !== task.id) throw new ManagerToolError(`flow ${flow.id} not found`);
-  checkWorkspace(task, flow.definition);
-  checkGitHubInputs(task, flow.definition, inputs);
-  const ws = flow.definition.workspace;
-  const isCodeRun = ws.kind === "local_path" && ws.isolation === "worktree" && ws.access === "rw";
+  const definition = runDefinition(flow.definition, inputs);
   /**
-   * The checks above against the task as it is now. A queued start waits behind others and on GitHub, and the user
+   * The checks against the task as it is now. A queued start waits behind others and on GitHub, and the user
    * may archive or finish the task or change its repos meanwhile: a worker started now would outlive the task, or
    * mount a repo that is no longer the task's (a read-only one never asks for a GitHub token, so nothing else stops it).
+   * A manager-created flow may bind its network mode to an input, so the task's allowed modes are checked per run too.
    */
+  const checkScope = (live: TaskRecord) => {
+    const repo = checkWorkspace(live, definition);
+    if (flow.taskId === live.id) checkNetworkMode(live, definition);
+    checkGitHubInputs(live, definition, inputs);
+    return repo;
+  };
+  checkScope(task);
+  const ws = definition.workspace;
+  const isCodeRun = ws.kind === "local_path" && ws.isolation === "worktree" && ws.access === "rw";
   const liveScope = () => {
     const live = authorizeScope(deps, scope.run.id).task;
-    const repo = checkWorkspace(live, flow.definition);
-    checkGitHubInputs(live, flow.definition, inputs);
-    return { live, repo };
+    return { live, repo: checkScope(live) };
   };
   return deps.tasks.serializeChildStart(task.id, async () => {
     const { live, repo } = liveScope();
@@ -298,7 +323,7 @@ async function startChildRun(
         : { workspaceRoot: repo.localPath, ...(isCodeRun ? await childOverrides(deps, scope.run.id, live, repo.github, opts.base) : {}) };
     const started = await startRun(
       deps,
-      { id: flow.id, version: flow.version, definition: flow.definition },
+      { id: flow.id, version: flow.version, definition },
       {
         inputs,
         ...(opts.name !== undefined ? { name: opts.name } : {}),
