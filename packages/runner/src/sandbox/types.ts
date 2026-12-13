@@ -1,10 +1,12 @@
-import type { NetworkPolicy } from "@orch/protocol";
+import type { NetworkPolicy, SandboxProviderId } from "@orch/protocol";
 
 /** Bind mount; sandboxes mount host paths at `containerPath` (usually the identical path). */
 export interface Mount {
   hostPath: string;
   containerPath: string;
   readonly: boolean;
+  /** May be skipped by providers that cannot mount the source (kubernetes: outside the data PVC). */
+  optional?: boolean;
 }
 
 export interface SandboxFile {
@@ -22,6 +24,8 @@ export interface CreateSandbox {
   network: NetworkPolicy;
   cpus: number;
   memoryMb: number;
+  /** Run-log line for the user (e.g. a skipped optional mount). */
+  log(text: string): void;
 }
 
 export interface SandboxProcess {
@@ -44,8 +48,12 @@ export interface Sandbox {
 }
 
 export interface SandboxProvider {
-  id: "docker";
+  id: SandboxProviderId;
+  /** Host name or IP the sandbox (through its egress proxy) reaches the runner's MCP and gateway ports on. */
+  readonly sandboxHost: string;
   create(spec: CreateSandbox): Promise<Sandbox>;
+  /** Removes sandboxes a previous runner process left behind; failures warn and never throw. */
+  reap(): Promise<void>;
 }
 
 /** Wraps a Bun `FileSink` (spawn stdin) as a web `WritableStream`. */

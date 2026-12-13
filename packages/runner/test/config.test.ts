@@ -1,0 +1,178 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type ConfigEnv, loadConfig, resolveKubernetesConfig } from "../src/config";
+import { EGRESS_IMAGE } from "../src/sandbox/docker";
+
+let root: string;
+let n = 0;
+
+beforeAll(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "runner-config-")));
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+const noCluster: ConfigEnv = { env: {}, readNamespace: () => undefined };
+const inCluster: ConfigEnv = { env: { POD_IP: "10.1.2.3", NODE_NAME: "node-a" }, readNamespace: () => "orch" };
+
+/** Writes a runner config with a fresh dataDir and loads it. */
+async function load(over: Record<string, unknown>, configEnv: ConfigEnv = inCluster) {
+  const path = join(root, `runner-${n++}.json`);
+  writeFileSync(path, JSON.stringify({ token: "t", runnerId: "runner-1", dataDir: join(root, `data-${n}`), skillDirs: [], ...over }));
+  return loadConfig(path, configEnv);
+}
+
+const kube = (over: Record<string, unknown> = {}) => ({ hostBind: "0.0.0.0", sandbox: { provider: "kubernetes", ...over } });
+
+describe("loadConfig sandbox", () => {
+  test("defaults to the docker provider", async () => {
+    const config = await load({});
+    expect(config.sandbox).toEqual({ provider: "docker" });
+  });
+
+  test("kubernetes takes namespace, sandboxHost and node from the pod environment", async () => {
+    const config = await load(kube());
+    expect(config.sandbox).toEqual({
+      provider: "kubernetes",
+      kubernetes: {
+        namespace: "orch",
+        dataClaim: "orch-runner-data",
+        sandboxHost: "10.1.2.3",
+        nodeName: "node-a",
+        imagePullSecrets: [],
+        egressImage: EGRESS_IMAGE,
+        nodeSelector: {},
+        tolerations: [],
+      },
+    });
+  });
+
+  test("a loopback hostBind is rejected for kubernetes", async () => {
+    for (const hostBind of ["127.0.0.1", "127.1.2.3", "::1", "0:0:0:0:0:0:0:1", "localhost"]) {
+      await expect(load({ ...kube(), hostBind })).rejects.toThrow("egress pods cannot reach a loopback bind; set hostBind to 0.0.0.0 or the pod IP");
+    }
+    // The default hostBind is loopback too.
+    await expect(load({ sandbox: { provider: "kubernetes" } })).rejects.toThrow("loopback");
+  });
+
+  test("dockerRuntime is docker-only", async () => {
+    await expect(load({ ...kube(), dockerRuntime: "runsc" })).rejects.toThrow("dockerRuntime applies to the docker provider only");
+  });
+
+  test("runnerId must be a label value for kubernetes", async () => {
+    await expect(load({ ...kube(), runnerId: "runner 1" })).rejects.toThrow("runnerId must be a valid kubernetes label value");
+    await expect(load({ ...kube(), runnerId: "r".repeat(64) })).rejects.toThrow("runnerId must be a valid kubernetes label value");
+  });
+
+  test("kubernetes drops allowedRoots and skillDirs outside dataDir", async () => {
+    const dataDir = join(root, "pvc");
+    const inside = join(dataDir, "repos");
+    const outside = join(root, "elsewhere");
+    mkdirSync(inside, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const config = await load({
+      ...kube(),
+      dataDir,
+      allowedRoots: [inside, outside],
+      skillDirs: [join(dataDir, "home", "skills"), join(root, "missing-skills")],
+    });
+    expect(config.allowedRoots).toEqual([inside]);
+    expect(config.skillDirs).toEqual([join(dataDir, "home", "skills")]);
+
+    // Docker keeps them.
+    const docker = await load({ dataDir, allowedRoots: [inside, outside] });
+    expect(docker.allowedRoots).toEqual([inside, outside]);
+  });
+
+  test("a dataDir child whose name starts with dots is not a parent escape", async () => {
+    const dataDir = join(root, "dots-data");
+    const dotdot = join(dataDir, "..repos");
+    const dotSkills = join(dataDir, "..skills");
+    mkdirSync(dotdot, { recursive: true });
+    mkdirSync(dotSkills, { recursive: true });
+    const config = await load({ ...kube(), dataDir, allowedRoots: [dotdot], skillDirs: [dotSkills] });
+    expect(config.allowedRoots).toEqual([dotdot]);
+    expect(config.skillDirs).toEqual([dotSkills]);
+  });
+
+  test("a sibling whose path starts with dataDir is outside it", async () => {
+    const dataDir = join(root, "data");
+    const sibling = join(root, "database");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    const config = await load({ ...kube(), dataDir, allowedRoots: [sibling], skillDirs: [sibling] });
+    expect(config.allowedRoots).toEqual([]);
+    expect(config.skillDirs).toEqual([]);
+  });
+
+  test("a real parent escape is outside dataDir", async () => {
+    const dataDir = join(root, "escape-data");
+    const outside = join(root, "escape-outside");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const config = await load({ ...kube(), dataDir, allowedRoots: [join(dataDir, "..", "escape-outside")] });
+    expect(config.allowedRoots).toEqual([]);
+  });
+  test("a kubernetes block under the docker provider is ignored", async () => {
+    const config = await load({ sandbox: { kubernetes: { namespace: "orch" } } });
+    expect(config.sandbox).toEqual({ provider: "docker" });
+  });
+});
+
+describe("resolveKubernetesConfig", () => {
+  const raw = {
+    dataClaim: "orch-runner-data",
+    imagePullSecrets: [],
+    egressImage: EGRESS_IMAGE,
+    nodeSelector: {},
+    tolerations: [],
+  };
+
+  test("explicit values win over the environment; no NODE_NAME means no pinning", () => {
+    const resolved = resolveKubernetesConfig({ ...raw, namespace: "sandboxes", sandboxHost: "orch-runner-0.orch-runner" }, {
+      env: { POD_IP: "10.1.2.3" },
+      readNamespace: () => "orch",
+    });
+    expect(resolved.namespace).toBe("sandboxes");
+    expect(resolved.sandboxHost).toBe("orch-runner-0.orch-runner");
+    expect(resolved.nodeName).toBeUndefined();
+  });
+
+  test("a missing namespace or sandboxHost is an error", () => {
+    expect(() => resolveKubernetesConfig(raw, { env: { POD_IP: "10.1.2.3" }, readNamespace: () => undefined })).toThrow("namespace is not set");
+    expect(() => resolveKubernetesConfig(raw, noCluster)).toThrow("namespace is not set");
+    expect(() => resolveKubernetesConfig({ ...raw, namespace: "orch" }, noCluster)).toThrow("sandboxHost is not set and POD_IP is empty");
+  });
+
+  test("sandboxHost must be an IP or a DNS name", () => {
+    for (const sandboxHost of ["10.1.2.3", "fd00::3", "runner.orch.svc.cluster.local"]) {
+      expect(resolveKubernetesConfig({ ...raw, namespace: "orch", sandboxHost }, noCluster).sandboxHost).toBe(sandboxHost);
+    }
+    for (const sandboxHost of ["runner orch", "http://runner", "runner;x", "-runner"]) {
+      expect(() => resolveKubernetesConfig({ ...raw, namespace: "orch", sandboxHost }, noCluster)).toThrow("is neither an IP address nor a DNS name");
+    }
+  });
+  test("sandboxHost rejects loopback, unspecified and localhost values", () => {
+    for (const sandboxHost of [
+      "localhost",
+      "127.0.0.1",
+      "127.23.45.67",
+      "0.0.0.0",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::",
+      "0:0:0:0:0:0:0:0",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:0.0.0.0",
+    ]) {
+      expect(() => resolveKubernetesConfig({ ...raw, namespace: "orch", sandboxHost }, noCluster)).toThrow(
+        sandboxHost === "localhost" ? "must not be localhost" : "is a loopback or unspecified address",
+      );
+    }
+  });
+});

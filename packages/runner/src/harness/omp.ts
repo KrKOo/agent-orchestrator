@@ -128,7 +128,8 @@ export const ompAdapter: HarnessAdapter = {
     if (run.trust === "owner") {
       for (const d of ["agents", "skills"]) {
         const host = join(homedir(), ".omp", "agent", d);
-        if (existsSync(host)) mounts.push({ hostPath: host, containerPath: `/orch/omp-user/${d}`, readonly: true });
+        // Optional: a kubernetes runner whose HOME is outside its data PVC cannot mount them; the run goes on without.
+        if (existsSync(host)) mounts.push({ hostPath: host, containerPath: `/orch/omp-user/${d}`, readonly: true, optional: true });
       }
     }
     return mounts;

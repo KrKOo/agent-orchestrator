@@ -59,10 +59,11 @@ flowchart LR
   - Re-validates trust runner-side (`rejectReason`), then loops over steps with a `TemplateContext` (`{{inputs.x}}`, `{{steps.<id>.output}}` via `renderTemplate`).
   - Agent steps run `omp acp` over ACP (`acp-session.ts`). Output and findings come back through the per-run MCP server (`mcp-output.ts`, `/mcp/<runId>`, bearer secret).
   - Model switches (`model-switch.ts` `HarnessModelState`, `applyModels` in `job.ts`): config files are rewritten at once, the main model switches live via `session/set_config_option`; other roles restart `omp acp` before the next agent turn and `session/load` the same session (omp 18.22.2 only finds it after `prepareLoadArgv` links it into its default session dir).
-- **Sandbox** (`runner/src/sandbox/docker.ts`), per run:
-  - Containers/networks/volumes: `--internal` network `orch-net-<runId>`, squid `orch-egress-<runId>` (`renderSquidConf` in `sandbox/egress.ts`), run container `orch-run-<runId>`, home volume `orch-home-<runId>` (removed in `destroy()` and by `main.ts:reapDocker`).
+- **Sandbox** (`SandboxProvider` in `runner/src/sandbox/types.ts`; `config.sandbox.provider` picks docker or kubernetes in `main.ts`). The provider's `sandboxHost` is where the sandbox reaches the runner's MCP/gateway ports (`hostUrl` in `sandbox/files.ts`; squid acl, MCP URL, models.yml); `reap()` removes leftovers at startup.
+  - Docker (`sandbox/docker.ts`), per run: `--internal` network `orch-net-<runId>`, squid `orch-egress-<runId>` (`renderSquidConf` in `sandbox/egress.ts`), run container `orch-run-<runId>`, home volume `orch-home-<runId>` (removed in `destroy()` and by `reap()`). `sandboxHost` is `host.docker.internal`.
   - Hardening: `--cap-drop ALL`, no-new-privileges, host uid, no root inside; `$HOME` is the per-run volume (not tmpfs, which counts against `--memory`), `/tmp` tmpfs.
   - Secrets: passed via `-e NAME` (docker env), never in argv. The gateway bearer is the only secret inside the sandbox; GitHub credentials stay on the server.
+  - Kubernetes (`sandbox/kubernetes.ts`, design comment at the top; `deploy/kubernetes.md`): `kubectl` behind `KubeClient`. Per run (`<r>` lowercased run id, labels `orch.runner`/`orch.run`/`orch.role`): NetworkPolicies `orch-run-<r>`/`orch-egress-<r>` first, then squid.conf Secret + egress Pod + ClusterIP Service `orch-egress-<r>`, then env Secret (`envFrom`) + sandbox Pod `orch-run-<r>` (restricted pod security, runner uid, pinned to `NODE_NAME`). Mounts are subPaths of the data PVC (`dataClaim`, mounted at `dataDir` in the runner pod; `mountToSubPath`); `$HOME` is `runs/<runId>/home`, recreated per attempt and seeded from the image's `/home/agent` by an init container; `/tmp` is a memory emptyDir. `destroy()`/`reap()` delete `RUN_OBJECT_KINDS` by label. The provider's `sandboxHost` comes from `sandbox.kubernetes.sandboxHost` (default `POD_IP`).
 - **Retry**: reuses the same run id with a `resumeFrom` cursor. `resumeRunnerId` pins `local_path` runs to the runner that holds the worktree. ACP sessions do not resume; agent steps restart fresh.
 
 ## Key Directories
@@ -75,7 +76,7 @@ flowchart LR
 | `packages/runner/src` | `connection.ts` (WS + backoff + RPC), `outbox.ts` (durable seq'd events), `job.ts`, `acp-session.ts`, `harness/omp.ts`, `sandbox/`, `gateway.ts` (supervises `omp auth-broker`/`auth-gateway`), `mcp-output.ts`, `workspace.ts`, `git.ts`, `fs-rpc.ts`, `library.ts` (skills/commands scan) |
 | `packages/web/src` | `main.tsx` (router + QueryClient), `routes/` (Flows, FlowEditor, Runs, RunView, Runners), `components/`, `api.ts`, `ws.ts`, `runState.ts` |
 | `docker/sandbox-omp`, `docker/egress` | Sandbox image (debian trixie, build tools, sha256-pinned `omp`/`mise`/`rustup`; runtimes pinned in `mise.toml`; `sandbox-guide.md` → `~/.omp/agent/AGENTS.md`) and squid egress image |
-| `deploy/` | `server.Dockerfile`, `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs |
+| `deploy/` | `server.Dockerfile`, `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI) |
 | `scripts/build-images.ts` | Builds `orch/sandbox-omp:latest` and `orch/egress:latest` |
 
 ## Development Commands
@@ -126,7 +127,8 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - **Security invariants (do not weaken)**:
   - Untrusted runs: no `local_path` workspace, no action steps, no `approval: ask`, no open network. These are checked on both server and runner.
   - PR title/body are wrapped in `<untrusted_pr_text>`; comments go through `neutralizeMentions`.
-  - Runner paths must pass `allowedRoots` (realpathed); mount paths go through `assertMountPath`.
+  - Runner paths must pass `allowedRoots` (realpathed); mount paths go through `assertMountPath` (docker).
+  - Kubernetes sandboxes mount only realpathed subPaths of the data PVC; a non-`optional` mount outside `dataDir` fails the run. Pods are created only after the run's NetworkPolicies; the run env goes through a Secret, never argv or the Pod spec.
   - WS close codes: 4401 unauthorized, 4403 bad Origin, 4404 not found, 4409 replaced connection.
 
 ## Important Files
@@ -135,8 +137,8 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - Wiring: `packages/server/src/app.ts`. WS routes are registered **before** REST so `/api/runs/:id/stream` isn't shadowed; the `*` fallback serves `packages/web/dist`.
 - Config parsing:
   - `packages/server/src/config.ts`: `ORCH_SERVER_CONFIG`, default `./orch.server.json`; a missing file means all defaults; relative paths resolve against the config file's directory; `auth.mode:"github"` requires `github.kind:"app"`.
-  - `packages/runner/src/config.ts`: `ORCH_RUNNER_CONFIG`, default `~/.agent-orchestrator/runner.json`.
-- Example configs: `deploy/orch.server.example.json`, `deploy/runner.example.json`, `deploy/runner.laptop.example.json`. Local `orch.server.json` / `orch.runner.json` are gitignored and may hold secrets; never commit or print them.
+  - `packages/runner/src/config.ts`: `ORCH_RUNNER_CONFIG`, default `~/.agent-orchestrator/runner.json`. `sandbox.kubernetes` defaults come from the pod (`resolveKubernetesConfig`: service-account namespace, `POD_IP`, `NODE_NAME`).
+- Example configs: `deploy/orch.server.example.json`, `deploy/runner.example.json`, `deploy/runner.laptop.example.json`, `deploy/runner.kubernetes.example.json`. Local `orch.server.json` / `orch.runner.json` are gitignored and may hold secrets; never commit or print them.
 - `packages/web/vite.config.ts`: dev proxy for `/api` and `/auth` (rewrites Origin to the server's), plus regex key `^/runner/ws$` so the `/runners` SPA route isn't proxied.
 - `data/orch.sqlite`: live local DB (~640 MB). Never read, modify, or commit it.
 

@@ -52,6 +52,9 @@ function sh(cwd: string, ...argv: string[]): string {
 /** Runs the harness argv-independent fake agent locally instead of in a container. */
 class FakeSandboxProvider implements SandboxProvider {
   readonly id = "docker" as const;
+  /** The provider's sandbox-side runner address; the models.yml gateway URL is built from it. */
+  sandboxHost = "host.docker.internal";
+  reap = async () => {};
   specs: CreateSandbox[] = [];
   /** Every argv passed to `exec`, in order (asserts e.g. the naming call's `--no-session`). */
   argvs: string[][] = [];
@@ -201,6 +204,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: { authorName: "Orch Test", authorEmail: "orch@test" },
+    sandbox: { provider: "docker" },
   };
   ghRoot = join(root, "gh");
   const work = join(root, "pr-work");
@@ -421,6 +425,17 @@ describe("runJob", () => {
     );
   });
 
+  test("models.yml points the gateway at the provider's sandboxHost", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    sandboxes.sandboxHost = "10.0.0.5";
+    const { deps } = harnessDeps(sandboxes);
+    await runJob(assigned({ steps: [{ kind: "prompt", id: "hello", name: "Hello", prompt: "Say hello" }] }), deps, new AbortController().signal);
+
+    const models = sandboxes.specs[0]!.files.find((f) => f.path === "models.yml")!;
+    expect(models.content).toContain('baseUrl: "http://10.0.0.5:7804"');
+    expect(models.content).not.toContain("host.docker.internal");
+  });
+
   test("slash step runs omp -p with the command, streams events, and outputs the final text", async () => {
     const provider = new FakeSandboxProvider();
     const { deps, events, sent } = harnessDeps(provider);
@@ -456,7 +471,7 @@ describe("runJob", () => {
     /** Real per-run MCP endpoint; `getSpec` wired like `runJob` does. */
     const withRealMcp = async (deps: JobDeps): Promise<McpOutputServer> => {
       deps.config = { ...config, ports: { ...config.ports, mcp: mcpPort++ } };
-      return await startMcpServer(deps.config);
+      return await startMcpServer(deps.config, "host.docker.internal");
     };
 
     test("declared fields: prompt asks for submit_output, submitted object lands in step.finished and later templates", async () => {
@@ -1317,7 +1332,7 @@ describe("runJob", () => {
     test("value: a structured stop breaks out mid-body, skipping the rest of the body", async () => {
       const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
       deps.config = { ...config, ports: { ...config.ports, mcp: 7899 } };
-      deps.mcp = await startMcpServer(deps.config);
+      deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
       const run = assigned({
         steps: [
           { kind: "shell", id: "count", name: "Count", command: `${bump(".count")}[ $n -ge 2 ] && printf true || printf false` },

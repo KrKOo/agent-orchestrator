@@ -74,6 +74,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: {},
+    sandbox: { provider: "docker" },
   };
   // The local clone (a task repo localPath) with a GitHub-shaped origin, like job.test.ts sets up.
   repoPath = join(root, "repo");
