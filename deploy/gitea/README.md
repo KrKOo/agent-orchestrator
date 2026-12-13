@@ -6,7 +6,15 @@ A self-hosted Gitea next to the orchestrator, for:
 - **Repos without upstream write access**: an internal copy of a project where runs commit and push branches and
   humans review them, before anything goes upstream through the user's own account.
 
-Single node, SQLite, separate compose project `orch-gitea` (`compose.yml` here), independent of `deploy/compose.yml`.
+Single instance with SQLite, independent of the orch control plane (`deploy/compose.yml`). Deployment options:
+
+- **Docker Compose**: separate compose project `orch-gitea` (`compose.yml` here), described in this file.
+- **Kubernetes**: Kustomize manifests in [`kubernetes/`](kubernetes/README.md), same image and settings; that
+  README replaces "Startup", "Initial admin", "Backup and restore" and "Upgrades".
+
+"Agent credentials", "Runner network reachability" and "Workflows" apply to both. With Kubernetes, run the `gitea`
+commands through `kubectl exec` (`$kg` in `kubernetes/README.md`) instead of `$gc exec gitea`, and read
+`GITEA_DOMAIN`/`GITEA_ROOT_URL`/`GITEA_SSH_PORT` as the overlay's `GITEA__server__*` settings.
 
 The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
 indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
