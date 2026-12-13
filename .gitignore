@@ -5,3 +5,4 @@ data
 .DS_Store
 orch.server.json
 orch.runner.json
+.env

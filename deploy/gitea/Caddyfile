@@ -1,0 +1,7 @@
+{$GITEA_DOMAIN} {
+	# Git pushes and LFS uploads arrive as single large request bodies.
+	request_body {
+		max_size 2GB
+	}
+	reverse_proxy gitea:3000
+}
