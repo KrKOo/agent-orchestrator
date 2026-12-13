@@ -237,10 +237,9 @@ describe("ManagerInbox", () => {
     aborted.abort();
     await waiting;
 
-    const delivered = Promise.withResolvers<void>();
     inbox.push([msg(1, "wake up")]);
-    await inbox.wait(delivered.signal, 60_000);
-    delivered.resolve();
+    // Items are already queued: the wait returns at once, with no timeout or abort involved.
+    await inbox.wait(new AbortController().signal, 60_000);
     expect(inbox.drain().map((m) => m.seq)).toEqual([1]);
   });
 });
@@ -252,7 +251,8 @@ describe("manager loop", () => {
     const inbox = new ManagerInbox();
     inbox.push([msg(1, "Do the thing."), msg(2, "Second line.")]);
     deps.inbox = inbox;
-    const run = assignedManager("You are the manager.", { taskId: "task1", title: "Fix the bug", brief: "Task brief.\nTwo lines." });
+    // `echo` makes the fake agent stream the whole prompt back.
+    const run = assignedManager("You are the manager. echo", { taskId: "task1", title: "Fix the bug", brief: "Task brief.\nTwo lines." });
     await runJob(run, deps, new AbortController().signal);
 
     expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
@@ -284,7 +284,8 @@ describe("manager loop", () => {
       events.push(draft);
       if (!delivered && draft.type === "acp.update" && draft.stepId === "manager") {
         delivered = true;
-        inbox.push([msg(2, "batch a"), msg(3, "batch b"), msg(2, "duplicate ignored")]);
+        // `echo`: the batch turn holds only these items, so they carry the fake agent's echo keyword.
+        inbox.push([msg(2, "batch a echo"), msg(3, "batch b"), msg(2, "duplicate ignored")]);
       }
     };
     await runJob(run, deps, new AbortController().signal);
@@ -445,7 +446,7 @@ describe("rejectReason: manager and overrides", () => {
         harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
         steps: [
           { kind: "prompt", id: "manager", name: "Manager", prompt: "M", timeoutSec: 0 },
-          { kind: "git_commit", id: "c", name: "C", messageFrom: "manager" },
+          { kind: "prompt", id: "extra", name: "Extra", prompt: "More", timeoutSec: 0 },
         ],
       }),
     });
@@ -567,7 +568,7 @@ describe("JobManager capacity and inbox", () => {
     const { deps, events, sent } = managerDeps(sandboxes);
     const manager = new JobManager(deps);
     try {
-      const run = assignedManager("Manage.", { taskId: "task1", title: "T", brief: "B" });
+      const run = assignedManager("Manage. echo", { taskId: "task1", title: "T", brief: "B" });
       // Delivered before `assign`: the loop must drain them in its first turn.
       manager.deliverInbox(run.runId, [msg(1, "early item")]);
       const finished = Promise.withResolvers<void>();
@@ -591,7 +592,8 @@ describe("JobManager capacity and inbox", () => {
     const manager = new JobManager(deps);
     try {
       const holder = assignedManager("Manage.", { taskId: "task1", title: "T", brief: "B" });
-      const replacement = assignedManager("Manage again.", { taskId: "task1", title: "T", brief: "B" });
+      // `echo`: its first turn streams back whichever inbox copy it drained.
+      const replacement = assignedManager("Manage again. echo", { taskId: "task1", title: "T", brief: "B" });
       const holderDone = Promise.withResolvers<void>();
       const replacementDone = Promise.withResolvers<void>();
       const send = deps.send;

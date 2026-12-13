@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { integrationBranch, type TaskRow } from "@orch/protocol";
+import { integrationBranch, type TaskMessage, type TaskRow } from "@orch/protocol";
 import { eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { schema } from "../src/db";
@@ -42,7 +42,7 @@ describe("tasks API", () => {
     expect(task).toMatchObject({ title: "Fix the login flow", status: "active", inboxAckedSeq: 0 });
     expect(task.settings.repos[0]!.github).toBe("acme/app");
 
-    const detail = (await call("GET", `/api/tasks/${task.id}`)).json as { messages: { seq: number; role: string; text: string }[] };
+    const detail = (await call("GET", `/api/tasks/${task.id}`)).json as { messages: TaskMessage[] };
     expect(detail.messages).toEqual([{ taskId: task.id, seq: 1, role: "user", text: "please fix", ts: expect.any(Number) }]);
 
     const managers = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, task.id)).all();
