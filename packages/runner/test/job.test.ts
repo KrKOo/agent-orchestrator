@@ -2316,8 +2316,9 @@ describe("runJob", () => {
         expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
         expect(snapOf(finishedOf(events, "snap")[0]!).files).toEqual([".gitattributes", "x.txt"]);
         expect(existsSync(join(marks, "filter"))).toBe(false);
-        // The trap is armed: git with the runner's environment runs the filter on that file.
-        Bun.spawnSync(["git", "hash-object", "x.txt"], { cwd: join(config.dataDir, "worktrees", run.runId) });
+        // The trap is armed: git with the runner's environment runs the filter on that file. `env` is explicit because
+        // Bun.spawnSync otherwise passes the startup environment, without the variable `withEnv` set.
+        Bun.spawnSync(["git", "hash-object", "x.txt"], { cwd: join(config.dataDir, "worktrees", run.runId), env: process.env });
         expect(existsSync(join(marks, "filter"))).toBe(true);
       });
     });
