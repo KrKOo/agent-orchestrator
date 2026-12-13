@@ -11,6 +11,15 @@ const AuthConfig = z.discriminatedUnion("mode", [
     /** HMAC-SHA256 key for the `orch_session` cookie. */
     sessionSecret: z.string().min(32, "sessionSecret must be at least 32 characters"),
   }),
+  z.object({
+    mode: z.literal("password"),
+    /** The single login; renaming it ends existing sessions. */
+    username: z.string().min(1),
+    /** Plaintext in the config file: protect the file like the other secrets. */
+    password: z.string().min(12, "password must be at least 12 characters"),
+    /** HMAC-SHA256 key for the `orch_session` cookie; rotate it to end existing sessions. */
+    sessionSecret: z.string().min(32, "sessionSecret must be at least 32 characters"),
+  }),
 ]);
 
 const trimSlash = (u: string): string => u.replace(/\/+$/, "");
