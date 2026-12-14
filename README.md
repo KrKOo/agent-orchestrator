@@ -262,6 +262,80 @@ restarted on the next one with a summary of the task, its child runs and the cha
 "needs input" and your next message restarts it. Manager runs count against the runner's `maxManagers` (default 1), not
 `maxConcurrentJobs`, so a one-slot runner can still run the manager's children.
 
+## Matrix control (Element)
+
+Tasks can also be driven from Matrix rooms (Element or any other client). The server runs a bot that relays a task's
+manager replies into its rooms and turns messages there into chat messages of the task.
+
+**Setup.** Register a Matrix account for the bot, get its access token (Element: Settings → Help & About → Access token,
+or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.json`:
+
+```json
+{
+  "matrix": {
+    "homeserverUrl": "https://matrix.example.org",
+    "accessToken": "syt_…",
+    "userId": "@orch-bot:example.org",
+    "allowedUsers": ["@me:example.org"],
+    "notifyRuns": false,
+    "taskSettings": {
+      "repos": [{ "github": "acme/app", "localPath": "/srv/repos/app" }],
+      "managerModels": { "model": "anthropic/claude-sonnet-4-5" }
+    }
+  }
+}
+```
+
+`userId` is optional (resolved via `/account/whoami`). Restart the server, then invite the bot to a room; it joins
+invites from `allowedUsers` only. The bot has **no end-to-end encryption**: use unencrypted rooms, it cannot read
+encrypted ones. On its very first start the bot skips existing room history and only joins pending invites. After a
+restart or outage it catches up on the messages it missed, up to 1,000 per room; if a room had more, the bot says so
+there, and the oldest ones are not handled.
+
+**Room model.** A room follows at most one task (a task may have several rooms). In a bound room, plain text goes to the
+task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
+Status changes (needs input, done, active again) arrive as notices, except those made from the room itself. Plain text in
+an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
+the room to it; without `taskSettings` the bot answers with a hint.
+
+| Command | Effect |
+|---|---|
+| `!help` | Command summary |
+| `!tasks` (`!managers`) | Lists non-archived tasks: number, short id, title, status, manager run status, running/total child runs; `*` marks this room's task |
+| `!use <n\|id>` / `!leave` | Bind / unbind this room |
+| `!new <title>` | Creates a task with `taskSettings` and binds the room |
+| `!status [n\|id]` | Task status, manager run, integration branch and final PR per repo, child runs by status |
+| `!runs [n\|id]` | Child runs with status and PR links |
+| `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
+| `!done`, `!archive`, `!reopen [n\|id]` | Sets the task status |
+| `!stop [n\|id]` | Stops the task's manager run |
+
+Without an argument a command acts on the room's task. `<n>` is a number from the room's last `!tasks` listing (kept in
+memory, so gone after a server restart); anything else matches task ids by prefix, archived tasks included.
+
+- `notifyRuns` (default off): also relay child run events (finished, waiting on an intervention, …) as one-line notices.
+- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). Without it, Matrix can only
+  attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
+
+**Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
+single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR
+output, so only invite people who may read that into bound rooms. Everything the bot sends carries an empty
+`m.mentions`, so `@room` or a user id inside relayed text notifies nobody. The access token is never logged and is
+redacted from homeserver error messages.
+
+**Rate limits and failures.** On a 429 the bot waits at least the requested `retry_after` before its next sync or send.
+A send that fails with a 429, a 5xx, a network error or a timeout is retried with backoff (same transaction id, so the
+homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped. Later messages to that room
+wait for the retries, so they keep their order. Joining an invited room is retried the same way (up to 10 tries over a
+few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and skipped. Every request to the
+homeserver has a timeout.
+
+**Restarts.** The sync position is stored only after a batch of events is handled, so a crash mid-batch delivers the
+batch again rather than losing it. Every handled event is recorded, a task change in the same database transaction as
+its record, so a redelivered message never creates a second task or reaches the manager twice. A message whose handling
+fails unexpectedly is not recorded: the batch is retried, and after three failed tries the bot gives up on that message
+and says so in the room.
+
 ## Loops
 
 A flow is a flat list of steps; a **`loop` step** ("Repeat from…") ends a loop body that starts at an earlier step `to`.

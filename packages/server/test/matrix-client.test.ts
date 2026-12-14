@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { MatrixClient, MatrixError } from "../src/matrix-client";
 
 const HS = "https://hs.test";
+/** Distinctive enough that finding it in a message proves a leak. */
+const TOKEN = "syt_secret_123";
 
 interface Call {
   url: URL;
@@ -21,12 +23,30 @@ function fakeFetch(responses: (() => Response)[]): { fetch: typeof fetch; calls:
   return { fetch: fn as typeof fetch, calls };
 }
 
-const json = (body: unknown, status = 200) => () => Response.json(body, { status });
+const json = (body: unknown, status = 200, headers?: Record<string, string>) => () => Response.json(body, { status, headers });
 
 function client(responses: (() => Response)[], userId?: string) {
   const f = fakeFetch(responses);
-  const c = new MatrixClient({ homeserverUrl: HS, accessToken: "tok", fetch: f.fetch, ...(userId ? { userId } : {}) });
+  const c = new MatrixClient({ homeserverUrl: HS, accessToken: TOKEN, fetch: f.fetch, ...(userId ? { userId } : {}) });
   return { c, calls: f.calls };
+}
+
+/** A fetch that never answers; it rejects (like fetch) once `init.signal` aborts. */
+const hangingFetch = (async (_input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+  const { promise, reject } = Promise.withResolvers<Response>();
+  const signal = init.signal!;
+  if (signal.aborted) reject(signal.reason);
+  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  return promise;
+}) as typeof fetch;
+
+async function failure(p: Promise<unknown>): Promise<MatrixError> {
+  const err = await p.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  expect(err).toBeInstanceOf(MatrixError);
+  return err as MatrixError;
 }
 
 function body(call: Call): Record<string, unknown> {
@@ -38,8 +58,8 @@ describe("MatrixClient", () => {
     const { c, calls } = client([json({ user_id: "@bot:ex.org" })]);
     expect(await c.whoami()).toBe("@bot:ex.org");
     expect(calls[0]!.url.pathname).toBe("/_matrix/client/v3/account/whoami");
-    expect(new Headers(calls[0]!.init.headers).get("Authorization")).toBe("Bearer tok");
-    expect(calls[0]!.url.search).not.toContain("tok");
+    expect(new Headers(calls[0]!.init.headers).get("Authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(calls[0]!.url.search).not.toContain(TOKEN);
   });
 
   test("sync keeps only plain text messages and reports invites", async () => {
@@ -97,6 +117,7 @@ describe("MatrixClient", () => {
       nextBatch: "s2",
       messages: [{ roomId: "!a:ex.org", eventId: "$1", sender: "@me:ex.org", body: "hello", msgtype: "m.text" }],
       invites: [{ roomId: "!b:ex.org", inviter: "@me:ex.org" }],
+      truncated: [],
     });
     const url = calls[0]!.url;
     expect(url.pathname).toBe("/_matrix/client/v3/sync");
@@ -122,7 +143,7 @@ describe("MatrixClient", () => {
     };
     const { c, calls } = client([json({ user_id: "@bot:ex.org" }), json(sync)]);
     await c.whoami();
-    expect(await c.sync({ timeoutMs: 0 })).toEqual({ nextBatch: "s1", messages: [], invites: [] });
+    expect(await c.sync({ timeoutMs: 0 })).toEqual({ nextBatch: "s1", messages: [], invites: [], truncated: [] });
     expect(calls[1]!.url.searchParams.has("since")).toBe(false);
   });
 
@@ -147,9 +168,26 @@ describe("MatrixClient", () => {
     });
     expect(txns.every((t) => t.length > 0)).toBe(true);
     expect(new Set(txns).size).toBe(3);
-    expect(body(calls[0]!)).toEqual({ msgtype: "m.text", body: "plain" });
-    expect(body(calls[1]!)).toEqual({ msgtype: "m.text", body: "rich", format: "org.matrix.custom.html", formatted_body: "<b>rich</b>" });
-    expect(body(calls[2]!)).toEqual({ msgtype: "m.notice", body: "note" });
+    const noMentions = { "m.mentions": { user_ids: [], room: false } };
+    expect(body(calls[0]!)).toEqual({ msgtype: "m.text", body: "plain", ...noMentions });
+    expect(body(calls[1]!)).toEqual({
+      msgtype: "m.text",
+      body: "rich",
+      format: "org.matrix.custom.html",
+      formatted_body: "<b>rich</b>",
+      ...noMentions,
+    });
+    expect(body(calls[2]!)).toEqual({ msgtype: "m.notice", body: "note", ...noMentions });
+  });
+
+  test("text naming @room or a user id is sent with mentions disabled", async () => {
+    const { c, calls } = client([json({ event_id: "$a" })]);
+    const text = "@room please look, @alice:ex.org too";
+    await c.sendText("!a:ex.org", { body: text, html: text });
+    const sent = body(calls[0]!);
+    expect(sent.body).toBe(text);
+    expect(sent.formatted_body).toBe(text);
+    expect(sent["m.mentions"]).toEqual({ user_ids: [], room: false });
   });
 
   test("join posts to the encoded room", async () => {
@@ -162,30 +200,163 @@ describe("MatrixClient", () => {
 
   test("an error status becomes a MatrixError without the token", async () => {
     const { c } = client([json({ errcode: "M_FORBIDDEN", error: "not in room" }, 403)]);
-    const err = await c.join("!a:ex.org").catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(MatrixError);
-    expect((err as MatrixError).status).toBe(403);
-    expect((err as MatrixError).message).toContain("M_FORBIDDEN: not in room");
-    expect((err as MatrixError).message).not.toContain("tok");
+    const err = await failure(c.join("!a:ex.org"));
+    expect(err.status).toBe(403);
+    expect(err.message).toContain("M_FORBIDDEN: not in room");
+    expect(err.message).not.toContain(TOKEN);
+  });
+
+  test("a token echoed in the error body is redacted", async () => {
+    const { c } = client([json({ errcode: "M_UNKNOWN_TOKEN", error: `Unknown token ${TOKEN}` }, 401)]);
+    const err = await failure(c.whoami());
+    expect(err.status).toBe(401);
+    expect(err.message).not.toContain(TOKEN);
+    expect(err.message).toContain("M_UNKNOWN_TOKEN: Unknown token «redacted»");
+  });
+
+  test("a token echoed in a non-JSON error body is redacted", async () => {
+    const { c } = client([() => new Response(`<html>bad bearer ${TOKEN}</html>`, { status: 401 })]);
+    const err = await failure(c.whoami());
+    expect(err.status).toBe(401);
+    expect(err.message).not.toContain(TOKEN);
+    expect(err.message).toContain("bad bearer «redacted»");
   });
 
   test("a malformed success body becomes a MatrixError", async () => {
     const { c } = client([json({ nope: true })]);
-    const err = await c.sync({ timeoutMs: 0 }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(MatrixError);
-    expect((err as MatrixError).status).toBe(200);
+    expect((await failure(c.sync({ timeoutMs: 0 }))).status).toBe(200);
   });
 
-  test("a network failure becomes a MatrixError with status 0", async () => {
+  test("a network failure becomes a MatrixError with status 0, token redacted", async () => {
     const c = new MatrixClient({
       homeserverUrl: HS,
-      accessToken: "tok",
+      accessToken: TOKEN,
       fetch: (async (): Promise<Response> => {
-        throw new TypeError("connection refused");
+        throw new TypeError(`connection refused (Bearer ${TOKEN})`);
       }) as typeof fetch,
     });
-    const err = await c.whoami().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(MatrixError);
-    expect((err as MatrixError).status).toBe(0);
+    const err = await failure(c.whoami());
+    expect(err.status).toBe(0);
+    expect(err.message).toContain("connection refused");
+    expect(err.message).not.toContain(TOKEN);
+  });
+
+  // Real (20 ms) clock: the deadline is an `AbortSignal.timeout`, which fake timers do not drive.
+  test("a sync that outlasts its deadline fails with status 0", async () => {
+    const c = new MatrixClient({ homeserverUrl: HS, accessToken: TOKEN, fetch: hangingFetch, syncGraceMs: 20 });
+    const err = await failure(c.sync({ timeoutMs: 0 }));
+    expect(err.status).toBe(0);
+    expect(err.message).toContain("timed out");
+  });
+
+  test("a hanging sync the caller aborts returns null", async () => {
+    const c = new MatrixClient({ homeserverUrl: HS, accessToken: TOKEN, fetch: hangingFetch, syncGraceMs: 60_000 });
+    const ac = new AbortController();
+    const pending = c.sync({ since: "s1", timeoutMs: 0, signal: ac.signal });
+    ac.abort();
+    expect(await pending).toBeNull();
+  });
+
+  test("a 429 carries the requested wait", async () => {
+    const { c } = client([
+      json({ errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 1500 }, 429),
+      json({ errcode: "M_LIMIT_EXCEEDED" }, 429, { "Retry-After": "3" }),
+      json({ errcode: "M_UNKNOWN" }, 500, { "Retry-After": "3" }),
+    ]);
+    const limited = await failure(c.whoami());
+    expect(limited.status).toBe(429);
+    expect(limited.retryAfterMs).toBe(1500);
+    expect((await failure(c.whoami())).retryAfterMs).toBe(3000);
+    expect((await failure(c.whoami())).retryAfterMs).toBeUndefined();
+  });
+
+  // Real (20 ms) clock, as for the sync deadline above.
+  test("whoami, join and sendText time out instead of hanging", async () => {
+    const c = new MatrixClient({ homeserverUrl: HS, accessToken: TOKEN, fetch: hangingFetch, requestTimeoutMs: 20 });
+    // One at a time: a rejection nobody awaits yet would count as unhandled.
+    for (const call of [() => c.whoami(), () => c.join("!a:ex.org"), () => c.sendText("!a:ex.org", { body: "hi" })]) {
+      const err = await failure(call());
+      expect(err.status).toBe(0);
+      expect(err.message).toContain("timed out");
+    }
+  });
+
+  test("a request the caller aborts rejects with the abort, not a MatrixError", async () => {
+    const c = new MatrixClient({ homeserverUrl: HS, accessToken: TOKEN, fetch: hangingFetch, requestTimeoutMs: 60_000 });
+    const ac = new AbortController();
+    const pending = c.sendText("!a:ex.org", { body: "hi" }, { signal: ac.signal }).catch((e: unknown) => e);
+    ac.abort();
+    const err = await pending;
+    expect(err).not.toBeInstanceOf(MatrixError);
+  });
+
+  test("sendText uses a given transaction id", async () => {
+    const { c, calls } = client([json({ event_id: "$a" }), json({ event_id: "$b" })]);
+    await c.sendText("!a:ex.org", { body: "x" }, { txnId: "t1" });
+    await c.sendText("!a:ex.org", { body: "x" }, { txnId: "t1" });
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      "/_matrix/client/v3/rooms/!a%3Aex.org/send/m.room.message/t1",
+      "/_matrix/client/v3/rooms/!a%3Aex.org/send/m.room.message/t1",
+    ]);
+  });
+
+  const msg = (id: string, body: string) => ({ type: "m.room.message", event_id: id, sender: "@me:ex.org", content: { msgtype: "m.text", body } });
+  const limitedSync = (events: unknown[]) => ({
+    next_batch: "s2",
+    rooms: { join: { "!a:ex.org": { timeline: { limited: true, prev_batch: "p1", events } } } },
+  });
+
+  test("a limited timeline is completed from /messages back to since, oldest first", async () => {
+    const { c, calls } = client(
+      [
+        json(limitedSync([msg("$4", "four")])),
+        // `/messages` with dir=b answers newest first.
+        json({ chunk: [msg("$3", "three"), msg("$2", "two")], end: "p2" }),
+        json({ chunk: [msg("$1", "one")], end: "p3" }),
+        json({ chunk: [] }),
+      ],
+      "@bot:ex.org",
+    );
+    const res = await c.sync({ since: "s1", timeoutMs: 0 });
+    expect(res!.messages.map((m) => m.body)).toEqual(["one", "two", "three", "four"]);
+    expect(res!.truncated).toEqual([]);
+    const pages = calls.slice(1).map((call) => call.url);
+    expect(pages.every((u) => u.pathname === "/_matrix/client/v3/rooms/!a%3Aex.org/messages")).toBe(true);
+    expect(pages.map((u) => u.searchParams.get("from"))).toEqual(["p1", "p2", "p3"]);
+    expect(pages.every((u) => u.searchParams.get("to") === "s1" && u.searchParams.get("dir") === "b")).toBe(true);
+  });
+
+  test("a gap longer than the backfill cap is reported as truncated", async () => {
+    const pages = Array.from({ length: 10 }, (_, i) => json({ chunk: [msg(`$p${i}`, `page ${i}`)], end: `p${i + 2}` }));
+    const { c, calls } = client([json(limitedSync([msg("$n", "newest")])), ...pages], "@bot:ex.org");
+    const res = await c.sync({ since: "s1", timeoutMs: 0 });
+    expect(calls).toHaveLength(11);
+    expect(res!.truncated).toEqual(["!a:ex.org"]);
+    expect(res!.messages.at(0)!.body).toBe("page 9");
+    expect(res!.messages.at(-1)!.body).toBe("newest");
+  });
+
+  test("an empty /messages page that still has an end does not stop the backfill", async () => {
+    const { c, calls } = client(
+      [json(limitedSync([msg("$2", "two")])), json({ chunk: [], end: "p2" }), json({ chunk: [msg("$1", "one")] })],
+      "@bot:ex.org",
+    );
+    const res = await c.sync({ since: "s1", timeoutMs: 0 });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.url.searchParams.get("from")).toBe("p2");
+    expect(res!.messages.map((m) => m.body)).toEqual(["one", "two"]);
+    expect(res!.truncated).toEqual([]);
+  });
+
+  test("the first sync (no since) does not backfill", async () => {
+    const { c, calls } = client([json(limitedSync([msg("$1", "one")]))], "@bot:ex.org");
+    const res = await c.sync({ timeoutMs: 0 });
+    expect(calls).toHaveLength(1);
+    expect(res!.messages.map((m) => m.body)).toEqual(["one"]);
+  });
+
+  test("a failed backfill fails the sync, so its since is not advanced", async () => {
+    const { c } = client([json(limitedSync([])), json({ errcode: "M_UNKNOWN" }, 502)], "@bot:ex.org");
+    expect((await failure(c.sync({ since: "s1", timeoutMs: 0 }))).status).toBe(502);
   });
 });

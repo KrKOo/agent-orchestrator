@@ -22,7 +22,7 @@ import {
 import { and, asc, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { insertRun } from "./createRun";
-import { schema, type Db } from "./db";
+import { schema, type Db, type Tx } from "./db";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
@@ -76,9 +76,10 @@ export const MANAGER_STOPPED_TEXT = "The manager was stopped before it finished.
 
 /**
  * Appends one chat row: `seq` is `max(seq) + 1` for the task, computed in the same transaction that
- * bumps `tasks.updated_at`, so two concurrent appends can never take the same seq.
+ * bumps `tasks.updated_at`, so two concurrent appends can never take the same seq. `inTx` runs inside that
+ * transaction (see `TaskService.create`).
  */
-export function appendTaskMessage(db: Db, values: Omit<typeof taskMessages.$inferInsert, "seq">): TaskMessage {
+export function appendTaskMessage(db: Db, values: Omit<typeof taskMessages.$inferInsert, "seq">, inTx?: (tx: Tx) => void): TaskMessage {
   const row = db.transaction((tx) => {
     const next =
       tx
@@ -88,6 +89,7 @@ export function appendTaskMessage(db: Db, values: Omit<typeof taskMessages.$infe
         .get()!.seq + 1;
     tx.insert(taskMessages).values({ ...values, seq: next }).run();
     tx.update(tasks).set({ updatedAt: Date.now() }).where(eq(tasks.id, values.taskId)).run();
+    inTx?.(tx);
     return tx
       .select()
       .from(taskMessages)
@@ -408,8 +410,10 @@ export class TaskService {
   /**
    * Creates the task, stores the first user message and starts the manager. The manager definition is built
    * before anything is stored: settings it cannot run with are a `TaskError` (400), not a task without a manager.
+   * `inTx` runs inside the transaction that stores the task, so a caller's own bookkeeping (the Matrix bridge's event
+   * dedupe and room binding) commits or rolls back together with it.
    */
-  create(body: CreateTaskBody, createdBy: string | null): TaskRow {
+  create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
     const now = Date.now();
     const task: TaskRecord = {
       id: ulid(),
@@ -427,6 +431,7 @@ export class TaskService {
     this.deps.db.transaction((tx) => {
       tx.insert(tasks).values(task).run();
       tx.insert(taskMessages).values({ taskId: task.id, seq: 1, role: "user", text: body.message, ts: now }).run();
+      opts.inTx?.(tx, task.id);
     });
     this.publishTask(task);
     this.publishMessage({ taskId: task.id, seq: 1, role: "user", text: body.message, ts: now });
@@ -486,20 +491,25 @@ export class TaskService {
 
   /**
    * Posts a chat message: free text, or the answer to an `ask_user` question (`answerTo` + `choice`).
-   * Reactivates a `done`/`needs_input` task; archived tasks reject.
+   * Reactivates a `done`/`needs_input` task; archived tasks reject. `inTx` runs inside the transaction that stores
+   * the message (see `create`).
    */
-  postMessage(id: string, body: PostTaskMessageBody): TaskMessage {
+  postMessage(id: string, body: PostTaskMessageBody, opts: { inTx?: (tx: Tx) => void } = {}): TaskMessage {
     const task = this.get(id);
     if (!task) throw new TaskError("Task not found", "not_found");
     if (task.status === "archived") throw new TaskError("Task is archived", "archived");
-    const message = appendTaskMessage(this.deps.db, {
-      taskId: id,
-      role: "user",
-      text: body.choice !== undefined ? `User picked "${body.choice}" for question #${body.answerTo}` : body.text.trim(),
-      ts: Date.now(),
-      ...(body.choice !== undefined ? { choice: body.choice } : {}),
-      ...(body.answerTo !== undefined ? { answerTo: body.answerTo } : {}),
-    });
+    const message = appendTaskMessage(
+      this.deps.db,
+      {
+        taskId: id,
+        role: "user",
+        text: body.choice !== undefined ? `User picked "${body.choice}" for question #${body.answerTo}` : body.text.trim(),
+        ts: Date.now(),
+        ...(body.choice !== undefined ? { choice: body.choice } : {}),
+        ...(body.answerTo !== undefined ? { answerTo: body.answerTo } : {}),
+      },
+      opts.inTx,
+    );
     if (task.status !== "active") {
       const updated = (this.deps.db
         .update(tasks)
