@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { TaskSettings } from "@orch/protocol";
 import { z } from "zod";
 
 const AuthConfig = z.discriminatedUnion("mode", [
@@ -57,6 +58,20 @@ const UiConfig = z.object({
   themesDir: z.string().min(1).nullable().default(null),
 });
 
+/** Matrix bot that controls tasks from chat rooms. Config errors name paths only, so the token never shows up in them. */
+const MatrixConfig = z.object({
+  homeserverUrl: z.url().transform(trimSlash),
+  /** Bot access token; never logged. */
+  accessToken: z.string().min(1),
+  /** Resolved via `/account/whoami` when omitted. */
+  userId: z.string().min(1).optional(),
+  /** Only these Matrix users may control the bot. */
+  allowedUsers: z.array(z.string().min(1)).min(1),
+  /** Settings of tasks created from Matrix. */
+  taskSettings: TaskSettings.optional(),
+  notifyRuns: z.boolean().default(false),
+});
+
 export const ServerConfigFile = z.object({
   bind: z
     .string()
@@ -67,11 +82,13 @@ export const ServerConfigFile = z.object({
   auth: AuthConfig.default({ mode: "none" }),
   github: GitHubConfig.nullable().default(null),
   ui: UiConfig.default({ theme: null, themesDir: null }),
+  matrix: MatrixConfig.nullable().default(null),
 });
 
 export type AuthConfig = z.infer<typeof AuthConfig>;
 export type GitHubConfig = z.infer<typeof GitHubConfig>;
 export type UiConfig = z.infer<typeof UiConfig>;
+export type MatrixConfig = z.infer<typeof MatrixConfig>;
 
 export const DEFAULT_MAX_CONCURRENT_PER_REPO = 2;
 
@@ -87,6 +104,7 @@ export interface ServerConfig {
   github: GitHubConfig | null;
   /** `themesDir` is absolute. */
   ui: UiConfig;
+  matrix: MatrixConfig | null;
 }
 
 export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
@@ -108,6 +126,7 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
     auth: cfg.auth,
     github: cfg.github?.kind === "app" ? { ...cfg.github, privateKeyPath: resolve(baseDir, cfg.github.privateKeyPath) } : cfg.github,
     ui: { theme: cfg.ui.theme, themesDir: cfg.ui.themesDir === null ? null : resolve(baseDir, cfg.ui.themesDir) },
+    matrix: cfg.matrix,
   };
 }
 
