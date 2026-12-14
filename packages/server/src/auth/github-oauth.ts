@@ -1,28 +1,11 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { and, eq, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { schema } from "../db";
 import type { AppDeps } from "../deps";
-import { clearSessionCookie, loginAllowed, setSessionCookie, type SessionUser } from "./session";
-
-const { users } = schema;
+import { clearSessionCookie, loginAllowed, setSessionCookie, upsertUser, type SessionUser } from "./session";
 
 export const STATE_COOKIE = "orch_oauth_state";
 const STATE_TTL_S = 600;
-
-/** Inserts or refreshes the user row; a stale row holding the same (renamed-away) login is dropped. */
-export function upsertUser(deps: Pick<AppDeps, "db">, user: SessionUser): void {
-  deps.db.transaction((tx) => {
-    tx.delete(users)
-      .where(and(eq(users.login, user.login), ne(users.id, user.id)))
-      .run();
-    tx.insert(users)
-      .values({ id: user.id, login: user.login, createdAt: Date.now() })
-      .onConflictDoUpdate({ target: users.id, set: { login: user.login } })
-      .run();
-  });
-}
 
 /** `/auth/login`, `/auth/callback`, `/auth/logout`; only mounted with `auth.mode === "github"`. */
 export function oauthRoutes(deps: AppDeps): Hono {

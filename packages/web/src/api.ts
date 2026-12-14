@@ -8,6 +8,7 @@ import type {
   FlowRow,
   FsListResult,
   InterventionAction,
+  LoginBody,
   MeResponse,
   PostTaskMessageInput,
   RunDetail,
@@ -26,7 +27,7 @@ import type {
 
 export const LOGIN_PATH = "/auth/login";
 
-/** Sends the browser through GitHub login; used when the server reports no valid session. */
+/** Sends the browser to log in: the server redirects to GitHub or to the `/login` form, depending on its auth mode. */
 export function redirectToLogin(): void {
   window.location.assign(LOGIN_PATH);
 }
@@ -42,7 +43,8 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** `authRedirect: false` keeps a 401 from leaving the page (the login form's own wrong-credentials answer). */
+async function request<T>(method: string, path: string, body?: unknown, opts: { authRedirect?: boolean } = {}): Promise<T> {
   const res = await fetch(path, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
@@ -58,7 +60,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       data = undefined;
     }
   }
-  if (res.status === 401) redirectToLogin();
+  if (res.status === 401 && opts.authRedirect !== false) redirectToLogin();
   if (!res.ok) {
     const err = (data ?? {}) as ApiError;
     const errors = err.errors ?? [];
@@ -71,6 +73,7 @@ const enc = encodeURIComponent;
 
 export const api = {
   me: () => request<MeResponse>("GET", "/api/me"),
+  login: (body: LoginBody) => request<MeResponse>("POST", "/auth/login", body, { authRedirect: false }),
   logout: () => request<void>("POST", "/auth/logout"),
   themes: () => request<ThemesResponse>("GET", "/api/themes"),
 
