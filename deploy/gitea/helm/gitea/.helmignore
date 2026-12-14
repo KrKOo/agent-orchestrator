@@ -1,0 +1,23 @@
+# Patterns to ignore when packaging the chart.
+.DS_Store
+# VCS
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+# Editors and backups
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.project
+.idea/
+*.tmproj
+.vscode/
+# Examples and docs live next to the chart; a filled copy of an example may hold secrets or site data.
+*.example.yaml
+README.md

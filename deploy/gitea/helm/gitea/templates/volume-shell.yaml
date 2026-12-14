@@ -1,0 +1,56 @@
+{{- if .Values.volumeShell.enabled -}}
+# Helper pod for cold backup and restore of the data volume (README, "Persistence and backups"). Render it with
+#   helm template <release> <chart> -n <ns> -f <site>.yaml --show-only templates/volume-shell.yaml \
+#     --set volumeShell.enabled=true | kubectl -n <ns> apply -f -
+# and apply it only while the Deployment is scaled to 0: the volume is ReadWriteOnce. Never enable it in a release.
+# Its name label deliberately differs from the Deployment's, so the Services never route to it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "gitea.fullname" . }}-volume-shell
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: gitea-volume-shell
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/part-of: orch
+spec:
+  restartPolicy: Never
+  enableServiceLinks: false
+  automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: shell
+      # Same image as the Deployment: it has tar and runs as uid 1000, so restored files keep the ownership Gitea
+      # expects.
+      image: {{ include "gitea.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command: ["sleep", "infinity"]
+      volumeMounts:
+        - name: data
+          mountPath: /var/lib/gitea
+        - name: tmp
+          mountPath: /tmp
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: {{ include "gitea.fullname" . }}-data
+    - name: tmp
+      emptyDir: {}
+{{- end }}
