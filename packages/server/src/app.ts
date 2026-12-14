@@ -9,6 +9,7 @@ import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
 import { oauthRoutes } from "./auth/github-oauth";
+import { passwordRoutes } from "./auth/password";
 import { requireSession, sessionUser } from "./auth/session";
 import { DEFAULT_MAX_CONCURRENT_PER_REPO, type ServerConfig } from "./config";
 import { createDb, type Db } from "./db";
@@ -173,6 +174,7 @@ export function createApp(deps: AppDeps): Hono {
   app.all("/runner/*", (c) => c.json({ error: "Not found" }, 404));
 
   if (deps.config.auth.mode === "github") app.route("/auth", oauthRoutes(deps));
+  if (deps.config.auth.mode === "password") app.route("/auth", passwordRoutes(deps));
 
   const webhooks = deps.webhooks;
   if (webhooks) {

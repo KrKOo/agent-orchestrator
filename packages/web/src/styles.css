@@ -770,6 +770,11 @@
   .page {
     padding: var(--space-4) var(--space-5);
   }
+  /* standalone (no sidebar) password-mode sign-in form */
+  .login-page {
+    max-width: 360px;
+    margin: 12vh auto 0;
+  }
   .page-header {
     display: flex;
     align-items: center;

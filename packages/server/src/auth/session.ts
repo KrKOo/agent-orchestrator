@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
@@ -8,6 +8,8 @@ import type { AppDeps } from "../deps";
 
 export const SESSION_COOKIE = "orch_session";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
+/** The single user of `auth.mode === "password"`; GitHub user ids are decimal, so it never clashes with one. */
+export const PASSWORD_USER_ID = "password";
 
 export interface SessionUser {
   id: string;
@@ -16,7 +18,7 @@ export interface SessionUser {
 
 declare module "hono" {
   interface ContextVariableMap {
-    /** Set by `requireSession`; null with `auth.mode === "none"`. */
+    /** Set by `requireSession`: the session user (GitHub or password login); null with `auth.mode === "none"`. */
     user: SessionUser | null;
   }
 }
@@ -55,21 +57,43 @@ export function loginAllowed(allowedLogins: string[], login: string): boolean {
   return allowedLogins.some((l) => l.toLowerCase() === login.toLowerCase());
 }
 
+/** Inserts or refreshes the user row; a stale row holding the same (renamed-away) login is dropped. */
+export function upsertUser(deps: Pick<AppDeps, "db">, user: SessionUser): void {
+  const { users } = schema;
+  deps.db.transaction((tx) => {
+    tx.delete(users)
+      .where(and(eq(users.login, user.login), ne(users.id, user.id)))
+      .run();
+    tx.insert(users)
+      .values({ id: user.id, login: user.login, createdAt: Date.now() })
+      .onConflictDoUpdate({ target: users.id, set: { login: user.login } })
+      .run();
+  });
+}
+
 /**
- * The logged-in user behind the request's `orch_session` cookie (null when absent/invalid, when the login
- * is no longer allowed, or the user row is gone). Always null with `auth.mode === "none"`.
+ * The logged-in user behind the request's `orch_session` cookie, or null when it is absent/invalid, the user row
+ * is gone, or the user does not fit the auth mode: GitHub mode needs a still-allowed GitHub login (never the
+ * password user), password mode needs the password user under the configured username (a renamed username
+ * invalidates old cookies; a GitHub cookie signed with a reused secret is refused). Always null with
+ * `auth.mode === "none"`.
  */
 export function sessionUser(deps: Pick<AppDeps, "config" | "db">, c: Context): SessionUser | null {
   const auth = deps.config.auth;
-  if (auth.mode !== "github") return null;
+  if (auth.mode === "none") return null;
   const cookie = getCookie(c, SESSION_COOKIE);
   const user = cookie ? verifySession(auth.sessionSecret, cookie) : null;
-  if (!user || !loginAllowed(auth.allowedLogins, user.login)) return null;
+  if (!user) return null;
+  const fits =
+    auth.mode === "github"
+      ? user.id !== PASSWORD_USER_ID && loginAllowed(auth.allowedLogins, user.login)
+      : user.id === PASSWORD_USER_ID && user.login === auth.username;
+  if (!fits) return null;
   const row = deps.db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, user.id)).get();
   return row ? user : null;
 }
 
-/** `/api/*` guard: with GitHub auth a valid session is required (401 otherwise); sets `c.var.user`. */
+/** `/api/*` guard: with GitHub or password auth a valid session is required (401 otherwise); sets `c.var.user`. */
 export function requireSession(deps: Pick<AppDeps, "config" | "db">): MiddlewareHandler {
   return async (c, next) => {
     if (deps.config.auth.mode === "none") {

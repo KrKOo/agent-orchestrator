@@ -32,7 +32,7 @@ bun run dev     # server :7800 (serves packages/web/dist), runner, vite :5173
 bun test
 ```
 
-Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`).
+Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}` | `{mode:"password", username, password, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`).
 
 ### Sandbox guarantees
 
@@ -125,6 +125,26 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 ## Public control plane (M2)
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
+
+**Password login.** Without a GitHub App, protect the UI and API with one username and password
+([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
+
+```json
+"auth": { "mode": "password", "username": "admin", "password": "<≥12 chars>", "sessionSecret": "<≥32 chars>" }
+```
+
+- The web UI shows a sign-in form at `/login` (`POST /auth/login` with `{username, password}`); sessions are the same
+  30-day `orch_session` cookie as GitHub login, and the user is owner `password` for runs and runner tokens
+  (`runner-token create --owner <username>` after the first login).
+- The config file now holds a plaintext password: keep it owner-readable only and never commit it.
+- Changing `username` or `sessionSecret` ends existing sessions; changing only `password` does not, so rotate
+  `sessionSecret` with it.
+- Works with `github: null`, `pat` or `app`. Switching from GitHub mode with a GitHub login equal to `username`
+  replaces that user's row on first password login; their runs keep the old owner id.
+- Failed logins are throttled in the server, globally rather than per client (one account, and client IPs depend on
+  proxy setup): after a failure every login attempt, right password included, gets `429` with `Retry-After` for
+  250 ms, doubling with each consecutive failure up to 15 s. A successful login resets it. The counter is in memory
+  and restarts with the server. While someone keeps guessing, you may have to wait up to 15 s to log in yourself.
 
 A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Kustomize manifests in `deploy/gitea/kubernetes/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 

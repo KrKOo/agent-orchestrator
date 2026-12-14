@@ -4,11 +4,12 @@ import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tansta
 import { CircleUserRound, Compass, LogOut, Menu, MessagesSquare, Play, Server, Settings2, Workflow, X } from "lucide-react";
 import { type ReactNode, StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Link, Navigate, NavLink, Outlet, RouterProvider, useLocation } from "react-router";
+import { createBrowserRouter, Link, Navigate, NavLink, Outlet, RouterProvider, useLocation, useNavigate } from "react-router";
 import { api, errorMessage, redirectToLogin } from "./api";
 import { ToastProvider } from "./components/Toast";
 import { FlowEditor } from "./routes/FlowEditor";
 import { Flows } from "./routes/Flows";
+import { Login } from "./routes/Login";
 import { Runners } from "./routes/Runners";
 import { Runs } from "./routes/Runs";
 import { RunView } from "./routes/RunView";
@@ -150,10 +151,15 @@ function UserMenu({ showThemes }: { showThemes: boolean }) {
 
 function Layout() {
   const me = useQuery({ queryKey: ["me"], queryFn: api.me, staleTime: Infinity });
-  const loginRequired = me.data?.authMode === "github" && me.data.user === null;
+  const authMode = me.data?.authMode;
+  const loginRequired = authMode !== undefined && authMode !== "none" && me.data?.user === null;
+  const navigate = useNavigate();
   useEffect(() => {
-    if (loginRequired) redirectToLogin();
-  }, [loginRequired]);
+    if (!loginRequired) return;
+    // GitHub login is a server redirect; the password form is a web route.
+    if (authMode === "password") navigate("/login", { replace: true });
+    else redirectToLogin();
+  }, [loginRequired, authMode, navigate]);
   const ready = !!me.data && !loginRequired;
   const attention = useAttentionCount(ready);
   const taskBadge = useTaskBadgeCount(ready);
@@ -246,6 +252,7 @@ function NotFound() {
 }
 
 const router = createBrowserRouter([
+  { path: "login", element: <Login /> },
   {
     element: <Layout />,
     children: [
