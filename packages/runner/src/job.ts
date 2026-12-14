@@ -1,4 +1,5 @@
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
@@ -54,7 +55,7 @@ import { AcpHarness } from "./acp-session";
 import type { RunnerConfig } from "./config";
 import type { RunnerRpcMethod } from "./connection";
 import type { Gateway } from "./gateway";
-import { commitAll, commitIdentity, diffTrees, pushBranch, snapshotStore, snapshotTree, treeExists } from "./git";
+import { commitAll, commitIdentity, diffTrees, PUSH_BUNDLE_FILE, pushBranch, pushBundle, snapshotStore, snapshotTree, treeExists } from "./git";
 import { harnessRoleModels, harnesses } from "./harness/omp";
 import { modelProvider } from "./harness/types";
 import type { Library } from "./library";
@@ -68,7 +69,7 @@ import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
 import { isWithinRoot } from "./fs-rpc";
-import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, prepareWorkspace, resolveWorkspacePath } from "./workspace";
+import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, resolveWorkspacePath } from "./workspace";
 
 export interface JobDeps {
   config: RunnerConfig;
@@ -341,6 +342,53 @@ git -c core.hooksPath=/dev/null commit --quiet --no-verify -F -
 git rev-parse HEAD`;
 
 /**
+ * Renames the pre-full-ULID branch of a continuing `github_repo` run from inside its sandbox, before any step.
+ * The host cannot do it: the run repo's `.git` is sandbox-writable, so a host `git branch -m` would follow a
+ * planted `commondir` or ref symlink out of the repo (`PreparedWorkspace.branchMigration`).
+ */
+const SANDBOX_BRANCH_MIGRATION_SCRIPT = `set -e
+expected=$1
+target=$2
+current=$(git -c core.hooksPath=/dev/null symbolic-ref --quiet --short HEAD) || {
+  echo "HEAD is not a branch" >&2
+  exit 1
+}
+if [ "$current" != "$expected" ]; then
+  echo "HEAD is on $current, not $expected" >&2
+  exit 1
+fi
+if git -c core.hooksPath=/dev/null show-ref --verify --quiet "refs/heads/$target"; then
+  echo "branch $target already exists" >&2
+  exit 1
+fi
+git -c core.hooksPath=/dev/null branch -m "$expected" "$target"
+`;
+
+async function migrateLegacyBranchInSandbox(
+  sandbox: Sandbox,
+  hostPath: string,
+  migration: { from: string; to: string },
+  abort: AbortSignal,
+): Promise<void> {
+  const proc = sandbox.exec(
+    ["bash", "-c", SANDBOX_BRANCH_MIGRATION_SCRIPT, "orch-branch-migration", migration.from, migration.to],
+    hostPath,
+  );
+  try {
+    const [stdout, stderr, code] = await rejectWhenAborted(
+      Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]),
+      abort,
+    );
+    if (code !== 0) {
+      throw new Error(`git branch migration failed: ${stderr.trim() || stdout.trim() || "exit " + code}`);
+    }
+  } finally {
+    // No-op after a normal exit; on abort it stops the rename.
+    proc.kill();
+  }
+}
+
+/**
  * Commits everything in the workspace at `hostPath` from inside `sandbox` and returns the new HEAD sha, for repos
  * whose `.git` host git must not write (`PreparedWorkspace.commitInSandbox`). The sha is whatever the sandbox
  * reports: it is the agent's repo, and the push sends whatever its HEAD is anyway.
@@ -369,6 +417,45 @@ async function commitInSandbox(
   } finally {
     // No-op after a normal exit; on abort it stops the commit.
     proc.kill();
+  }
+}
+/**
+ * Exports HEAD's history from inside the sandbox as a bundle and streams it to `bundleFile`, which the host
+ * creates exclusively in the host-only run dir. The sandbox legitimately reads its own git dir; the host treats
+ * the bytes as opaque, so a `commondir`, symlinked `refs`/`objects` or `HEAD` planted there cannot redirect the
+ * host's push to another repository's objects (`PreparedWorkspace.pushInSandbox`).
+ */
+async function bundleInSandbox(sandbox: Sandbox, hostPath: string, bundleFile: string, abort: AbortSignal): Promise<void> {
+  await rm(bundleFile, { force: true });
+  const out = await open(
+    bundleFile,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  let proc: SandboxProcess | undefined;
+  try {
+    const running = sandbox.exec(
+      ["bash", "-c", "git -c core.hooksPath=/dev/null bundle create - HEAD", "orch-push-bundle"],
+      hostPath,
+    );
+    proc = running;
+    const stderr = new Response(running.stderr).text();
+    const writeStdout = async () => {
+      for await (const chunk of running.stdout) {
+        let written = 0;
+        while (written < chunk.byteLength) {
+          const { bytesWritten } = await out.write(chunk.subarray(written));
+          if (bytesWritten <= 0) throw new Error("short write exporting git bundle");
+          written += bytesWritten;
+        }
+      }
+    };
+    const [, err, code] = await rejectWhenAborted(Promise.all([writeStdout(), stderr, running.exited]), abort);
+    if (code !== 0) throw new Error(`git bundle failed: ${err.trim() || `exit ${code}`}`);
+  } finally {
+    await out.close();
+    // No-op after a normal exit; on abort or a failed sandbox exec it stops the export.
+    proc?.kill();
   }
 }
 
@@ -1152,8 +1239,27 @@ export async function runJob(
       // overwrite remote work this run has not seen (lease against the push target as this run found it, kept
       // host-only in the run dir, or an empty expected value when it recorded none = the branch must not exist).
       const target = run.overrides?.pushBranch ?? ws.branch;
-      const lease = run.overrides?.forcePush ? await forcePushLease(runDir) : undefined;
-      await pushBranch(ws.hostPath, ws.repo, target, token, abort, lease, deps.githubGitUrl ?? GITHUB_GIT_URL, ws.gitEnv);
+      const baseUrl = deps.githubGitUrl ?? GITHUB_GIT_URL;
+      if (ws.pushInSandbox) {
+        // The run repo's git dir is sandbox-writable: export a bundle from inside, then let host git read only
+        // that bundle in a host-owned quarantine repo. A normal run-branch push leases against the commit this
+        // run last pushed (host-only record), so a retry from step 0 replaces its own recreated branch but no
+        // one else's work; the first push requires the branch not to exist. An overridden push target keeps the
+        // normal fast-forward-only push unless `forcePush` explicitly asks for a lease.
+        const ownBranch = target === ws.branch;
+        const lease = run.overrides?.forcePush
+          ? await forcePushLease(runDir)
+          : ownBranch
+            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, token, abort)
+            : undefined;
+        const bundleFile = join(runDir, PUSH_BUNDLE_FILE);
+        await bundleInSandbox(sandbox!, ws.hostPath, bundleFile, abort);
+        const sha = await pushBundle(runDir, bundleFile, ws.repo, target, token, abort, lease, baseUrl);
+        if (ownBranch && !run.overrides?.forcePush) await recordPushedBranch(runDir, target, sha);
+      } else {
+        const lease = run.overrides?.forcePush ? await forcePushLease(runDir) : undefined;
+        await pushBranch(ws.hostPath, ws.repo, target, token, abort, lease, baseUrl, ws.gitEnv);
+      }
       pushed = true;
       return { status: "succeeded", output: target };
     }
@@ -1329,6 +1435,10 @@ export async function runJob(
         memoryMb: def.sandbox.memoryMb,
         log: (text) => emit({ type: "sandbox.log", payload: { stream: "stderr", text: `${text}\n` } }),
       });
+      if (workspace.branchMigration) {
+        await migrateLegacyBranchInSandbox(sandbox, workspace.hostPath, workspace.branchMigration, signal);
+        workspace.branchMigration = undefined;
+      }
       models.state.filesWritten(initialModels);
       keepRoutable(initialModels);
       checkCancelled();

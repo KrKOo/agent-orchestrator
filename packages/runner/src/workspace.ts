@@ -41,14 +41,26 @@ export interface PreparedWorkspace {
   repo?: { owner: string; name: string };
   /** Task child-run overrides in effect (worktree and run-repo runs only; absent on continuing resumes). */
   overrides?: RunOverrides;
-  /** Env every host git call on `hostPath` uses: git dir and work tree pinned, never discovered. */
+  /** Env for host git reads of `hostPath` (git dir and work tree pinned, never discovered). */
   gitEnv?: Record<string, string>;
   /**
    * Host git must never write to this repo: its `.git` is sandbox-writable, and host git writes follow what the
    * sandbox planted there (a symlinked `index` or ref dir, a `commondir`, which git's ref store reads even with
-   * `GIT_COMMON_DIR` set) out of the repo. `git_commit` runs inside the sandbox; the host only reads (`git push`).
+   * `GIT_COMMON_DIR` set) out of the repo. `git_commit` runs inside the sandbox (`commitInSandbox`).
    */
   commitInSandbox?: true;
+  /**
+   * Host git must not read this repo's git dir either: `git_push` exports a bundle from inside the sandbox and
+   * pushes it from a host-owned quarantine repo (`git.ts`), so a symlinked `HEAD`, `refs` or `objects` cannot make
+   * the host publish another repository's objects with this repo's token.
+   */
+  pushInSandbox?: true;
+  /**
+   * A continuing `github_repo` resume whose run repo still has the pre-full-ULID branch checked out. Its `.git` is
+   * sandbox-writable, so the host must not rename the branch; the runner does that inside the sandbox before the
+   * first step (`migrateLegacyBranchInSandbox` in `job.ts`).
+   */
+  branchMigration?: { from: string; to: string };
 }
 
 /** Realpaths `path` and enforces `allowedRoots`; the runner never trusts the server for this. */
@@ -81,8 +93,39 @@ export async function resolveWorkspacePath(path: string, allowedRoots: string[],
   return real;
 }
 
+/**
+ * The run's own branch. The whole lowercased ULID: its first 10 characters are only the creation millisecond,
+ * so two runs created in the same millisecond would otherwise share a branch.
+ */
 export function orchBranch(runId: string): string {
+  return `orch/${runId.toLowerCase()}`;
+}
+
+/**
+ * The run branch name used before branches carried the whole ULID: its first 10 characters are the creation
+ * millisecond. Kept only to adopt worktrees and branches created by older runners.
+ */
+function legacyOrchBranch(runId: string): string {
   return `orch/${runId.slice(0, 10).toLowerCase()}`;
+}
+
+/** Whether `refs/heads/${branch}` exists in the repo at `path`. */
+async function hasBranch(path: string, branch: string): Promise<boolean> {
+  return (await git(path, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0;
+}
+
+/**
+ * Older runners named run branches `orch/<first 10 chars>`. Adopt one only when it is checked out in this run's
+ * own worktree: that worktree is keyed by the full run id, so the branch belongs to this run. A legacy branch
+ * elsewhere (or not checked out) may belong to a run created in the same millisecond; renaming it would move that
+ * run's worktree HEAD or take over its branch.
+ */
+async function adoptLegacyBranch(repoPath: string, worktree: string, runId: string, branch: string): Promise<void> {
+  const legacy = legacyOrchBranch(runId);
+  if ((await hasBranch(repoPath, branch)) || !(await hasBranch(repoPath, legacy))) return;
+  const head = await git(worktree, ["symbolic-ref", "--quiet", "HEAD"]);
+  if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${legacy}`) return;
+  await gitOk(repoPath, ["branch", "-m", legacy, branch]);
 }
 
 /** Read-only overlays that stop the sandbox from planting hooks or `core.fsmonitor` in the host repo. */
@@ -165,6 +208,49 @@ export async function forcePushLease(runDir: string): Promise<string | null> {
     return null;
   }
 }
+/**
+ * Host-only record of the commit this run last pushed to its own branch (`push-head.json`, in the run dir whose
+ * root no sandbox mounts). A retry from step 0 recreates the run repo with a new commit, so its push must replace
+ * the branch this run itself created — leased against this sha, never an unconditional `--force`.
+ */
+const PUSH_HEAD_FILE = "push-head.json";
+
+/** The sha this run last pushed to `branch`, or null when it has not pushed it (the branch must not exist). */
+export async function pushedBranchSha(runDir: string, branch: string): Promise<string | null> {
+  try {
+    const { branch: recorded, sha } = JSON.parse(await readFile(join(runDir, PUSH_HEAD_FILE), "utf8")) as {
+      branch?: unknown;
+      sha?: unknown;
+    };
+    return recorded === branch && typeof sha === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Records a successful push of the run's own branch; see {@link pushedBranchSha}. */
+export async function recordPushedBranch(runDir: string, branch: string, sha: string): Promise<void> {
+  await mkdir(runDir, { recursive: true });
+  await writeFile(join(runDir, PUSH_HEAD_FILE), JSON.stringify({ branch, sha }));
+}
+
+/**
+ * The lease for a push of the run's own branch. Normally the commit this run last pushed, so a retry from step 0
+ * replaces only its own recreated branch. When that remote branch has since been deleted (PR branch cleanup, a
+ * manual delete), an empty expectation lets the push recreate it; it still refuses to overwrite a branch another
+ * writer created in the meantime. No recorded push also means the branch must not exist.
+ */
+export async function ownBranchPushLease(
+  runDir: string,
+  url: string,
+  branch: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const recorded = await pushedBranchSha(runDir, branch);
+  if (recorded === null) return null;
+  return (await remoteBranchSha(runDir, url, branch, token, signal)) === null ? null : recorded;
+}
 
 /**
  * Fetches remote branches `branches` from `url` on the host (never in the sandbox) with a read-only token, each into
@@ -240,6 +326,7 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
       if (top.code !== 0 || (await realpath(top.stdout.trim())) !== (await realpath(worktree))) {
         throw new Error(`${worktree} exists but is not a git worktree; move it away to run this workspace`);
       }
+      await adoptLegacyBranch(path, worktree, run.runId, branch);
       const head = await gitOk(worktree, ["rev-parse", "--abbrev-ref", "HEAD"]);
       if (continuing) {
         // Resume mid-run: keep the previous attempt's tree as-is — continuing where it stopped is the point.
@@ -255,7 +342,7 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
     } else {
       // Drop stale registrations (worktree dir deleted) so the branch can be checked out again.
       await gitOk(path, ["worktree", "prune"]);
-      if ((await git(path, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).code === 0) {
+      if (await hasBranch(path, branch)) {
         await gitOk(path, ["worktree", "add", worktree, branch]);
         await gitOk(worktree, ["reset", "--hard", baseRef]);
       } else {
@@ -294,9 +381,10 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
  * - The run repo `worktrees/<runId>`: an independent repo (`git init`, not a worktree of the cache) whose
  *   `.git/objects/info/alternates` names the cache's objects. The sandbox writes its own objects and refs there; the
  *   cache stays untouched. The host writes it only while no sandbox runs (built fresh before the run, never on a
- *   continuing resume); during the run host git only reads it (`git push`, with `runRepoEnv`), and `git_commit` runs
- *   inside the sandbox (`PreparedWorkspace.commitInSandbox`): host git writes would follow a `.git/commondir` or a
- *   symlinked `index`/ref dir the agent planted into the cache or anywhere else on the host.
+ *   continuing resume). `git_commit` runs inside the sandbox (`PreparedWorkspace.commitInSandbox`); `git_push` exports
+ *   a bundle from inside and pushes it from the host-only quarantine repo (`PreparedWorkspace.pushInSandbox`): host
+ *   git reads or writes would follow a `.git/commondir` or a symlinked `index`/ref dir the agent planted into the
+ *   cache or anywhere else on the host.
  */
 
 /** Bare repo cache of `repo` ("owner/name"), lowercased (GitHub names are case-insensitive). */
@@ -345,6 +433,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
   const branch = orchBranch(run.runId);
   const contextMounts = await snapshotContextMounts(run, wctx);
   let overrides: RunOverrides | undefined;
+  let branchMigration: { from: string; to: string } | undefined;
 
   if ((run.resume?.fromStepIdx ?? 0) > 0) {
     // Resume mid-run: keep the previous attempt's repo as-is, no fetch (as for a `local_path` worktree). `lstat`: a
@@ -354,7 +443,14 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
       throw new Error(`The previous attempt's worktree (${dir}) is not on this runner; retry from the first step instead`);
     }
     const head = await gitOk(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { signal, env: gitEnv });
-    if (rw && head !== branch) console.warn(`[workspace] resuming ${run.runId} in ${dir} on ${head}, not ${branch}`);
+    // Older runners named the branch `orch/<first 10>`. A same-ms run may own that name, so adopt it only when this
+    // run's own repo has it checked out. The host cannot rename it: `.git` is sandbox-writable, so the job does the
+    // rename inside the sandbox before its first step.
+    const legacy = legacyOrchBranch(run.runId);
+    branchMigration = rw && head === legacy ? { from: legacy, to: branch } : undefined;
+    if (rw && head !== branch && head !== legacy) {
+      console.warn(`[workspace] resuming ${run.runId} in ${dir} on ${head}, not ${branch}`);
+    }
   } else {
     overrides = run.overrides && hasBranchOverrides(run.overrides) ? run.overrides : undefined;
     const url = `${wctx.gitUrl}/${ws.repo}.git`;
@@ -406,6 +502,9 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     ...(overrides !== undefined ? { overrides } : {}),
     gitEnv,
     commitInSandbox: true,
+    // Only rw has a branch to push; its `.git` is sandbox-writable, so the push leaves through a bundle.
+    ...(rw ? { pushInSandbox: true as const } : {}),
+    ...(branchMigration ? { branchMigration } : {}),
     mounts,
   };
 }

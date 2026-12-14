@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
 import { ulid } from "ulid";
 import type { RunnerConfig } from "../src/config";
-import { pushBranch } from "../src/git";
-import { forcePushLease, prepareWorkspace, repoCacheDir, type WorkspaceContext } from "../src/workspace";
+import { PUSH_BUNDLE_FILE, pushBundle } from "../src/git";
+import { forcePushLease, orchBranch, prepareWorkspace, repoCacheDir, type WorkspaceContext } from "../src/workspace";
 
 let root: string;
 let config: RunnerConfig;
@@ -110,8 +110,7 @@ describe("github_repo workspace", () => {
     const cache = join(config.dataDir, "repos", "acme", "widget.git");
     expect(repoCacheDir(config, "Acme/Widget")).toBe(cache);
 
-    expect(ws.hostPath).toBe(dir);
-    expect(ws.branch).toBe(`orch/${run.runId.slice(0, 10).toLowerCase()}`);
+    expect(ws.branch).toBe(`orch/${run.runId.toLowerCase()}`);
     expect(ws.repo).toEqual({ owner: "acme", name: "widget" });
     expect(ws.gitEnv).toEqual({ GIT_DIR: join(dir, ".git"), GIT_COMMON_DIR: join(dir, ".git"), GIT_WORK_TREE: dir });
     expect(ctx.calls).toEqual([{ runId: run.runId, repo: "acme/widget", access: "read" }]);
@@ -195,10 +194,12 @@ describe("github_repo workspace", () => {
     }
   });
 
-  test("the host only reads the run repo: a push works with its .git read-only, the cache is untouched", async () => {
+  test("the host pushes an exported bundle from a quarantine repo; the run repo and cache are untouched", async () => {
     const run = repoRun();
-    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
     expect(ws.commitInSandbox).toBe(true);
+    expect(ws.pushInSandbox).toBe(true);
     const cache = repoCacheDir(config, "acme/widget");
     const refsBefore = sh(cache, "git", "for-each-ref");
     const objectsBefore = filesUnder(join(cache, "objects")).sort();
@@ -208,16 +209,87 @@ describe("github_repo workspace", () => {
     sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "agent change");
     const sha = sh(ws.hostPath, "git", "rev-parse", "HEAD");
 
-    sh(root, "chmod", "-R", "a-w", join(ws.hostPath, ".git"));
-    try {
-      await pushBranch(ws.hostPath, ws.repo!, ws.branch!, "write-token", undefined, undefined, `file://${ghRoot}`, ws.gitEnv);
-    } finally {
-      sh(root, "chmod", "-R", "u+w", join(ws.hostPath, ".git"));
-    }
+    // The sandbox exports; the host only opens the destination. No host git runs on the run repo.
+    const bundleFile = join(ctx.runDir, PUSH_BUNDLE_FILE);
+    mkdirSync(ctx.runDir, { recursive: true });
+    const bundle = Bun.spawnSync(["git", "bundle", "create", bundleFile, "HEAD"], { cwd: ws.hostPath, stdout: "pipe", stderr: "pipe" });
+    expect(bundle.stderr.toString()).toBe("");
+    expect(bundle.exitCode).toBe(0);
+    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
 
+    expect(pushed).toBe(sha);
     expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(sha);
     expect(sh(cache, "git", "for-each-ref")).toBe(refsBefore);
     expect(filesUnder(join(cache, "objects")).sort()).toEqual(objectsBefore);
+    expect(filesUnder(join(cache, "objects")).includes(join(cache, "objects", "pack", `${sha}.pack`))).toBe(false);
+    expect(existsSync(join(ctx.runDir, "push-quarantine.git"))).toBe(false);
+  });
+
+  test("the push is not redirected to another repository's cache by sandbox-planted git metadata", async () => {
+    // A second repository B: its cache is a separate bare repo with a commit the run must not publish.
+    const bWork = join(root, "b-work");
+    mkdirSync(bWork);
+    sh(bWork, "git", "init", "-q", "-b", "main");
+    const bCache = join(config.dataDir, "repos", "acme", "other.git");
+    mkdirSync(join(config.dataDir, "repos", "acme"), { recursive: true });
+    sh(root, "git", "init", "-q", "--bare", "-b", "main", bCache);
+    writeFileSync(join(bWork, "b.txt"), "secret\n");
+    sh(bWork, "git", "add", ".");
+    sh(bWork, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "B secret");
+    const bSha = sh(bWork, "git", "rev-parse", "HEAD");
+    sh(bWork, "git", "push", "-q", bCache, "main");
+
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    // A commit the sandbox actually made in repository A.
+    writeFileSync(join(ws.hostPath, "a.txt"), "A work\n");
+    sh(ws.hostPath, "git", "add", "-A");
+    sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "A work");
+    const aSha = sh(ws.hostPath, "git", "rev-parse", "HEAD");
+
+    // The sandbox exports its own bundle before any hostile metadata is planted. In production this is the
+    // normal export; here it keeps the fake (host-run) sandbox from following the `commondir` itself.
+    const bundleFile = join(ctx.runDir, PUSH_BUNDLE_FILE);
+    mkdirSync(ctx.runDir, { recursive: true });
+    const bundle = Bun.spawnSync(["git", "bundle", "create", bundleFile, "HEAD"], { cwd: ws.hostPath, stdout: "pipe", stderr: "pipe" });
+    expect(bundle.exitCode).toBe(0);
+    expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(aSha);
+
+    // What a hostile sandbox plants in the .git it owns: a `commondir` and refs/objects symlinks into another
+    // repository's cache. The old production push (`pushBranch` with `ws.gitEnv`) is pure host git on the run
+    // repo and resolves B's HEAD, refs and objects: it publishes B with A's scoped token.
+    writeFileSync(join(ws.hostPath, ".git", "commondir"), `${bCache}\n`);
+    rmSync(join(ws.hostPath, ".git", "refs"), { recursive: true });
+    symlinkSync(join(bCache, "refs"), join(ws.hostPath, ".git", "refs"));
+    rmSync(join(ws.hostPath, ".git", "objects"), { recursive: true });
+    symlinkSync(join(bCache, "objects"), join(ws.hostPath, ".git", "objects"));
+    // Detached HEAD at B's commit: the run branch ref itself does not exist in B's refs.
+    writeFileSync(join(ws.hostPath, ".git", "HEAD"), `${bSha}\n`);
+
+    const oldEnv = { ...process.env, ...ws.gitEnv, GIT_TERMINAL_PROMPT: "0" };
+    const oldHostPush = Bun.spawnSync(
+      ["git", "push", `file://${ghRoot}/acme/widget.git`, "HEAD:refs/heads/orch/old-host-path"],
+      { cwd: ws.hostPath, env: oldEnv, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(oldHostPush.exitCode).toBe(0);
+    expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", "refs/heads/orch/old-host-path")).toBe(bSha);
+
+    // The production path never runs host git on the run repo. The quarantine only reads the bundle the sandbox
+    // exported, so the same planted metadata is irrelevant and A's own commit is pushed to A's run branch.
+    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+    expect(pushed).toBe(aSha);
+    expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(aSha);
+    expect(aSha).not.toBe(bSha);
+  });
+
+  test("orchBranch uses the full run id so same-millisecond runs do not collide", () => {
+    const a = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const b = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    expect(a.slice(0, 10)).toBe(b.slice(0, 10));
+    expect(orchBranch(a)).toBe(`orch/${a.toLowerCase()}`);
+    expect(orchBranch(b)).toBe(`orch/${b.toLowerCase()}`);
+    expect(orchBranch(a)).not.toBe(orchBranch(b));
   });
 
   test("a sandbox-planted .git/index or refs symlink redirects host writes into the cache: commitInSandbox avoids it", async () => {
@@ -289,6 +361,25 @@ describe("github_repo workspace", () => {
     expect(sh(fresh.hostPath, "git", "rev-parse", "HEAD")).toBe(newDev);
     expect(existsSync(join(fresh.hostPath, "wip.txt"))).toBe(false);
     expect(existsSync(planted)).toBe(false);
+  });
+
+  test("a continuing resume keeps a legacy branch on disk and defers migration to the sandbox", async () => {
+    const run = repoRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const legacy = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const full = `orch/${run.runId.toLowerCase()}`;
+    sh(ws.hostPath, "git", "branch", "-m", full, legacy);
+
+    const resume = { ...run, resume: { fromStepIdx: 1, prior: [] } };
+    const again = await prepareWorkspace(resume, config, wctx(run.runId));
+
+    // Host git must not rename a branch in the sandbox-writable run repo.
+    expect(again.hostPath).toBe(ws.hostPath);
+    expect(again.branch).toBe(full);
+    expect(again.branchMigration).toEqual({ from: legacy, to: full });
+    expect(sh(ws.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(legacy);
+    expect(sh(ws.hostPath, "git", "rev-parse", "--verify", `refs/heads/${legacy}`)).toBe(sh(ws.hostPath, "git", "rev-parse", "HEAD"));
+    expect(Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${full}`], { cwd: ws.hostPath }).exitCode).not.toBe(0);
   });
 
   test("a continuing resume without the run repo on this runner fails", async () => {

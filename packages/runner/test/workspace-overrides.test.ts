@@ -112,7 +112,7 @@ describe("worktree overrides", () => {
 
     // The worktree branch is still the run's own orch/<runId> branch, but its HEAD is the fetched
     // base branch's sha, not the local main HEAD.
-    expect(ws.branch).toBe(`orch/${run.runId.slice(0, 10).toLowerCase()}`);
+    expect(ws.branch).toBe(`orch/${run.runId.toLowerCase()}`);
     expect(ws.overrides).toEqual({ baseBranch: "orch/task-1", fetchBranches: ["main"], prBase: "orch/task-1" });
     expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(taskBranchSha);
     expect(sh(ws.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(ws.branch!);
@@ -139,6 +139,40 @@ describe("worktree overrides", () => {
     const ws2 = await prepareWorkspace(resumeRun, config, wctx(run.runId));
     expect(ws2.hostPath).toBe(ws.hostPath);
     expect(sh(ws2.hostPath, "git", "rev-parse", "HEAD")).toBe(taskBranchSha);
+  });
+
+  test("a same-millisecond run's legacy branch is not adopted", async () => {
+    const a = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const b = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    expect(a.slice(0, 10)).toBe(b.slice(0, 10));
+    const legacy = `orch/${a.slice(0, 10).toLowerCase()}`;
+
+    const first = assignedRun({ runId: a });
+    const wsA = await prepareWorkspace(first, config, wctx(a));
+    sh(repoPath, "git", "branch", "-m", wsA.branch!, legacy);
+
+    const second = assignedRun({ runId: b });
+    const wsB = await prepareWorkspace(second, config, wctx(b));
+    expect(wsB.branch).toBe(`orch/${b.toLowerCase()}`);
+    expect(sh(wsB.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(wsB.branch!);
+
+    // Run A still owns its branch; B neither renamed nor checked it out.
+    expect(sh(wsA.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(legacy);
+    expect(sh(repoPath, "git", "rev-parse", "--verify", `refs/heads/${legacy}`)).toBe(sh(wsA.hostPath, "git", "rev-parse", "HEAD"));
+    expect(sh(repoPath, "git", "rev-parse", "--verify", `refs/heads/${wsB.branch}`)).toBe(sh(wsB.hostPath, "git", "rev-parse", "HEAD"));
+  });
+
+  test("a continuing resume adopts its own legacy branch", async () => {
+    const run = assignedRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const legacy = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    sh(repoPath, "git", "branch", "-m", ws.branch!, legacy);
+
+    const resume = assignedRun({ runId: run.runId, resume: { fromStepIdx: 1, prior: [] } });
+    const again = await prepareWorkspace(resume, config, wctx(run.runId));
+    expect(again.branch).toBe(`orch/${run.runId.toLowerCase()}`);
+    expect(sh(again.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(again.branch!);
+    expect(Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${legacy}`], { cwd: repoPath }).exitCode).not.toBe(0);
   });
 });
 

@@ -343,7 +343,7 @@ describe("runJob", () => {
 
     const statuses = ofType(events, "run.status").map((e) => e.payload);
     expect(statuses.map((s) => s.status)).toEqual(["running", "succeeded"]);
-    const branch = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const branch = `orch/${run.runId.toLowerCase()}`;
     expect(statuses[0]!.workspace).toEqual({ path: join(config.dataDir, "worktrees", run.runId), branch, repo: "acme/widget" });
 
     const updates = ofType(events, "acp.update").map((e) => e.payload.update.sessionUpdate);
@@ -1286,7 +1286,7 @@ describe("runJob", () => {
   };
   /** Creates the worktree attempt 1 would have left, which a mid-run (`fromStepIdx > 0`) resume requires. */
   const withWorktree = (run: AssignedRun): AssignedRun => {
-    const branch = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const branch = `orch/${run.runId.toLowerCase()}`;
     sh(repo, "git", "worktree", "add", "-q", "-b", branch, join(config.dataDir, "worktrees", run.runId), "HEAD");
     return run;
   };
@@ -1799,7 +1799,7 @@ describe("runJob", () => {
       });
       await runJob(run, deps, new AbortController().signal);
       const worktree = join(config.dataDir, "worktrees", run.runId);
-      expect(sh(worktree, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(`orch/${run.runId.slice(0, 10).toLowerCase()}`);
+      expect(sh(worktree, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(`orch/${run.runId.toLowerCase()}`);
       expect(existsSync(join(worktree, "hello.txt"))).toBe(true);
 
       // Attempt 2 from step 1 adopts the worktree (no `worktree add` failure) and keeps the tree:
@@ -1818,7 +1818,7 @@ describe("runJob", () => {
       const second = harnessDeps(new FakeSandboxProvider());
       await runJob(attempt2, second.deps, new AbortController().signal);
       expect(second.sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
-      expect(sh(worktree, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(`orch/${run.runId.slice(0, 10).toLowerCase()}`);
+      expect(sh(worktree, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(`orch/${run.runId.toLowerCase()}`);
       expect(existsSync(join(worktree, "hello.txt"))).toBe(true);
       const fixOutput = ofType(second.events, "step.finished")[0]!.payload.output;
       expect(fixOutput).toContain("hi");
@@ -1912,7 +1912,7 @@ describe("runJob", () => {
       const run = assigned({ steps });
       await runJob(run, harnessDeps(new FakeSandboxProvider()).deps, new AbortController().signal);
       const worktree = join(config.dataDir, "worktrees", run.runId);
-      const branch = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+      const branch = `orch/${run.runId.toLowerCase()}`;
       // The branch survives in the repo, the worktree dir does not (e.g. dataDir wiped).
       rmSync(worktree, { recursive: true, force: true });
 
@@ -2926,7 +2926,7 @@ describe("runJob: github_repo workspaces", () => {
     await runJob(run, deps, new AbortController().signal);
 
     expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
-    const branch = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const branch = `orch/${run.runId.toLowerCase()}`;
     const dir = join(config.dataDir, "worktrees", run.runId);
     expect(ofType(events, "run.status")[0]!.payload).toEqual({ status: "running", workspace: { path: dir, branch, repo: "acme/gadget" } });
     expect(calls).toEqual([
@@ -2999,5 +2999,110 @@ describe("runJob: github_repo workspaces", () => {
     expect(third.calls).toEqual([{ runId: run.runId, repo: "acme/gadget", access: "read" }]);
     expect(sh(dir, "git", "rev-parse", "HEAD")).toBe(newHead);
     expect(existsSync(join(dir, "hello.txt"))).toBe(false);
+  });
+
+  test("a retry from step 0 replaces only this run's branch using the host-recorded push lease", async () => {
+    const steps: FlowDefinitionInput["steps"] = [
+      { kind: "prompt", id: "write", name: "Write", prompt: "write hello.txt" },
+      { kind: "shell", id: "nonce", name: "Nonce", command: "echo first > nonce.txt" },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "git_push", id: "push", name: "Push" },
+      { kind: "shell", id: "break", name: "Break", command: "exit 1" },
+    ];
+    const first = repoDeps();
+    const run = repoRun(steps);
+    await runJob(run, first.deps, new AbortController().signal);
+    expect(first.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed" });
+    const firstSha = ofType(first.events, "step.finished")[3]!.payload.output!;
+    const branch = `orch/${run.runId.toLowerCase()}`;
+    expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${branch}`)).toBe(firstSha);
+
+    // Retry from step 0 deletes and recreates the run repo, so its new commit is not a descendant of the first.
+    const second = repoDeps();
+    const restart = repoRun([
+      { kind: "prompt", id: "write", name: "Write", prompt: "write hello.txt" },
+      { kind: "shell", id: "nonce", name: "Nonce", command: "echo second > nonce.txt" },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "git_push", id: "push", name: "Push" },
+      { kind: "shell", id: "break", name: "Break", command: "exit 1" },
+    ]);
+    restart.runId = run.runId;
+    restart.resume = { fromStepIdx: 0, prior: [] };
+    await runJob(restart, second.deps, new AbortController().signal);
+    expect(second.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed" });
+    const secondSha = ofType(second.events, "step.finished")[3]!.payload.output!;
+    expect(secondSha).not.toBe(firstSha);
+    expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${branch}`)).toBe(secondSha);
+
+    // A run whose own branch already exists but which has no host-recorded push must not overwrite it.
+    const preexisting = repoRun([{ kind: "git_push", id: "push", name: "Push" }]);
+    const preexistingBranch = `orch/${preexisting.runId.toLowerCase()}`;
+    sh(root, "git", "--git-dir", gadget, "update-ref", `refs/heads/${preexistingBranch}`, secondSha);
+    const third = repoDeps();
+    await runJob(preexisting, third.deps, new AbortController().signal);
+    expect(third.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed", error: expect.stringContaining("stale info") });
+    expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${preexistingBranch}`)).toBe(secondSha);
+  });
+
+  test("an overridden non-force push target accepts a fast-forward", async () => {
+    const { deps, sent } = repoDeps();
+    const run = repoRun([
+      { kind: "prompt", id: "write", name: "Write", prompt: "write hello.txt" },
+      { kind: "git_commit", id: "first", name: "First", messageFrom: "write" },
+      { kind: "git_push", id: "push1", name: "Push first" },
+      { kind: "shell", id: "append", name: "Append", command: "echo more >> hello.txt" },
+      { kind: "git_commit", id: "second", name: "Second", messageFrom: "write" },
+      { kind: "git_push", id: "push2", name: "Push second" },
+    ], { overrides: { pushBranch: "topic" } });
+    const base = sh(root, "git", "--git-dir", gadget, "rev-parse", "refs/heads/main");
+    sh(root, "git", "--git-dir", gadget, "update-ref", "refs/heads/topic", base);
+    await runJob(run, deps, new AbortController().signal);
+    expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+    expect(sh(root, "git", "--git-dir", gadget, "rev-list", "--count", "topic", `^${base}`)).toBe("2");
+    expect(sh(root, "git", "--git-dir", gadget, "show", "topic:hello.txt")).toBe("hi\nmore");
+  });
+
+  test("a continuing resume migrates a legacy run branch in the sandbox before pushing", async () => {
+    const steps: FlowDefinitionInput["steps"] = [
+      { kind: "prompt", id: "write", name: "Write", prompt: "write hello.txt" },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "shell", id: "break", name: "Break", command: "exit 1" },
+      { kind: "git_push", id: "push", name: "Push" },
+    ];
+    const first = repoDeps();
+    const run = repoRun(steps);
+    await runJob(run, first.deps, new AbortController().signal);
+    expect(first.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed" });
+    const dir = join(config.dataDir, "worktrees", run.runId);
+    const full = `orch/${run.runId.toLowerCase()}`;
+    const legacy = `orch/${run.runId.slice(0, 10).toLowerCase()}`;
+    const committed = ofType(first.events, "step.finished")[2]!.payload.output!;
+    sh(dir, "git", "branch", "-m", full, legacy);
+
+    const sandboxes = new FakeSandboxProvider();
+    const second = repoDeps(sandboxes);
+    const resume = {
+      ...run,
+      resume: {
+        fromStepIdx: 4,
+        prior: [
+          { stepId: "write", output: "w" },
+          { stepId: "msg", output: "Hello, world" },
+          { stepId: "commit", output: committed },
+          { stepId: "break", output: "" },
+        ],
+      },
+    };
+    await runJob(resume, second.deps, new AbortController().signal);
+
+    expect(second.sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+    expect(sandboxes.argvs.some((a) => a[0] === "bash" && a[3] === "orch-branch-migration" && a[4] === legacy && a[5] === full)).toBe(true);
+    expect(sh(dir, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe(full);
+    expect(Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${legacy}`], { cwd: dir }).exitCode).not.toBe(0);
+    expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${full}`)).toBe(committed);
+    expect(Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${legacy}`], { cwd: gadget }).exitCode).not.toBe(0);
   });
 });
