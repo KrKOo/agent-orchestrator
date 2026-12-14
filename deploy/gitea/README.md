@@ -10,12 +10,13 @@ Single instance with SQLite, independent of the orch control plane (`deploy/comp
 
 - **Docker Compose**: separate compose project `orch-gitea` (`compose.yml` here), described in this file.
 - **Kubernetes (Helm)**: chart in [`helm/gitea`](helm/gitea), see [`helm/README.md`](helm/README.md); same image and
-  settings. That README replaces "Startup", "Initial admin", "Backup and restore" and "Upgrades".
+  settings, except SSH (HTTP only). That README replaces "Startup", "Initial admin", "Backup and restore" and
+  "Upgrades".
 
 "Agent credentials", "Runner network reachability" and "Workflows" apply to both. With Kubernetes, run the `gitea`
-commands through `kubectl exec` (`$kg` in `helm/README.md`) instead of `$gc exec gitea`, and read `GITEA_DOMAIN`,
-`GITEA_ROOT_URL` and `GITEA_SSH_PORT` as the chart values `server.domain`, `server.rootUrl` and the SSH Service port
-(`service.ssh.port`, or `service.ssh.nodePort` with `NodePort`).
+commands through `kubectl exec` (`$kg` in `helm/README.md`) instead of `$gc exec gitea`, and read `GITEA_DOMAIN` and
+`GITEA_ROOT_URL` as the chart values `server.domain` and `server.rootUrl`. `GITEA_SSH_PORT` has no equivalent: the
+chart is HTTP-only, git runs over HTTPS through the Ingress.
 
 The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
 indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
@@ -139,8 +140,9 @@ Accounts → orch-bot), or rotate it by generating a new one first.
 
 ## Runner network reachability
 
-- Runner hosts reach Gitea at `GITEA_ROOT_URL` (HTTPS through the proxy) or over SSH on `GITEA_SSH_PORT`.
-  Firewall the SSH port (and 443 if the instance is not meant to be public) to runner hosts and admins.
+- Runner hosts reach Gitea at `GITEA_ROOT_URL` (HTTPS through the proxy) or, with compose only, over SSH on
+  `GITEA_SSH_PORT`. Firewall the SSH port (and 443 if the instance is not meant to be public) to runner hosts and
+  admins. On Kubernetes, SSH is disabled and Gitea is reachable over HTTPS through the Ingress only.
 - Check from each runner host: `curl -fsS https://git.example.com/api/healthz`.
 - Sandboxes reach only ports 80/443 of domains in the flow's `sandbox.network.allow` (mode `allowlist`); never
   `:3000`, SSH, or an IP. Allowing `GITEA_DOMAIN` there would also need a credential inside the sandbox, so don't:

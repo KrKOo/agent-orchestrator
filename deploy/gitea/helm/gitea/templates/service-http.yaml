@@ -1,3 +1,5 @@
+# ClusterIP only, deliberately not configurable: the Ingress is the only way in, and the chart never allocates an
+# external IP (no LoadBalancer or NodePort Service).
 apiVersion: v1
 kind: Service
 metadata:
@@ -9,7 +11,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.service.http.type }}
+  type: ClusterIP
   selector:
     {{- include "gitea.selectorLabels" . | nindent 4 }}
   ports:

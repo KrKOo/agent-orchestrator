@@ -5,7 +5,7 @@ metadata:
   labels:
     {{- include "gitea.labels" . | nindent 4 }}
   annotations:
-    # helm uninstall leaves the claim (and the repos, DB and SSH host keys on it) in place; README, "Uninstall".
+    # helm uninstall leaves the claim (and the repos and DB on it) in place; README, "Uninstall".
     helm.sh/resource-policy: keep
 spec:
   # ReadWriteOnce: one pod only (deployment.yaml).

@@ -16,13 +16,10 @@ image:
 imagePullSecrets: []
 
 server:
-  # Public host of the web UI and HTTPS clones. Also the Ingress host, the TLS host and the SSH_DOMAIN default.
+  # Public host of the web UI and HTTPS clones. Also the Ingress host and the TLS host.
   domain: git.example.com
   # External URL, with trailing slash; its host must equal server.domain (checked at render time).
   rootUrl: https://git.example.com/
-  # Host shown in SSH clone URLs; "" = server.domain. The SSH LoadBalancer usually gets a different address than
-  # the ingress controller, so it may need its own DNS name (e.g. ssh.git.example.com).
-  sshDomain: ""
 
 secrets:
   # Secret created out of band, never by this chart (../README.md, "Install"). Keys: secret_key, internal_token,
@@ -35,7 +32,7 @@ secrets:
 extraSettings: {}
 
 persistence:
-  # Repos, SQLite DB, LFS objects, SSH host keys. Can grow later if the StorageClass allows volume expansion.
+  # Repos, SQLite DB, LFS objects. Can grow later if the StorageClass allows volume expansion.
   size: 10Gi
   # "" = cluster default StorageClass. Cannot be changed once the claim exists.
   storageClass: ""
@@ -49,24 +46,10 @@ resources:
     memory: 1Gi
 
 service:
+  # ClusterIP only (not configurable): the Ingress is the only way in. Git runs over HTTPS; SSH is disabled.
   http:
-    type: ClusterIP
     # Service port; the Ingress points at it. Gitea itself listens on 3000 in the pod.
     port: 3000
-    annotations: {}
-  ssh:
-    # ClusterIP | LoadBalancer | NodePort. An Ingress carries HTTP only, so SSH from outside the cluster needs
-    # LoadBalancer or NodePort.
-    type: ClusterIP
-    # Service port, shown in clone URLs (SSH_PORT) unless type is NodePort. Gitea listens on 2222 in the pod.
-    port: 2222
-    # Required for NodePort (e.g. 30222); clone URLs then show this port.
-    nodePort: null
-    # LoadBalancer only: client ranges allowed to connect (runner hosts and admins). Enforcement depends on the
-    # LoadBalancer implementation (../README.md, "SSH").
-    loadBalancerSourceRanges: []
-    # LoadBalancer/NodePort only: "" = Kubernetes default (Cluster); Local keeps client addresses visible.
-    externalTrafficPolicy: ""
     annotations: {}
 
 ingress:

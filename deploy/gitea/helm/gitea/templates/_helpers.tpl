@@ -1,6 +1,6 @@
 {{/*
 Base name for all resources: the release name when it already contains the chart name (release "gitea" gives
-Deployment "gitea", PVC "gitea-data", Services "gitea-http"/"gitea-ssh"), else "<release>-gitea". Truncated to
+Deployment "gitea", PVC "gitea-data", Service "gitea-http"), else "<release>-gitea". Truncated to
 leave room for the longest suffix ("-volume-shell") within the 63-character name limit.
 */}}
 {{- define "gitea.fullname" -}}
@@ -33,30 +33,19 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- end -}}
 
 {{/*
-Port shown in SSH clone URLs: what clients connect to, i.e. the nodePort for NodePort, else the Service port.
-*/}}
-{{- define "gitea.sshPublicPort" -}}
-{{- if eq .Values.service.ssh.type "NodePort" -}}
-{{- .Values.service.ssh.nodePort -}}
-{{- else -}}
-{{- .Values.service.ssh.port -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
 Non-secret settings managed by the chart, as GITEA__<section>__<KEY>: "<value>". Injected as environment and
-turned into app.ini by the image's setup script (environment-to-ini). Same keys and values as ../../compose.yml.
+turned into app.ini by the image's setup script (environment-to-ini). Same keys and values as ../../compose.yml,
+except SSH, which the chart disables.
 Rendered into the ConfigMap, and parsed by gitea.validate so extraSettings cannot override any of them.
 */}}
 {{- define "gitea.managedEnv" -}}
 GITEA__server__DOMAIN: {{ .Values.server.domain | quote }}
 GITEA__server__ROOT_URL: {{ .Values.server.rootUrl | quote }}
-GITEA__server__SSH_DOMAIN: {{ default .Values.server.domain .Values.server.sshDomain | quote }}
-GITEA__server__SSH_PORT: {{ include "gitea.sshPublicPort" . | quote }}
 GITEA__server__HTTP_PORT: "3000"
-GITEA__server__START_SSH_SERVER: "true"
-# The built-in SSH server listens on 2222 inside the pod (non-root, unprivileged port).
-GITEA__server__SSH_LISTEN_PORT: "2222"
+# HTTP only: git goes through the Ingress. Both keys are explicit because the rootless image's app.ini template
+# turns the built-in SSH server on by default; DISABLE_SSH also hides SSH clone URLs in the UI.
+GITEA__server__DISABLE_SSH: "true"
+GITEA__server__START_SSH_SERVER: "false"
 GITEA__server__LFS_START_SERVER: "true"
 GITEA__database__DB_TYPE: "sqlite3"
 # No web installer: otherwise the first visitor configures the instance and becomes admin.
@@ -91,8 +80,19 @@ Render-time guards. Included from the Deployment, so every render (including --s
 {{- if ne $rootHost $domain -}}
 {{- fail (printf "server.rootUrl host %q must equal server.domain %q" $rootHost $domain) -}}
 {{- end -}}
-{{- if and (eq .Values.service.ssh.type "NodePort") (not .Values.service.ssh.nodePort) -}}
-{{- fail "service.ssh.nodePort is required when service.ssh.type is NodePort (it is the port in SSH clone URLs)" -}}
+{{- /* Values removed in chart 0.2.0. The defaults no longer contain them, so a key here comes from a site file. */ -}}
+{{- $removed := list -}}
+{{- if hasKey .Values.service "ssh" -}}
+{{- $removed = append $removed "service.ssh" -}}
+{{- end -}}
+{{- if hasKey .Values.server "sshDomain" -}}
+{{- $removed = append $removed "server.sshDomain" -}}
+{{- end -}}
+{{- if ne (default "ClusterIP" .Values.service.http.type) "ClusterIP" -}}
+{{- $removed = append $removed "service.http.type" -}}
+{{- end -}}
+{{- if $removed -}}
+{{- fail (printf "%s: SSH was removed and the Service is ClusterIP only (chart 0.2.0); delete it from your values (README, \"Migration\")" (join ", " $removed)) -}}
 {{- end -}}
 {{- if empty .Values.secrets.existingSecret -}}
 {{- fail "secrets.existingSecret must name the Secret created out of band (README, Install); the chart never creates it" -}}
@@ -108,7 +108,7 @@ Render-time guards. Included from the Deployment, so every render (including --s
 {{- range $k, $_ := .Values.extraSettings -}}
 {{- /* environment-to-ini also reads <KEY>__FILE, so compare without that suffix. */ -}}
 {{- if has (upper $k | trimSuffix "__FILE") $reserved -}}
-{{- fail (printf "extraSettings.%s: the chart manages this setting (lockdown, ports, paths or secret wiring); it cannot be overridden" $k) -}}
+{{- fail (printf "extraSettings.%s: the chart manages this setting (lockdown, ports, SSH, paths or secret wiring); it cannot be overridden" $k) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
