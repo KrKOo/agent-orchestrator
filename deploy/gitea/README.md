@@ -9,12 +9,13 @@ A self-hosted Gitea next to the orchestrator, for:
 Single instance with SQLite, independent of the orch control plane (`deploy/compose.yml`). Deployment options:
 
 - **Docker Compose**: separate compose project `orch-gitea` (`compose.yml` here), described in this file.
-- **Kubernetes**: Kustomize manifests in [`kubernetes/`](kubernetes/README.md), same image and settings; that
-  README replaces "Startup", "Initial admin", "Backup and restore" and "Upgrades".
+- **Kubernetes (Helm)**: chart in [`helm/gitea`](helm/gitea), see [`helm/README.md`](helm/README.md); same image and
+  settings. That README replaces "Startup", "Initial admin", "Backup and restore" and "Upgrades".
 
 "Agent credentials", "Runner network reachability" and "Workflows" apply to both. With Kubernetes, run the `gitea`
-commands through `kubectl exec` (`$kg` in `kubernetes/README.md`) instead of `$gc exec gitea`, and read
-`GITEA_DOMAIN`/`GITEA_ROOT_URL`/`GITEA_SSH_PORT` as the overlay's `GITEA__server__*` settings.
+commands through `kubectl exec` (`$kg` in `helm/README.md`) instead of `$gc exec gitea`, and read `GITEA_DOMAIN`,
+`GITEA_ROOT_URL` and `GITEA_SSH_PORT` as the chart values `server.domain`, `server.rootUrl` and the SSH Service port
+(`service.ssh.port`, or `service.ssh.nodePort` with `NodePort`).
 
 The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
 indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
@@ -253,7 +254,8 @@ Start it with the **same or a newer** image tag than the backup was taken with.
 1. Read the release notes of every version between the pinned and the target tag for breaking changes
    (https://github.com/go-gitea/gitea/releases).
 2. Take a cold backup (above).
-3. Bump the pinned `image:` tag in `compose.yml` (keep the `-rootless` suffix), then:
+3. Bump the pinned `image:` tag in `compose.yml` (keep the `-rootless` suffix), and keep the default `image.tag` in
+   `helm/gitea/values.yaml` (and `appVersion` in `helm/gitea/Chart.yaml`) in sync with it. Then:
 
    ```sh
    $gc pull && $gc up -d

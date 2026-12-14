@@ -6,4 +6,4 @@ data
 orch.server.json
 orch.runner.json
 .env
-deploy/gitea/kubernetes/**/gitea-secrets.yaml
+deploy/gitea/helm/**/gitea-secrets.yaml

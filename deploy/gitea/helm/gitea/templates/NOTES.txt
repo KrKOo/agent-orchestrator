@@ -1,0 +1,19 @@
+{{- $name := include "gitea.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+Gitea {{ .Values.image.tag }} at {{ .Values.server.rootUrl }}
+
+1. The Secret "{{ .Values.secrets.existingSecret }}" must exist (created out of band; README, "Install"):
+     kubectl -n {{ $ns }} get secret {{ .Values.secrets.existingSecret }}
+
+2. Wait for the rollout (DB migrations after an upgrade can take up to 10 minutes):
+     kubectl -n {{ $ns }} rollout status deploy/{{ $name }} --timeout=10m
+     curl -fsS {{ .Values.server.rootUrl }}api/healthz
+
+3. First install only: create the admin (registration and the web installer are disabled):
+     kubectl -n {{ $ns }} exec deploy/{{ $name }} -- gitea --config /etc/gitea/app.ini \
+       admin user create --admin --username <admin> --email <email> --random-password --must-change-password
+
+SSH clone URLs: ssh://git@{{ default .Values.server.domain .Values.server.sshDomain }}:{{ include "gitea.sshPublicPort" . }}/<owner>/<repo>.git
+(Service {{ $name }}-ssh, type {{ .Values.service.ssh.type }}).
+
+helm uninstall keeps the PVC {{ $name }}-data and the Secret; delete them by hand to wipe the instance.
