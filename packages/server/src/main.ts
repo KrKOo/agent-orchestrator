@@ -9,7 +9,7 @@ import { createDb, schema } from "./db";
 
 const USAGE = `Usage:
   bun packages/server/src/main.ts [serve]
-  bun packages/server/src/main.ts runner-token create --name <name> [--labels a,b] [--owner <github login>]
+  bun packages/server/src/main.ts runner-token create --name <name> [--labels a,b] [--owner <login>]
 
 Config: ORCH_SERVER_CONFIG (default ./orch.server.json)`;
 
