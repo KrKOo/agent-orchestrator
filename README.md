@@ -126,6 +126,7 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
 
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Helm chart in `deploy/gitea/helm/gitea/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 **Password login.** Without a GitHub App, protect the UI and API with one username and password
 ([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
 

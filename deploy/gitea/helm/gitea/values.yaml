@@ -1,0 +1,71 @@
+# Defaults for the shared Gitea. Site values go into a file kept outside the repository, starting from
+# ../values-production.example.yaml (../README.md, "Install").
+#
+# Single replica only: SQLite on a ReadWriteOnce volume. There is deliberately no replicaCount, autoscaling,
+# external database or existingClaim setting.
+
+image:
+  repository: docker.gitea.com/gitea
+  # Pinned (never empty or latest): Gitea migrates the DB on start and cannot downgrade (../README.md, "Upgrades").
+  # Keep the -rootless suffix (the pod runs as uid 1000 with a read-only root filesystem), and keep the default in
+  # sync with ../../compose.yml and appVersion in Chart.yaml.
+  tag: 1.24.5-rootless
+  pullPolicy: IfNotPresent
+
+# Pull secrets for a private mirror of the image, e.g. [{name: regcred}].
+imagePullSecrets: []
+
+server:
+  # Public host of the web UI and HTTPS clones. Also the Ingress host and the TLS host.
+  domain: git.example.com
+  # External URL, with trailing slash; its host must equal server.domain (checked at render time).
+  rootUrl: https://git.example.com/
+
+secrets:
+  # Secret created out of band, never by this chart (../README.md, "Install"). Keys: secret_key, internal_token,
+  # jwt_secret, lfs_jwt_secret. Without it the pod stays in CreateContainerConfigError.
+  existingSecret: gitea-secrets
+
+# Additional non-secret Gitea settings as environment, GITEA__<section>__<KEY>: "<value>" (quote the values).
+# Never secrets: they would land in a ConfigMap. Keys the chart manages (lockdown, ports, paths, secret wiring)
+# are rejected at render time.
+extraSettings: {}
+
+persistence:
+  # Repos, SQLite DB, LFS objects. Can grow later if the StorageClass allows volume expansion.
+  size: 10Gi
+  # "" = cluster default StorageClass. Cannot be changed once the claim exists.
+  storageClass: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+service:
+  # ClusterIP only (not configurable): the Ingress is the only way in. Git runs over HTTPS; SSH is disabled.
+  http:
+    # Service port; the Ingress points at it. Gitea itself listens on 3000 in the pod.
+    port: 3000
+    annotations: {}
+
+ingress:
+  enabled: true
+  # "" = the cluster's default IngressClass.
+  className: ""
+  # Controller-specific settings, e.g. the request body size for git pushes and LFS uploads (../README.md,
+  # "Configuration") or a cert-manager issuer.
+  annotations: {}
+  tls:
+    enabled: true
+    # TLS secret for server.domain, created beforehand or issued by cert-manager.
+    secretName: gitea-tls
+
+volumeShell:
+  # Helper pod for cold backup and restore of the data volume. Render it only with
+  # `helm template --show-only templates/volume-shell.yaml --set volumeShell.enabled=true` while Gitea is scaled
+  # to 0 (../README.md, "Persistence and backups"); never enable it in a release.
+  enabled: false

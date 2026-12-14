@@ -1,9 +1,11 @@
+{{- include "gitea.validate" . -}}
+{{- $secretDir := "/run/secrets/gitea" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gitea
+  name: {{ include "gitea.fullname" . }}
   labels:
-    app.kubernetes.io/component: server
+    {{- include "gitea.labels" . | nindent 4 }}
 spec:
   # Exactly one pod, ever: SQLite and a ReadWriteOnce volume cannot be shared. Recreate stops the old pod before
   # the new one starts; a rolling update would run two pods against the same DB and volume. For the same reason
@@ -13,16 +15,24 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/component: server
+      {{- include "gitea.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/component: server
+        {{- include "gitea.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/part-of: orch
+      annotations:
+        # The ConfigMap keeps its name across changes, so a settings change rolls the pod through this hash.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       # Service links would inject GITEA_HTTP_*-style variables next to the GITEA__* settings.
       enableServiceLinks: false
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -33,31 +43,30 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gitea
-          # Pinned: bump deliberately (README.md, "Upgrades"); Gitea migrates the DB on start and cannot downgrade.
-          # Keep in sync with ../volume-shell.yaml and ../../compose.yml.
-          image: docker.gitea.com/gitea:1.24.5-rootless
+          # Pinned (values.yaml image.tag); Gitea migrates the DB on start and cannot downgrade.
+          image: {{ include "gitea.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
               containerPort: 3000
-            - name: ssh
-              containerPort: 2222
           envFrom:
             - configMapRef:
-                name: gitea-env
+                name: {{ include "gitea.fullname" . }}-env
           env:
             # Secrets are read from the mounted Secret, never stored in app.ini's volume or the ConfigMap.
             # Without SECRET_KEY Gitea falls back to a well-known built-in value.
             - name: GITEA__security__SECRET_KEY_URI
-              value: file:/run/secrets/gitea/secret_key
+              value: file:{{ $secretDir }}/secret_key
             - name: GITEA__security__INTERNAL_TOKEN_URI
-              value: file:/run/secrets/gitea/internal_token
-            # __FILE: environment-to-ini reads the value from the file.
+              value: file:{{ $secretDir }}/internal_token
+            # __FILE: environment-to-ini reads the value from the file and writes it into app.ini (an emptyDir),
+            # on every start.
             - name: GITEA__oauth2__JWT_SECRET__FILE
-              value: /run/secrets/gitea/jwt_secret
+              value: {{ $secretDir }}/jwt_secret
             - name: GITEA__server__LFS_JWT_SECRET__FILE
-              value: /run/secrets/gitea/lfs_jwt_secret
+              value: {{ $secretDir }}/lfs_jwt_secret
           volumeMounts:
-            # Repos, SQLite DB, LFS objects, SSH host keys.
+            # Repos, SQLite DB, LFS objects.
             - name: data
               mountPath: /var/lib/gitea
             # app.ini is rebuilt from the image template plus environment on every start; nothing here persists.
@@ -67,7 +76,7 @@ spec:
             - name: tmp
               mountPath: /tmp
             - name: secrets
-              mountPath: /run/secrets/gitea
+              mountPath: {{ $secretDir }}
               readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
@@ -97,23 +106,20 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 6
+          {{- with .Values.resources }}
           resources:
-            requests:
-              cpu: 100m
-              memory: 256Mi
-            limits:
-              cpu: "1"
-              memory: 1Gi
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: gitea-data
+            claimName: {{ include "gitea.fullname" . }}-data
         - name: config
           emptyDir: {}
         - name: tmp
           emptyDir: {}
         - name: secrets
           secret:
-            # Created out of band (README.md, "Install"); the pod stays in CreateContainerConfigError without it.
-            secretName: gitea-secrets
+            # Created out of band (README, "Install"); the pod stays in CreateContainerConfigError without it.
+            secretName: {{ .Values.secrets.existingSecret | quote }}
             defaultMode: 288 # 0440: readable by fsGroup 1000 only
