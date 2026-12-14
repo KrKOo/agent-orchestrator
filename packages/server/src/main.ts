@@ -24,11 +24,13 @@ function serve(config: ServerConfig): void {
   const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, websocket });
   deps.scheduler.start();
   deps.scheduler.kick();
+  void deps.matrix?.start();
   console.log(
     `[server] listening on http://${config.host}:${server.port} (public ${config.publicUrl}, data ${config.dataDir}, auth ${config.auth.mode})`,
   );
   const shutdown = (): void => {
     deps.scheduler.stop();
+    deps.matrix?.stop();
     void server.stop(true);
     deps.db.$client.close();
     process.exit(0);

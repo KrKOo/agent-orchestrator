@@ -20,6 +20,7 @@ import { credentialsFromConfig, type GitHubCredentials } from "./github/credenti
 import { handleWebhook } from "./github/webhook";
 import { Hub } from "./hub";
 import { ManagerService } from "./manager";
+import { MatrixService } from "./matrix";
 import { RunService } from "./runs";
 import { Scheduler } from "./scheduler";
 import { managerContext, startManagerRun, TaskService } from "./tasks";
@@ -38,6 +39,8 @@ export interface DepsOptions {
   github?: GitHubApi;
   webDist?: string;
   builtinThemesDir?: string;
+  /** Homeserver `fetch` of the Matrix bridge; tests inject a fake. */
+  matrixFetch?: typeof fetch;
 }
 
 /**
@@ -85,6 +88,8 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
       console.warn(`[tasks] cancel of manager run ${runId} failed: ${"error" in out.body ? out.body.error : out.body.errors.join("; ")}`);
     }
   });
+  // No I/O in the constructor: `main.ts` starts the sync loop.
+  deps.matrix = config.matrix ? new MatrixService(deps, opts.matrixFetch ? { fetch: opts.matrixFetch } : {}) : null;
   return deps;
 }
 
