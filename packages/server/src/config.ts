@@ -102,9 +102,43 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
   };
 }
 
-/** Reads `ORCH_SERVER_CONFIG` (default `./orch.server.json`); a missing file means all defaults. */
-export function loadServerConfig(path = process.env.ORCH_SERVER_CONFIG ?? "./orch.server.json"): ServerConfig {
+/** The slice of the raw file `applySecretEnv` looks at; everything else passes through untouched. */
+const SecretTargets = z.looseObject({
+  auth: z.looseObject({ mode: z.unknown() }).optional(),
+  github: z.looseObject({ kind: z.unknown() }).nullable().optional(),
+});
+
+/**
+ * Overlays secrets from the environment onto the raw config file, so a deployment can keep them out of the file
+ * (e.g. Kubernetes Secrets next to a ConfigMap). Each variable fills only the branch the file selects (auth mode,
+ * GitHub credential kind) and wins over the file; empty values are ignored. Zod validates the merged result.
+ */
+export function applySecretEnv(raw: unknown, env: Record<string, string | undefined>): unknown {
+  const parsed = SecretTargets.safeParse(raw);
+  // A malformed file is left for `parseServerConfig` to report.
+  if (!parsed.success) return raw;
+  const out = { ...parsed.data };
+  const fill = <T extends object>(obj: T, key: string, name: string): T => (env[name] ? { ...obj, [key]: env[name] } : obj);
+  if (out.auth?.mode === "github") out.auth = fill(out.auth, "sessionSecret", "ORCH_SESSION_SECRET");
+  if (out.github?.kind === "pat") out.github = fill(out.github, "token", "ORCH_GITHUB_TOKEN");
+  if (out.github?.kind === "app") {
+    out.github = fill(fill(out.github, "clientSecret", "ORCH_GITHUB_CLIENT_SECRET"), "webhookSecret", "ORCH_GITHUB_WEBHOOK_SECRET");
+  }
+  return out;
+}
+
+/** Every variable `applySecretEnv` reads. */
+export const SECRET_ENV_NAMES = ["ORCH_SESSION_SECRET", "ORCH_GITHUB_TOKEN", "ORCH_GITHUB_CLIENT_SECRET", "ORCH_GITHUB_WEBHOOK_SECRET"] as const;
+
+/**
+ * Reads `ORCH_SERVER_CONFIG` (default `./orch.server.json`); a missing file means all defaults. Secrets may come
+ * from the environment instead (`applySecretEnv`).
+ */
+export function loadServerConfig(
+  path = process.env.ORCH_SERVER_CONFIG ?? "./orch.server.json",
+  env: Record<string, string | undefined> = process.env,
+): ServerConfig {
   const abs = resolve(path);
   const raw = existsSync(abs) ? JSON.parse(readFileSync(abs, "utf8")) : {};
-  return parseServerConfig(raw, dirname(abs));
+  return parseServerConfig(applySecretEnv(raw, env), dirname(abs));
 }

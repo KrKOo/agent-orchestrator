@@ -76,8 +76,9 @@ flowchart LR
 | `packages/runner/src` | `connection.ts` (WS + backoff + RPC), `outbox.ts` (durable seq'd events), `job.ts`, `acp-session.ts`, `harness/omp.ts`, `sandbox/`, `gateway.ts` (supervises `omp auth-broker`/`auth-gateway`), `mcp-output.ts`, `workspace.ts`, `git.ts`, `fs-rpc.ts`, `library.ts` (skills/commands scan) |
 | `packages/web/src` | `main.tsx` (router + QueryClient), `routes/` (Flows, FlowEditor, Runs, RunView, Runners), `components/`, `api.ts`, `ws.ts`, `runState.ts` |
 | `docker/sandbox-omp`, `docker/egress` | Sandbox image (debian trixie, build tools, sha256-pinned `omp`/`mise`/`rustup`; runtimes pinned in `mise.toml`; `sandbox-guide.md` → `~/.omp/agent/AGENTS.md`) and squid egress image |
-| `deploy/` | `server.Dockerfile`, `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI) |
-| `scripts/build-images.ts` | Builds `orch/sandbox-omp:latest` and `orch/egress:latest` |
+| `deploy/` | `server.Dockerfile`, `runner.Dockerfile` (kubernetes runner: omp + sha-pinned kubectl, uid 1000, `HOME=/data/home`), `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI) |
+| `deploy/helm/agent-orchestrator` | Helm chart: server Deployment + one StatefulSet per kubernetes runner, RBAC, NetworkPolicies, Ingress; `ci/example-values.yaml`; checked by `packages/runner/test/helm-chart.test.ts` (skipped without `helm`) |
+| `scripts/build-images.ts` | Builds the images named in argv (`sandbox`, `egress`, `runner`, `server`; default `sandbox egress`); `bun run images:k8s` builds all four |
 
 ## Development Commands
 
@@ -136,8 +137,8 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - Entry points: `packages/server/src/main.ts` (`serve` | `runner-token create`), `packages/runner/src/main.ts`, `packages/web/src/main.tsx`.
 - Wiring: `packages/server/src/app.ts`. WS routes are registered **before** REST so `/api/runs/:id/stream` isn't shadowed; the `*` fallback serves `packages/web/dist`.
 - Config parsing:
-  - `packages/server/src/config.ts`: `ORCH_SERVER_CONFIG`, default `./orch.server.json`; a missing file means all defaults; relative paths resolve against the config file's directory; `auth.mode:"github"` requires `github.kind:"app"`.
-  - `packages/runner/src/config.ts`: `ORCH_RUNNER_CONFIG`, default `~/.agent-orchestrator/runner.json`. `sandbox.kubernetes` defaults come from the pod (`resolveKubernetesConfig`: service-account namespace, `POD_IP`, `NODE_NAME`).
+  - `packages/server/src/config.ts`: `ORCH_SERVER_CONFIG`, default `./orch.server.json`; a missing file means all defaults; relative paths resolve against the config file's directory; `auth.mode:"github"` requires `github.kind:"app"`. `ORCH_SESSION_SECRET`, `ORCH_GITHUB_TOKEN`, `ORCH_GITHUB_CLIENT_SECRET`, `ORCH_GITHUB_WEBHOOK_SECRET` override the file's secrets in the branch it selects (`applySecretEnv`, before zod).
+  - `packages/runner/src/config.ts`: `ORCH_RUNNER_CONFIG`, default `~/.agent-orchestrator/runner.json`. `ORCH_RUNNER_TOKEN` overrides `token` (scrubbed from omp's env in `gateway.ts`). `sandbox.kubernetes` defaults come from the pod (`resolveKubernetesConfig`: service-account namespace, `POD_IP`, `NODE_NAME`).
 - Example configs: `deploy/orch.server.example.json`, `deploy/runner.example.json`, `deploy/runner.laptop.example.json`, `deploy/runner.kubernetes.example.json`. Local `orch.server.json` / `orch.runner.json` are gitignored and may hold secrets; never commit or print them.
 - `packages/web/vite.config.ts`: dev proxy for `/api` and `/auth` (rewrites Origin to the server's), plus regex key `^/runner/ws$` so the `/runners` SPA route isn't proxied.
 - `data/orch.sqlite`: live local DB (~640 MB). Never read, modify, or commit it.
@@ -152,6 +153,7 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - Deploy:
   - Server: `orch/server` image behind Caddy (`deploy/compose.yml`, env `ORCH_DOMAIN`).
   - Runners: run bare on hosts via systemd. `hostBind` must be reachable from containers (docker bridge IP on Linux).
+  - Kubernetes: server and kubernetes runners via the Helm chart (`deploy/helm/agent-orchestrator/README.md`).
 
 ## Testing & QA
 

@@ -28,6 +28,34 @@ async function load(over: Record<string, unknown>, configEnv: ConfigEnv = inClus
 
 const kube = (over: Record<string, unknown> = {}) => ({ hostBind: "0.0.0.0", sandbox: { provider: "kubernetes", ...over } });
 
+describe("loadConfig token", () => {
+  test("ORCH_RUNNER_TOKEN overrides the file's token", async () => {
+    const config = await load({ token: "from-file" }, { ...noCluster, env: { ORCH_RUNNER_TOKEN: "from-env" } });
+    expect(config.token).toBe("from-env");
+  });
+
+  test("ORCH_RUNNER_TOKEN alone is enough", async () => {
+    const config = await load({ token: undefined }, { ...noCluster, env: { ORCH_RUNNER_TOKEN: "from-env" } });
+    expect(config.token).toBe("from-env");
+  });
+
+  test("an empty ORCH_RUNNER_TOKEN keeps the file's token", async () => {
+    const config = await load({ token: "from-file" }, { ...noCluster, env: { ORCH_RUNNER_TOKEN: "" } });
+    expect(config.token).toBe("from-file");
+  });
+
+  test("ORCH_RUNNER_TOKEN wins over an empty or invalid token in the file", async () => {
+    for (const token of ["", null, 42]) {
+      const config = await load({ token }, { ...noCluster, env: { ORCH_RUNNER_TOKEN: "from-env" } });
+      expect(config.token).toBe("from-env");
+    }
+  });
+
+  test("neither file nor env token is an error naming ORCH_RUNNER_TOKEN", async () => {
+    await expect(load({ token: undefined }, noCluster)).rejects.toThrow('token is missing (set "token" or ORCH_RUNNER_TOKEN)');
+  });
+});
+
 describe("loadConfig sandbox", () => {
   test("defaults to the docker provider", async () => {
     const config = await load({});

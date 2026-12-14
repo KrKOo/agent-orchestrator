@@ -1,0 +1,15 @@
+{{- if .Values.runners.list }}
+# Governing Service of the runner StatefulSets. Headless and portless: nothing connects to runners through it
+# (egress pods reach a runner by pod IP, `sandboxHost`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "orch.suffixedName" (dict "root" . "suffix" "runners") }}
+  namespace: {{ include "orch.runnersNamespace" . }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 4 }}
+{{- end }}

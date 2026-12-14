@@ -1,0 +1,29 @@
+Agent Orchestrator server: {{ include "orch.publicUrl" . }}
+{{- if not .Values.ingress.enabled }}
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "orch.serverName" . }} 7800:7800
+{{- end }}
+
+{{- if not .Values.runners.list }}
+
+No runners yet. Register one, store its token, then add it to runners.list:
+
+  kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "orch.serverName" . }} -- \
+    bun packages/server/src/main.ts runner-token create --name k8s --labels k8s
+  # prints runnerId=… and token=…
+
+  # Runners live in {{ include "orch.runnersNamespace" . }}, never the server's namespace; create (and label) it first.
+  kubectl create secret generic orch-runner-k8s -n {{ include "orch.runnersNamespace" . }} --from-literal=token=<token>
+
+  helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values \
+    --set 'runners.list[0].name=k8s' --set 'runners.list[0].id=<runnerId>' \
+    --set 'runners.list[0].existingSecret=orch-runner-k8s' --set 'runners.list[0].labels={k8s}'
+{{- else }}
+
+Runners (namespace {{ include "orch.runnersNamespace" . }}):
+{{- range $entry := .Values.runners.list }}
+  - {{ $entry.name }} ({{ $entry.id }}): kubectl logs -n {{ include "orch.runnersNamespace" $ }} statefulset/{{ include "orch.fullname" $ }}-runner-{{ $entry.name }}
+{{- end }}
+
+Model credentials live on each runner's claim ($HOME=/data/home). Log in once per runner, then restart it:
+  kubectl exec -it -n {{ include "orch.runnersNamespace" . }} {{ include "orch.fullname" . }}-runner-<name>-0 -- omp auth-broker login <provider>
+{{- end }}

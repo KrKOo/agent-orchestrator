@@ -84,7 +84,7 @@ export type RawKubernetesConfig = z.infer<typeof RawKubernetes>;
 
 const RawConfig = z.object({
   serverUrl: z.string().url().default("ws://127.0.0.1:7800/runner/ws"),
-  token: z.string().min(1),
+  token: z.string().min(1).optional(),
   runnerId: z.string().min(1),
   labels: z.array(z.string()).default([]),
   maxConcurrentJobs: z.number().int().min(1).default(2),
@@ -211,7 +211,7 @@ export async function loadConfig(
     throw new Error(
       `Runner config not found at ${configPath}. Create it (or set ORCH_RUNNER_CONFIG) with at least ` +
         `{"token": "<from: bun packages/server/src/main.ts runner-token create --name <n>>", "runnerId": "<runner id>", ` +
-        `"allowedRoots": ["/abs/path"]}.`,
+        `"allowedRoots": ["/abs/path"]} (the token may come from ORCH_RUNNER_TOKEN instead).`,
     );
   }
   let json: unknown;
@@ -220,12 +220,17 @@ export async function loadConfig(
   } catch (err) {
     throw new Error(`Runner config ${configPath} is not valid JSON: ${(err as Error).message}`);
   }
-  const parsed = RawConfig.safeParse(json);
+  // The env var wins, so a Kubernetes Secret can supply the token while the config file stays a plain ConfigMap. It
+  // replaces the file's value before validation, so an empty or placeholder `token` there does not block it.
+  const envToken = configEnv.env.ORCH_RUNNER_TOKEN;
+  const parsed = RawConfig.safeParse(envToken && typeof json === "object" && json !== null ? { ...json, token: envToken } : json);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`).join("; ");
-    throw new Error(`Invalid runner config ${configPath} (required fields: token, runnerId): ${issues}`);
+    throw new Error(`Invalid runner config ${configPath}: ${issues}`);
   }
   const raw = parsed.data;
+  const token = raw.token;
+  if (!token) throw new Error(`Invalid runner config ${configPath}: token is missing (set "token" or ORCH_RUNNER_TOKEN)`);
 
   mkdirSync(expandHome(raw.dataDir), { recursive: true });
   // Realpath'd so bind-mount sources and in-container paths agree (e.g. macOS /tmp → /private/tmp).
@@ -276,7 +281,7 @@ export async function loadConfig(
 
   return {
     serverUrl: raw.serverUrl,
-    token: raw.token,
+    token,
     runnerId: raw.runnerId,
     labels: raw.labels,
     maxConcurrentJobs: raw.maxConcurrentJobs,

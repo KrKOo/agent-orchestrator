@@ -1,0 +1,12 @@
+{{- include "orch.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "orch.serverName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "server") | nindent 4 }}
+data:
+  # Secrets come from the environment (ORCH_SESSION_SECRET, ORCH_GITHUB_*), never from this file.
+  orch.server.json: |
+    {{- fromYaml (include "orch.serverConfig" .) | toPrettyJson | nindent 4 }}

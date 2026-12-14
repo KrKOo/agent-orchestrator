@@ -4,7 +4,9 @@ A runner with `"sandbox": {"provider": "kubernetes"}` runs inside a cluster and 
 in its own namespace instead of Docker containers. Flows don't change: `sandbox.provider` stays `"docker"` (it means
 "container sandbox"), and `runnerLabels` decide which runner, and so which backend, takes a run.
 
-Example config: [`runner.kubernetes.example.json`](runner.kubernetes.example.json).
+Example config: [`runner.kubernetes.example.json`](runner.kubernetes.example.json). The Helm chart
+[`helm/agent-orchestrator`](helm/agent-orchestrator/README.md) deploys the server and such runners with everything
+below (RBAC, policies, pod environment) wired up.
 
 ## What a run creates
 
@@ -41,12 +43,15 @@ optional omp user dirs (`~/.omp/agent/{agents,skills}`), which are skipped with 
   PVC. Otherwise those optional mounts are skipped with a run-log warning.
 - The run's `$HOME` is `runs/<runId>/home-<runnerId>` on the data PVC (created fresh per attempt by the runner);
   `/tmp` is an in-memory emptyDir. Sessions (`runs/<runId>/sessions`) stay on the PVC for retries.
-- A non-root uid: sandboxes run as the runner's uid/gid (no `fsGroup`, so kubelet never chowns the PVC). The runner
-  refuses to start as root.
+- A non-root uid: sandboxes run as the runner's uid/gid and never set `fsGroup`. The runner pod may set `fsGroup`
+  with `fsGroupChangePolicy: OnRootMismatch` (the chart does), so a new claim becomes writable for that uid while
+  kubelet skips the recursive chown once the root matches. The runner refuses to start as root.
 - `hostBind` `0.0.0.0` or the pod IP; a loopback `hostBind` is a config error (egress pods could not connect). The
   auth-broker stays on `127.0.0.1`.
 - `runnerId` must be a valid label value (≤ 63 characters). `dockerRuntime` is rejected; use
   `sandbox.kubernetes.runtimeClassName`.
+- The token may come from `ORCH_RUNNER_TOKEN` (e.g. a Secret) instead of `token` in the config file; the
+  variable wins and is not passed on to omp.
 
 ```yaml
 env:
@@ -100,18 +105,23 @@ A namespaced Role bound to the runner's service account:
 
 | apiGroup | resource | verbs | provider call |
 |---|---|---|---|
-| `""` | pods | create, delete, get, list | `create` (stdin), `delete -l … --wait`, `get pod` |
+| `""` | pods | create, delete, get, list, watch | `create` (stdin), `delete -l … --wait`, `get pod` |
 | `""` | pods/exec | create, get | `kubectl exec` |
 | `""` | pods/log | get | failure diagnostics |
-| `""` | services | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
-| `""` | secrets | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
-| `networking.k8s.io` | networkpolicies | create, delete, get, list | `create` (stdin), `delete -l … --wait` |
+| `""` | services | create, delete, get, list, watch | `create` (stdin), `delete -l … --wait` |
+| `""` | secrets | create, delete, get, list, watch | `create` (stdin), `delete -l … --wait` |
+| `networking.k8s.io` | networkpolicies | create, delete, get, list, watch | `create` (stdin), `delete -l … --wait` |
 
-Selector delete needs `list` and `delete`; `kubectl delete --wait` polls each object with `get`. It does not issue
-`deletecollection` or require `watch` (verified against a fake API server with kubectl v1.31.9). `pods/exec` needs
-`create`, plus `get` on API server versions where WebSocket exec authorizes as `get`. No other resource is accessed.
+Selector delete needs `list` and `delete`. `--wait` then waits for each object through an informer (`get`, `list`,
+`watch`); without `watch` kubectl exits non-zero after the delete succeeded, and `destroy()` reports it as failed.
+`watch` on secrets exposes nothing `list` does not. No `deletecollection`. `pods/exec` needs `create`, plus `get` on
+API server versions where WebSocket exec authorizes as `get`. No other resource is accessed.
 
 ## Hardening
 
-Restrict ingress to the runner pod to egress pods (`orch.role=egress`, `app.kubernetes.io/managed-by=orch-runner`)
-on the MCP and gateway ports. Each run's MCP endpoint and the gateway also require their bearer secrets.
+Restrict ingress to the runner pod to the runner's own egress pods (`orch.role=egress`,
+`app.kubernetes.io/managed-by=orch-runner`, `orch.runner=<runnerId>`) on the MCP and gateway ports; the chart's
+`runner-networkpolicy.yaml` does exactly that. Sandbox pods need no rule: their policy lets them reach only their
+egress pod, and their proxy env (`NO_PROXY` empty) sends the MCP and gateway URLs through squid, so runner traffic
+always arrives from an egress pod. A sandbox rule could only ever match if a sandbox ran without its policy. Each
+run's MCP endpoint and the gateway also require their bearer secrets.

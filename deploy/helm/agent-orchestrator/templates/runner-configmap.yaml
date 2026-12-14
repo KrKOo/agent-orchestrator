@@ -1,0 +1,18 @@
+{{- range $entry := .Values.runners.list }}
+{{- $r := fromYaml (include "orch.runner" (dict "root" $ "entry" $entry)) }}
+{{- $ctx := dict "root" $ "r" $r }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "orch.runnerName" $ctx }}
+  namespace: {{ include "orch.runnersNamespace" $ }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+    {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+data:
+  # The token comes from ORCH_RUNNER_TOKEN; namespace, sandboxHost and nodeName from the pod (service account,
+  # POD_IP, NODE_NAME).
+  runner.json: |
+    {{- fromYaml (include "orch.runnerConfig" $ctx) | toPrettyJson | nindent 4 }}
+{{- end }}

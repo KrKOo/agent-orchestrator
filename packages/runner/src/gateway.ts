@@ -25,6 +25,29 @@ const PROVIDER_CACHE_MS = 15 * 60_000;
 
 export class PortInUseError extends Error {}
 
+/**
+ * The environment for every omp process the runner starts on its host: the runner's own, minus the server credential
+ * (`ORCH_RUNNER_TOKEN`, which omp never needs) and any inherited broker URL (set per process where needed).
+ */
+function ompEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.OMP_AUTH_BROKER_URL;
+  delete env.ORCH_RUNNER_TOKEN;
+  return env;
+}
+
+/** The installed omp's version (`omp/1.2.3` → `1.2.3`); "unknown" when omp is missing or fails. */
+export async function ompVersion(): Promise<string> {
+  try {
+    const proc = Bun.spawn([OMP, "--version"], { env: ompEnv(), stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (code === 0) return stdout.trim().replace(/^omp\//, "");
+  } catch {
+    // omp missing: startGateway reports it
+  }
+  return "unknown";
+}
+
 /** True when nothing accepts connections on `host:port` and it can be bound right now. */
 async function portFree(host: string, port: number): Promise<boolean> {
   try {
@@ -191,8 +214,7 @@ export async function startGateway(cfg: RunnerConfig): Promise<Gateway> {
 
   const brokerUrl = hostUrl(brokerHost, brokerPort);
   const gatewayUrl = hostUrl(host, gatewayPort);
-  const baseEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseEnv.OMP_AUTH_BROKER_URL;
+  const baseEnv = ompEnv();
   const gatewayEnv = { ...baseEnv, OMP_AUTH_BROKER_URL: brokerUrl };
 
   const broker = new Supervised(

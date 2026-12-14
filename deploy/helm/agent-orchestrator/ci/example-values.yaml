@@ -1,0 +1,55 @@
+# Production-shaped example: GitHub App login behind ingress-nginx with TLS, secrets created out of band, one
+# Kubernetes runner whose sandboxes run under gVisor on dedicated nodes. Also exercised by
+# packages/runner/test/helm-chart.test.ts.
+
+images:
+  registry: registry.example.com/
+  pullSecrets: [regcred]
+
+server:
+  existingSecret: orch-server   # session-secret, github-client-secret, github-webhook-secret, github-app.pem
+  config:
+    auth:
+      mode: github
+      allowedLogins: [octocat]
+    github:
+      kind: app
+      appId: 123456
+      clientId: Iv1.0123456789abcdef
+
+ingress:
+  enabled: true
+  className: nginx
+  host: orch.example.com
+  tls:
+    - secretName: orch-tls
+      hosts: [orch.example.com]
+  annotations:
+    # Browser stream WebSockets can sit idle far longer than nginx's 60 s default.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # GitHub webhook payloads are capped at 25 MB.
+    nginx.ingress.kubernetes.io/proxy-body-size: 25m
+
+runners:
+  # Never the server's namespace (the runners' Role reaches every Secret and pod in its own).
+  namespace: orch-sandboxes
+  list:
+    - name: k8s
+      id: 01EXAMPLE0000000000000000K8S
+      existingSecret: orch-runner-k8s
+      labels: [k8s]
+      maxConcurrentJobs: 4
+      acceptUntrusted: true
+      config:
+        allowedRoots: [/data/repos]
+      storage:
+        size: 50Gi
+      sandbox:
+        runtimeClassName: gvisor
+        nodeSelector:
+          orch.example.com/sandbox: "true"
+        tolerations:
+          - key: orch.example.com/sandbox
+            operator: Exists
+            effect: NoSchedule
