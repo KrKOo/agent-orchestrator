@@ -1,0 +1,27 @@
+{{- range $entry := .Values.runners.list }}
+{{- $r := fromYaml (include "orch.runner" (dict "root" $ "entry" $entry)) }}
+{{- if not $r.storage.existingClaim }}
+{{- $ctx := dict "root" $ "r" $r }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "orch.runnerClaim" $ctx }}
+  namespace: {{ include "orch.runnersNamespace" $ }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+    {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+  annotations:
+    # omp logins, worktrees and run sessions: kept on `helm uninstall`.
+    helm.sh/resource-policy: keep
+spec:
+  # Sandbox pods mount this claim too: ReadWriteOnce works because they are pinned to the runner's node.
+  accessModes: [{{ $r.storage.accessMode }}]
+  {{- with $r.storage.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $r.storage.size }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,17 @@
+{{- if and .Values.runners.networkPolicy.enabled .Values.runners.list }}
+# Deny-all baseline for every sandbox pod in the runners' namespace. Policies are additive, so this loosens nothing;
+# it keeps sandboxes cut off (bar the per-run allow rule to their egress pod) even if a per-run policy were missing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "orch.suffixedName" (dict "root" . "suffix" "sandbox-baseline") }}
+  namespace: {{ include "orch.runnersNamespace" . }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      orch.role: sandbox
+      app.kubernetes.io/managed-by: orch-runner
+  policyTypes: [Ingress, Egress]
+{{- end }}

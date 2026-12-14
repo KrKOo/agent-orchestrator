@@ -1,0 +1,108 @@
+{{- range $entry := .Values.runners.list }}
+{{- $r := fromYaml (include "orch.runner" (dict "root" $ "entry" $entry)) }}
+{{- $ctx := dict "root" $ "r" $r }}
+{{- $nodeSelector := $r.nodeSelector | default $r.sandbox.nodeSelector }}
+{{- $tolerations := $r.tolerations | default $r.sandbox.tolerations }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "orch.runnerName" $ctx }}
+  namespace: {{ include "orch.runnersNamespace" $ }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+    {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+spec:
+  # At most one pod per runner identity: two processes with one token would replace each other's connection (4409),
+  # reap each other's sandboxes at startup, and contend for the ReadWriteOnce claim.
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  serviceName: {{ include "orch.suffixedName" (dict "root" $ "suffix" "runners") }}
+  selector:
+    matchLabels:
+      {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 6 }}
+      {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+  template:
+    metadata:
+      labels:
+        {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 8 }}
+        {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+      annotations:
+        checksum/config: {{ include "orch.runnerConfig" $ctx | sha256sum }}
+        {{- if $entry.token }}
+        # The token reaches the pod as an env var, read only at start: rotating an inline token must roll the pod.
+        # An existingSecret is outside the chart; restart the StatefulSet after changing it.
+        checksum/token: {{ printf "%s/%s" $r.tokenKey $entry.token | sha256sum }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "orch.runnerServiceAccountName" $ }}
+      # kubectl authenticates with the service-account token; the namespace defaults to the service account's.
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        {{- include "orch.podSecurity" $ | nindent 8 }}
+      {{- with $.Values.images.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: runner
+          image: {{ include "orch.image" (dict "root" $ "image" $.Values.images.runner) }}
+          imagePullPolicy: {{ $.Values.images.runner.pullPolicy }}
+          env:
+            - name: ORCH_RUNNER_CONFIG
+              value: /etc/orch/runner.json
+            # Default sandboxHost: egress pods reach the runner's MCP and gateway ports on the pod IP.
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            # Sandbox pods are pinned to this node, so a ReadWriteOnce claim works.
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            # On the claim: omp logins and ~/.omp/agent/{agents,skills} persist and sandboxes can mount them.
+            - name: HOME
+              value: /data/home
+            - name: ORCH_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ include "orch.runnerTokenSecret" $ctx }}, key: {{ $r.tokenKey }} }
+            {{- with $r.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $r.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "orch.containerSecurity" $ | nindent 12 }}
+          {{- with $r.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/orch/runner.json, subPath: runner.json, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "orch.runnerClaim" $ctx }}
+        - name: config
+          configMap:
+            name: {{ include "orch.runnerName" $ctx }}
+        - name: tmp
+          emptyDir: {}
+      {{- with $nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

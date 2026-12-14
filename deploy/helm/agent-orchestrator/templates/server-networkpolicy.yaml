@@ -1,0 +1,31 @@
+{{- if .Values.server.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "orch.serverName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "server") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "orch.selectorLabels" (dict "root" $ "component" "server") | nindent 6 }}
+  # Egress stays open: the server talks to GitHub. `kubectl port-forward` bypasses pod networking.
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "orch.runnersNamespace" . }}
+          podSelector:
+            matchLabels:
+              {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 7800 }
+    {{- with .Values.server.networkPolicy.ingressFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: 7800 }
+    {{- end }}
+{{- end }}

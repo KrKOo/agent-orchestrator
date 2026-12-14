@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunnerConfig } from "../src/config";
-import { startGateway } from "../src/gateway";
+import { ompVersion, startGateway } from "../src/gateway";
 
 const FAKE_OMP = join(import.meta.dir, "fixtures", "fake-omp.ts");
 let root: string;
@@ -105,5 +105,26 @@ describe("startGateway host formatting", () => {
 
   test.skipIf(!canBindIpv6)("binds and checks an IPv6 host", async () => {
     await checkGatewayHost("::1");
+  });
+});
+
+describe("omp environment", () => {
+  test("no omp process the runner starts sees ORCH_RUNNER_TOKEN", async () => {
+    const broker = await freePort("127.0.0.1");
+    const gateway = await freePort("127.0.0.1");
+    const envLog = join(root, `env-${n++}.jsonl`);
+    const bin = join(root, `bin-${n++}`);
+    mkdirSync(bin);
+    symlinkSync(FAKE_OMP, join(bin, "omp"));
+    writeFileSync(envLog, "");
+    const env = { PATH: `${bin}:${process.env.PATH}`, FAKE_OMP_ENV_LOG: envLog, ORCH_RUNNER_TOKEN: "runner-secret", NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1" };
+    await withEnv(env, async () => {
+      expect(await ompVersion()).toBe("0.0.0-fake");
+      const gw = await startGateway(config("127.0.0.1", broker, gateway));
+      await gw.stop();
+    });
+    const seen = readFileSync(envLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; runnerToken: string | null });
+    expect(seen.map((s) => s.args[0])).toEqual(expect.arrayContaining(["--version", "auth-broker", "auth-gateway"]));
+    expect(seen.filter((s) => s.runnerToken !== null)).toEqual([]);
   });
 });

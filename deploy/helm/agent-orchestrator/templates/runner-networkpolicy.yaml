@@ -1,0 +1,36 @@
+{{- if .Values.runners.networkPolicy.enabled }}
+{{- range $entry := .Values.runners.list }}
+{{- $r := fromYaml (include "orch.runner" (dict "root" $ "entry" $entry)) }}
+{{- $ctx := dict "root" $ "r" $r }}
+{{- $ports := (fromYaml (include "orch.runnerConfig" $ctx)).ports | default dict }}
+---
+# Sandboxes reach the runner only through their squid egress pod (their own policy allows nothing else, and their
+# proxy env has no NO_PROXY), so the egress pods of this runner are the only peers. Egress stays open: the runner
+# needs the API server, the orchestrator server, GitHub and model providers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "orch.runnerName" $ctx }}
+  namespace: {{ include "orch.runnersNamespace" $ }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "runner") | nindent 4 }}
+    {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 6 }}
+      {{ include "orch.runnerNameLabel" $ }}: {{ $r.name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              orch.role: egress
+              app.kubernetes.io/managed-by: orch-runner
+              orch.runner: {{ toString $r.id | quote }}
+      ports:
+        # MCP and gateway; the auth-broker stays on 127.0.0.1.
+        - { protocol: TCP, port: {{ $ports.mcp | default 7802 }} }
+        - { protocol: TCP, port: {{ $ports.gateway | default 7804 }} }
+{{- end }}
+{{- end }}

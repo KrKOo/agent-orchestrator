@@ -1,10 +1,20 @@
 #!/usr/bin/env bun
-/** Stand-in for `omp auth-broker serve` / `omp auth-gateway serve`, recording argv and serving health endpoints. */
+/**
+ * Stand-in for `omp --version` / `omp auth-broker serve` / `omp auth-gateway serve`, recording argv (and, with
+ * FAKE_OMP_ENV_LOG, whether the runner's server token leaked into its env) and serving health endpoints.
+ */
 import { appendFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const log = process.env.FAKE_OMP_LOG;
 if (log) appendFileSync(log, `${JSON.stringify(args)}\n`);
+const envLog = process.env.FAKE_OMP_ENV_LOG;
+if (envLog) appendFileSync(envLog, `${JSON.stringify({ args, runnerToken: process.env.ORCH_RUNNER_TOKEN ?? null })}\n`);
+
+if (args[0] === "--version") {
+  console.log("omp/0.0.0-fake");
+  process.exit(0);
+}
 
 if (args[0] === "auth-gateway" && args[1] === "token") {
   console.log("fake-gateway-token");

@@ -4,7 +4,7 @@ import pkg from "../package.json";
 import { loadConfig, type RunnerConfig } from "./config";
 import { Connection, type RunnerRpcMethod } from "./connection";
 import { fsList } from "./fs-rpc";
-import { type Gateway, PortInUseError, startGateway } from "./gateway";
+import { type Gateway, ompVersion, PortInUseError, startGateway } from "./gateway";
 import { JobManager } from "./job";
 import { Library } from "./library";
 import { startMcpServer } from "./mcp-output";
@@ -14,26 +14,6 @@ import { KubectlClient, KubernetesSandboxProvider } from "./sandbox/kubernetes";
 import type { SandboxProvider } from "./sandbox/types";
 
 const LIBRARY_RESCAN_MS = 60_000;
-
-async function run(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
-
-async function ompVersion(): Promise<string> {
-  try {
-    const { code, stdout } = await run(["omp", "--version"]);
-    if (code === 0) return stdout.trim().replace(/^omp\//, "");
-  } catch {
-    // omp missing: startGateway reports it
-  }
-  return "unknown";
-}
 
 async function main(): Promise<void> {
   let config: RunnerConfig;

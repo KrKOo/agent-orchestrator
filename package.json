@@ -9,6 +9,7 @@
     "dev": "bun run --filter '*' dev",
     "test": "bun test",
     "images": "bun scripts/build-images.ts",
+    "images:k8s": "bun scripts/build-images.ts sandbox egress runner server",
     "db:generate": "cd packages/server && bunx drizzle-kit generate",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
