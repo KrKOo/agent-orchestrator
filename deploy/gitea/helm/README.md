@@ -2,11 +2,12 @@
 
 Helm chart for the shared Gitea described in [`../README.md`](../README.md): same pinned image
 (`docker.gitea.com/gitea:1.24.5-rootless`), uid/gid 1000, `GITEA__*` settings and registration lockdown as the
-compose project. Use one or the other for an instance, not both.
+compose project, except SSH, which the chart disables (git runs over HTTPS through the Ingress, "Git access"). Use
+one or the other for an instance, not both.
 
 ```
 helm/
-  gitea/                          the chart: Deployment, PVC, Services, Ingress, settings ConfigMap
+  gitea/                          the chart: Deployment, PVC, Service (ClusterIP), Ingress, settings ConfigMap
   values-production.example.yaml  starting point for a site values file (kept outside the repository)
   gitea-secrets.example.yaml      Secret template (never committed filled; the chart never creates the Secret)
 ```
@@ -24,7 +25,8 @@ kg="kubectl -n gitea exec deploy/gitea -- gitea --config /etc/gitea/app.ini"
   from Helm 3.10 on, so older versions refuse to render the chart (including the backup helper pod).
 - An ingress controller, and either a TLS secret in the namespace or cert-manager.
 - A default StorageClass, or `persistence.storageClass`.
-- For SSH: a LoadBalancer implementation (cloud, MetalLB, …) or reachable node ports.
+- Nothing else to expose: the Ingress is the only entry point, and the chart allocates no external IP (no
+  LoadBalancer or NodePort Service).
 - Docker on the admin machine, to generate the secrets with the pinned image.
 
 ## Configuration
@@ -36,9 +38,6 @@ Defaults and comments: [`gitea/values.yaml`](gitea/values.yaml).
 |---|---|
 |`server.domain`|Public host: `GITEA__server__DOMAIN`, Ingress host and TLS host|
 |`server.rootUrl`|External URL (`ROOT_URL`); trailing slash, host must equal `server.domain`|
-|`server.sshDomain`|Host in SSH clone URLs (`SSH_DOMAIN`); empty means `server.domain`. The SSH LoadBalancer may need its own DNS name|
-|`service.ssh.type`, `.port`, `.nodePort`|SSH exposure: `ClusterIP`, `LoadBalancer` or `NodePort`. Clone URLs (`SSH_PORT`) show `nodePort` for `NodePort`, else `port`|
-|`service.ssh.loadBalancerSourceRanges`, `.externalTrafficPolicy`, `.annotations`|Who may connect to SSH; LoadBalancer specifics|
 |`ingress.enabled`, `.className`, `.annotations`, `.tls.enabled`, `.tls.secretName`|Ingress class, cert-manager issuer, body size, TLS secret|
 |`persistence.size`, `.storageClass`|Data volume; the class cannot change once the claim exists|
 |`resources`|Requests `100m`/`256Mi`, limits `1` CPU/`1Gi` by default|
@@ -58,11 +57,12 @@ Defaults and comments: [`gitea/values.yaml`](gitea/values.yaml).
   paths are only the data volume (`/var/lib/gitea`), `/etc/gitea` (`app.ini`, rebuilt from the image template and
   environment on every start) and `/tmp`, both `emptyDir`.
 - **`extraSettings`** are for non-secret settings only, since they land in a ConfigMap. The render fails when they
-  set a key the chart manages (domain and URLs, ports, `INSTALL_LOCK`, registration and OpenID lockdown, Actions,
-  mailer, LFS path, DB type) or a secret (`SECRET_KEY`, `INTERNAL_TOKEN`, `JWT_SECRET`, `LFS_JWT_SECRET`, also as
-  `_URI`/`__FILE`). A changed value rolls the pod (`checksum/config` annotation).
+  set a key the chart manages (domain and URLs, ports, SSH, `INSTALL_LOCK`, registration and OpenID lockdown,
+  Actions, mailer, LFS path, DB type) or a secret (`SECRET_KEY`, `INTERNAL_TOKEN`, `JWT_SECRET`, `LFS_JWT_SECRET`,
+  also as `_URI`/`__FILE`). A changed value rolls the pod (`checksum/config` annotation).
 - The render also fails for an empty or `latest` `image.tag`, a `rootUrl` without trailing slash or with another
-  host, `NodePort` without `nodePort`, and an empty `secrets.existingSecret`.
+  host, an empty `secrets.existingSecret`, and values removed in chart 0.2.0 (`service.ssh`, `server.sshDomain`, a
+  `service.http.type` other than `ClusterIP`), so an old site file is not silently ignored ("Migration").
 
 ## Install
 
@@ -148,36 +148,34 @@ Gitea credential; tokens live on runner hosts only.
 4. Store it in the host-side git credential store of the runner user, never inside a sandbox: step 4 of
    [`../README.md#agent-credentials`](../README.md#agent-credentials).
 
-## SSH
+## Git access (HTTP only)
 
-- Clients connect to the `gitea-ssh` Service (`service.ssh.type` `LoadBalancer` or `NodePort`) on
-  `service.ssh.port` (or `service.ssh.nodePort`); Gitea's built-in SSH server listens on 2222 in the pod and runs
-  as non-root. Clone URLs in the UI use `SSH_DOMAIN` (`server.sshDomain`) and `SSH_PORT`, which the chart derives
-  from the Service, so point DNS for the SSH host at the LoadBalancer address (`kubectl -n gitea get svc gitea-ssh`).
-- Host keys are generated on first start under `/var/lib/gitea/data/ssh` on the PVC, so they survive restarts and
-  are part of the backup.
-- An Ingress cannot carry SSH. Without a LoadBalancer or reachable node ports, clone and push over HTTPS through the
-  Ingress instead.
-- `service.ssh.loadBalancerSourceRanges` is enforced by most cloud LoadBalancers; check yours (some need
-  `service.ssh.externalTrafficPolicy: Local` to see client addresses, MetalLB ignores the field), otherwise
-  firewall the port.
+- Clone and push over `https://<server.domain>/<owner>/<repo>.git`, through the Ingress. Runner hosts authenticate
+  with a token from the host credential store ("Agent credentials").
+- SSH is off: `GITEA__server__START_SSH_SERVER=false` keeps the built-in SSH server from starting, and
+  `GITEA__server__DISABLE_SSH=true` hides SSH clone URLs in the UI. Both are managed settings, so `extraSettings`
+  cannot turn SSH back on.
+- The only Service, `gitea-http`, is `ClusterIP` and not configurable: no LoadBalancer or NodePort Service, no
+  dedicated IP.
+- Pushes and LFS uploads are single large requests through the Ingress; raise the controller's body size limit
+  ("Configuration", request body size).
 
 ## Runner network reachability
 
-- Runners are bare hosts outside the cluster. They reach Gitea at `server.rootUrl` through the Ingress, and over SSH
-  through the `gitea-ssh` Service. Limit SSH to runner hosts and admins with
-  `service.ssh.loadBalancerSourceRanges`, and the Ingress too if the instance is not meant to be public (e.g.
-  ingress-nginx `nginx.ingress.kubernetes.io/whitelist-source-range` in `ingress.annotations`).
+- Runners are bare hosts outside the cluster. They reach Gitea only at `server.rootUrl`, HTTPS through the Ingress.
+  If the instance is not meant to be public, limit the Ingress to runner hosts and admins (e.g. ingress-nginx
+  `nginx.ingress.kubernetes.io/whitelist-source-range` in `ingress.annotations`).
 - Check from each runner host: `curl -fsS https://git.example.com/api/healthz`.
 - Sandboxes never reach Gitea; clone and push happen on the host, as with compose
   ([`../README.md#runner-network-reachability`](../README.md#runner-network-reachability)).
 
 ## Persistence and backups
 
-The PVC `gitea-data` holds repos, the SQLite DB, LFS objects and SSH host keys. The Secret `gitea-secrets` holds
-`secret_key`, without which the DB cannot decrypt 2FA secrets and stored credentials: back both up together and
-treat backups as secrets (a mode 0700 directory outside the repository checkout, files at 0600). `app.ini` is not
-backed up; it is rebuilt from the chart's settings on every start.
+The PVC `gitea-data` holds repos, the SQLite DB and LFS objects. A volume that ran with SSH before (Kustomize
+manifests or chart 0.1.0) may still hold an unused `data/ssh` directory with old host keys; it is harmless. The
+Secret `gitea-secrets` holds `secret_key`, without which the DB cannot decrypt 2FA secrets and stored credentials:
+back both up together and treat backups as secrets (a mode 0700 directory outside the repository checkout, files
+at 0600). `app.ini` is not backed up; it is rebuilt from the chart's settings on every start.
 
 The helper pod `gitea-volume-shell` mounts the volume for tar. It is rendered from the chart but never part of the
 release:
@@ -268,7 +266,7 @@ back, restore the backup and start it with the old tag.
 
 ## Uninstall
 
-`helm uninstall gitea -n gitea` removes the Deployment, Services, Ingress and ConfigMap. It keeps the PVC
+`helm uninstall gitea -n gitea` removes the Deployment, Service, Ingress and ConfigMap. It keeps the PVC
 `gitea-data` (`helm.sh/resource-policy: keep`), the Secret `gitea-secrets` and the namespace, so a later install
 under the same release name and namespace picks up the same data. To wipe the instance, delete them by hand:
 
@@ -277,7 +275,9 @@ kubectl -n gitea delete pvc gitea-data
 kubectl -n gitea delete secret gitea-secrets
 ```
 
-## Migrating from the Kustomize manifests (#55)
+## Migration
+
+### From the Kustomize manifests (#55)
 
 The Kustomize manifests (`deploy/gitea/kubernetes/`) were replaced by this chart. An instance installed with them
 moves over while keeping its volume and Secret:
@@ -288,11 +288,11 @@ moves over while keeping its volume and Secret:
 
    |Overlay|Site values|
    |---|---|
-   |`gitea.env`: `GITEA__server__DOMAIN`, `ROOT_URL`, `SSH_DOMAIN`|`server.domain`, `server.rootUrl`, `server.sshDomain`|
-   |`gitea.env`: `GITEA__server__SSH_PORT`|nothing: derived from `service.ssh.port` or `service.ssh.nodePort`|
+   |`gitea.env`: `GITEA__server__DOMAIN`, `ROOT_URL`|`server.domain`, `server.rootUrl`|
+   |`gitea.env`: `GITEA__server__SSH_DOMAIN`, `SSH_PORT`|nothing: SSH is removed ("Git access")|
    |`gitea.env`: any other `GITEA__*` entry|`extraSettings` (the render rejects keys the chart manages)|
    |`kustomization.yaml`: `images:` `newTag`|`image.tag`|
-   |`service-ssh-patch.yaml`|`service.ssh.*`|
+   |`service-ssh-patch.yaml`|nothing: dropped, the chart has no SSH Service|
    |`ingress-patch.yaml`|`ingress.*`|
    |`pvc-patch.yaml`|`persistence.*`|
    |any other patch, e.g. a resources patch|`resources`, or the matching value in `gitea/values.yaml`|
@@ -324,8 +324,14 @@ moves over while keeping its volume and Secret:
    kubectl -n gitea get configmap -o name | grep '^configmap/gitea-env-' | xargs -r kubectl -n gitea delete
    ```
 
-   A recreated SSH LoadBalancer may get a new address; update DNS for the SSH host, or pin the address through
-   `service.ssh.annotations` if your LoadBalancer implementation supports it.
+   **SSH access is removed, not moved.** Deleting `svc/gitea-ssh` releases its LoadBalancer address, and the chart
+   creates no replacement:
+
+   - Remove the SSH host's DNS record and its firewall rules.
+   - Switch remotes on runner hosts and admin machines to HTTPS, e.g.
+     `git remote set-url gitea https://git.example.com/<owner>/<repo>.git` (`origin` or whatever the remote is
+     called). Runner tokens go into the host credential store ("Agent credentials").
+   - Users' SSH public keys stay in the DB, unused.
 5. Let the release adopt the PVC `gitea-data`:
 
    ```sh
@@ -335,6 +341,24 @@ moves over while keeping its volume and Secret:
 
 6. Keep `gitea-secrets` and the namespace as they are, then install with `~/gitea-site.yaml` as in "Install",
    step 4.
+
+### Upgrading a chart 0.1.0 release
+
+Chart 0.2.0 removes SSH ("Git access"). For a release installed with chart 0.1.0:
+
+1. Delete `service.ssh` and `server.sshDomain` (and `service.http.type`, if set) from `~/gitea-site.yaml`; the
+   render fails while they are set.
+2. Upgrade:
+
+   ```sh
+   helm upgrade gitea deploy/gitea/helm/gitea -n gitea -f ~/gitea-site.yaml
+   kubectl -n gitea rollout status deploy/gitea --timeout=10m
+   ```
+
+   Helm deletes the `gitea-ssh` Service, which releases its LoadBalancer address, and the changed settings roll the
+   pod through `checksum/config`, so it restarts with SSH off.
+3. Remove the SSH DNS record and firewall rules, and switch remotes to HTTPS, as in step 4 of the Kustomize
+   migration above.
 
 ## Workflows
 

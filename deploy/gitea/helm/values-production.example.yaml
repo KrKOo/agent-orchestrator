@@ -3,12 +3,10 @@
 # Never put secrets here: they come from the Secret gitea-secrets (gitea-secrets.example.yaml).
 
 server:
-  # Public host: Ingress host, TLS host, and the SSH host unless sshDomain is set.
+  # Public host: Ingress host and TLS host.
   domain: git.example.com
   # Trailing slash; same host as domain.
   rootUrl: https://git.example.com/
-  # The SSH LoadBalancer usually gets a different address than the ingress controller, so give it its own DNS name.
-  sshDomain: ssh.git.example.com
 
 # image:
 #   tag: 1.24.5-rootless   # per-site override of the pinned tag (README.md, "Upgrades"); keep -rootless
@@ -23,21 +21,6 @@ ingress:
   tls:
     enabled: true
     secretName: gitea-tls
-
-service:
-  ssh:
-    # Clone URLs show port 2222 on sshDomain.
-    type: LoadBalancer
-    port: 2222
-    # Only runner hosts and admins; replace the documentation ranges with yours. Whether they are enforced depends
-    # on the LoadBalancer implementation (README.md, "SSH").
-    loadBalancerSourceRanges:
-      - 203.0.113.0/24 # runner hosts
-      - 198.51.100.10/32 # admin
-    # NodePort variant (no LoadBalancer implementation); clone URLs then show the nodePort, and the nodes' firewall
-    # restricts access instead of loadBalancerSourceRanges:
-    # type: NodePort
-    # nodePort: 30222
 
 persistence:
   # Can grow later if the StorageClass allows volume expansion.

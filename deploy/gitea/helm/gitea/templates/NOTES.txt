@@ -13,7 +13,11 @@ Gitea {{ .Values.image.tag }} at {{ .Values.server.rootUrl }}
      kubectl -n {{ $ns }} exec deploy/{{ $name }} -- gitea --config /etc/gitea/app.ini \
        admin user create --admin --username <admin> --email <email> --random-password --must-change-password
 
-SSH clone URLs: ssh://git@{{ default .Values.server.domain .Values.server.sshDomain }}:{{ include "gitea.sshPublicPort" . }}/<owner>/<repo>.git
-(Service {{ $name }}-ssh, type {{ .Values.service.ssh.type }}).
+{{ if .Values.ingress.enabled -}}
+Clone over HTTPS: {{ .Values.server.rootUrl }}<owner>/<repo>.git (through the Ingress; SSH is disabled).
+{{- else -}}
+ingress.enabled is false: the Service {{ $name }}-http is ClusterIP only, so Gitea is reachable from inside the
+cluster only (SSH is disabled).
+{{- end }}
 
 helm uninstall keeps the PVC {{ $name }}-data and the Secret; delete them by hand to wipe the instance.
