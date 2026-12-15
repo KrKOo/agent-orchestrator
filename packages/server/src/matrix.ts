@@ -205,7 +205,7 @@ export function splitMessage(text: string, max = CHUNK_MAX): string[] {
     for (let i = 0; i < line.length; i += pieceMax) pieces.push(line.slice(i, i + pieceMax));
     if (pieces.length === 0) pieces.push("");
     for (const [i, piece] of pieces.entries()) {
-      const fenceAfter = isFence ? (fence === null ? line : null) : fence;
+      const fenceAfter: string | null = isFence ? (fence === null ? line : null) : fence;
       // While a fence stays open, every chunk keeps room for its closing line.
       const closing = fenceAfter !== null ? 1 + FENCE_CLOSE.length : 0;
       // A later piece of a hard-split line starts a new chunk: joined into this one it would gain a line break.

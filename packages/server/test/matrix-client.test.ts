@@ -231,7 +231,7 @@ describe("MatrixClient", () => {
     const c = new MatrixClient({
       homeserverUrl: HS,
       accessToken: TOKEN,
-      fetch: (async (): Promise<Response> => {
+      fetch: (async (_input: string | URL | Request): Promise<Response> => {
         throw new TypeError(`connection refused (Bearer ${TOKEN})`);
       }) as typeof fetch,
     });
