@@ -388,6 +388,7 @@ describe("runJob", () => {
         '  smol: "anthropic/claude-sonnet-4-5"',
         "tools:",
         "  approvalMode: yolo",
+        "  xdev: false",
         "async:",
         "  enabled: false",
         "",
