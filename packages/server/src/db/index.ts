@@ -1,12 +1,16 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { ExtractTablesWithRelations } from "drizzle-orm";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+import type { SQLiteBunTransaction } from "drizzle-orm/bun-sqlite/session";
 import * as schema from "./schema";
 
 export { schema };
 export type Db = BunSQLiteDatabase<typeof schema> & { $client: Database };
+/** The `tx` of `db.transaction((tx) => …)`. */
+export type Tx = SQLiteBunTransaction<typeof schema, ExtractTablesWithRelations<typeof schema>>;
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../drizzle");
 

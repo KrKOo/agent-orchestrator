@@ -24,7 +24,7 @@ const QUOTED_OUTPUT_MAX = 1_500;
 type RunRecord = typeof runs.$inferSelect;
 type TaskRecord = typeof schema.tasks.$inferSelect;
 type Handler = NonNullable<RunRecord["interventionHandler"]>;
-type OpenRequest = Extract<RunEvent, { type: "intervention.request" | "acp.permission_request" }>;
+export type OpenRequest = Extract<RunEvent, { type: "intervention.request" | "acp.permission_request" }>;
 
 /** Truncates agent/child text entering a task message, ending with an ellipsis when cut. */
 function cut(text: string, max = OUTPUT_MAX): string {
@@ -32,8 +32,8 @@ function cut(text: string, max = OUTPUT_MAX): string {
   return `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** One-line summary of a permission request's tool call for the manager. */
-function summarizeToolCall(toolCall: unknown): string {
+/** One-line summary of a permission request's tool call, for the manager and the Matrix bridge. */
+export function summarizeToolCall(toolCall: unknown): string {
   if (toolCall === null || typeof toolCall !== "object") return "unknown tool";
   const t = toolCall as { title?: unknown; kind?: unknown; rawInput?: unknown };
   const title = typeof t.title === "string" ? t.title : typeof t.kind === "string" ? t.kind : "tool";
@@ -176,7 +176,7 @@ export class ManagerService {
    * The run's unanswered intervention and permission requests, oldest first. Only the current attempt counts
    * (a retry starts with the server's `run.status queued` event): an earlier attempt's requests died with it.
    */
-  private openRequests(runId: string): OpenRequest[] {
+  openRequests(runId: string): OpenRequest[] {
     const attemptStart = this.attemptStart(runId);
     const events = this.db
       .select()

@@ -20,3 +20,40 @@ describe("password auth config", () => {
     );
   });
 });
+
+const MATRIX = { homeserverUrl: "https://matrix.example.org/", accessToken: "secret-token", allowedUsers: ["@me:example.org"] };
+
+describe("matrix config", () => {
+  test("defaults to null", () => {
+    expect(parseServerConfig({}, "/").matrix).toBeNull();
+  });
+
+  test("trims the homeserver URL and defaults notifyRuns", () => {
+    const cfg = parseServerConfig({ matrix: MATRIX }, "/");
+    expect(cfg.matrix).toEqual({ ...MATRIX, homeserverUrl: "https://matrix.example.org", notifyRuns: false });
+  });
+
+  test("rejects an empty allowedUsers list without echoing the token", () => {
+    let message = "";
+    try {
+      parseServerConfig({ matrix: { ...MATRIX, allowedUsers: [] } }, "/");
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toMatch(/matrix\.allowedUsers/);
+    expect(message).not.toContain("secret-token");
+  });
+
+  test("applies task settings defaults", () => {
+    const taskSettings = { repos: [{ github: "o/r", localPath: "/src/r" }], managerModels: { model: "anthropic/claude-sonnet-4-5" } };
+    const cfg = parseServerConfig({ matrix: { ...MATRIX, taskSettings } }, "/");
+    expect(cfg.matrix?.taskSettings).toEqual({
+      ...taskSettings,
+      interventions: "manager",
+      merge: "auto",
+      autoMergeFinal: false,
+      allowNetworkModes: ["gateway_only", "allowlist"],
+      maxParallelRuns: 3,
+    });
+  });
+});

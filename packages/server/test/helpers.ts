@@ -18,6 +18,8 @@ export function testDeps(
     fetch?: typeof fetch;
     config?: Record<string, unknown>;
     builtinThemesDir?: string;
+    /** Homeserver `fetch` of the Matrix bridge (needs a `matrix` entry in `config`). */
+    matrixFetch?: typeof fetch;
   } = {},
 ): AppDeps {
   const config = parseServerConfig({ dataDir: "/nonexistent", ...opts.config }, "/");
@@ -27,6 +29,7 @@ export function testDeps(
     builtinThemesDir: opts.builtinThemesDir ?? "/nonexistent/themes",
     ...(opts.credentials ? { credentials: opts.credentials } : {}),
     ...(opts.fetch ? { github: new GitHubApi(opts.fetch, TEST_API, TEST_WEB) } : {}),
+    ...(opts.matrixFetch ? { matrixFetch: opts.matrixFetch } : {}),
   });
 }
 
