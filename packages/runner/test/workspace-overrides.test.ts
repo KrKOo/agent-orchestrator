@@ -288,12 +288,8 @@ describe("workspaceRoot containment", () => {
     const outside = join(root, "elsewhere");
     mkdirSync(outside, { recursive: true });
     symlinkSync(outside, join(repoPath, "escape"));
-    expect(await resolveWorkspacePath(repoPath, config.allowedRoots, repoPath)).toBe(repoPath);
-    await expect(resolveWorkspacePath(join(repoPath, "escape"), config.allowedRoots, repoPath)).rejects.toThrow(
-      "Workspace path outside the task repository",
-    );
-    await expect(resolveWorkspacePath(join(repoPath, "..", "elsewhere"), config.allowedRoots, repoPath)).rejects.toThrow(
-      "Workspace path outside the task repository",
-    );
+    expect(await resolveWorkspacePath(repoPath, config, repoPath)).toBe(repoPath);
+    await expect(resolveWorkspacePath(join(repoPath, "escape"), config, repoPath)).rejects.toThrow("Workspace path outside the task repository");
+    await expect(resolveWorkspacePath(join(repoPath, "..", "elsewhere"), config, repoPath)).rejects.toThrow("Workspace path outside the task repository");
   });
 });

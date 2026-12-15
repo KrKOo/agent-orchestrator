@@ -196,15 +196,19 @@ kubectl rollout restart statefulset/orch-agent-orchestrator-runner-k8s -n orch-r
 ## Repos and skills
 
 The Kubernetes provider mounts only from the runner's PVC (`/data`). Put `local_path` repos under it (e.g.
-`/data/repos`, by `kubectl exec … git clone`) and list them in `config.allowedRoots`; entries outside `/data` are
-dropped at startup. `skillDirs` default to `~/.omp/agent/skills` and `~/.claude/skills`, which are on the PVC.
-`github_checkout` workspaces (PR reviews) need nothing.
+`/data/projects`, by `kubectl exec … git clone`) and list them in `config.allowedRoots`; entries outside `/data` are
+dropped at startup. `/data/repos`, `/data/worktrees`, `/data/runs` and `/data/checkouts` belong to the runner
+(`github_repo` caches and run repos, run dirs, PR checkouts): `allowedRoots` entries inside them are dropped, and a
+workspace that is or contains one is refused at run start. `skillDirs` default to `~/.omp/agent/skills` and
+`~/.claude/skills`, which are on the PVC. `github_checkout` (PR reviews) and `github_repo` workspaces need nothing.
 
 ## Storage
 
 - Runner PVCs default to ReadWriteOnce: sandbox pods mount the same claim and are pinned to the runner's node
   (`NODE_NAME`). That is also why the runner pod's `nodeSelector`/`tolerations` default to the sandbox ones.
   ReadWriteMany works too. ReadWriteOncePod cannot work and is rejected.
+- `repos`, `worktrees`, `runs` and `checkouts` on the claim must stay real directories: sandboxes mount subPaths of
+  them, and a symlink off the claim fails every run that mounts from it.
 - Pods use `fsGroup` with `fsGroupChangePolicy: OnRootMismatch`, so a new, empty claim becomes writable for the
   non-root uid without a root init container. Storage drivers that ignore `fsGroup` (hostPath, some NFS
   provisioners) need a claim whose root is already owned by uid/gid 1000. Sandbox pods never set `fsGroup`.

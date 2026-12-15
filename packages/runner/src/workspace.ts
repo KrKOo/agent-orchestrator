@@ -13,7 +13,7 @@ import {
   hasBranchOverrides,
   type RunOverrides,
 } from "@orch/protocol";
-import type { RunnerConfig } from "./config";
+import { ownedDirOverlap, type RunnerConfig } from "./config";
 import { isWithinRoot } from "./fs-rpc";
 import { fetchBranches, fetchShas, git, gitOk, originRepo, remoteBranchSha, remoteDefaultBranch } from "./git";
 import type { Mount } from "./sandbox/types";
@@ -63,15 +63,23 @@ export interface PreparedWorkspace {
   branchMigration?: { from: string; to: string };
 }
 
-/** Realpaths `path` and enforces `allowedRoots`; the runner never trusts the server for this. */
-export async function resolveAllowedPath(path: string, allowedRoots: string[]): Promise<string> {
+/**
+ * Realpaths `path` and enforces `allowedRoots`; the runner never trusts the server for this. A path inside or
+ * containing a runner-owned dir of `dataDir` is refused even under an allowed root (`/data`, `~`): its sandbox would
+ * reach other runs' repos, worktrees, run dirs or checkouts.
+ */
+export async function resolveAllowedPath(path: string, config: Pick<RunnerConfig, "allowedRoots" | "dataDir">): Promise<string> {
   let real: string;
   try {
     real = await realpath(path);
   } catch {
     throw new Error(`Workspace path does not exist: ${path}`);
   }
-  if (!allowedRoots.some((root) => isWithinRoot(real, root))) throw new Error("Path outside allowedRoots");
+  if (!config.allowedRoots.some((root) => isWithinRoot(real, root))) throw new Error("Path outside allowedRoots");
+  const owned = ownedDirOverlap(real, config.dataDir);
+  if (owned) {
+    throw new Error(`Workspace path ${real} ${owned.inside ? "is inside" : "contains"} the runner-owned ${owned.dir}, which is never a workspace`);
+  }
   return real;
 }
 
@@ -80,8 +88,8 @@ export async function resolveAllowedPath(path: string, allowedRoots: string[]): 
  * realpathed here, so a `..` or a symlink in the flow's path cannot reach outside the task's repos even though the
  * server only checked the text.
  */
-export async function resolveWorkspacePath(path: string, allowedRoots: string[], workspaceRoot?: string): Promise<string> {
-  const real = await resolveAllowedPath(path, allowedRoots);
+export async function resolveWorkspacePath(path: string, config: Pick<RunnerConfig, "allowedRoots" | "dataDir">, workspaceRoot?: string): Promise<string> {
+  const real = await resolveAllowedPath(path, config);
   if (workspaceRoot === undefined) return real;
   let root: string;
   try {
@@ -302,7 +310,7 @@ async function snapshotContextMounts(run: AssignedRun, wctx: WorkspaceContext): 
 
 async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config: RunnerConfig, wctx: WorkspaceContext): Promise<PreparedWorkspace> {
   if (run.trust !== "owner") throw new Error("Untrusted runs cannot mount local paths");
-  const path = await resolveWorkspacePath(ws.path, config.allowedRoots, run.overrides?.workspaceRoot);
+  const path = await resolveWorkspacePath(ws.path, config, run.overrides?.workspaceRoot);
   const gitDir = join(path, ".git");
   const repo = (await originRepo(path)) ?? undefined;
   const contextMounts = await snapshotContextMounts(run, wctx);

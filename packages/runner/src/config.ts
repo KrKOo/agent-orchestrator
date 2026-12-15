@@ -41,7 +41,7 @@ export interface RunnerConfig {
    * child runs for its whole life and would deadlock on a one-slot runner if it shared the cap.
    */
   maxManagers: number;
-  /** Absolute, realpath'd at load; missing roots are dropped with a warning. */
+  /** Absolute, realpath'd at load; missing roots and roots inside a runner-owned dir (`RUNNER_OWNED_DIRS`) are dropped with a warning. */
   allowedRoots: string[];
   acceptUntrusted: boolean;
   /** Absolute, `~` expanded, created at load. */
@@ -179,6 +179,36 @@ function isWithin(p: string, dir: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+/**
+ * The dataDir subdirectories the runner itself owns: shared bare repo caches, run repos and worktrees, run dirs (with
+ * host-only push records), PR checkouts. A workspace there would hand one run's sandbox another run's state, or let it
+ * poison a cache every later run of that repository mounts.
+ */
+export const RUNNER_OWNED_DIRS = ["repos", "worktrees", "runs", "checkouts"] as const;
+
+export interface OwnedDirOverlap {
+  /** Absolute path of the owned dir (its realpath when that is where the overlap is). */
+  dir: string;
+  /** `p` lies in the owned dir (true) or contains it (false). */
+  inside: boolean;
+}
+
+/**
+ * Where the realpathed `p` overlaps a runner-owned dir of the realpathed `dataDir`, if anywhere. Owned dirs that exist
+ * are compared by their realpath too, so a symlinked owned dir is still caught.
+ */
+export function ownedDirOverlap(p: string, dataDir: string): OwnedDirOverlap | undefined {
+  for (const name of RUNNER_OWNED_DIRS) {
+    const dir = join(dataDir, name);
+    const real = existsSync(dir) ? realpathSync(dir) : dir;
+    for (const d of real === dir ? [dir] : [dir, real]) {
+      if (isWithin(p, d)) return { dir: d, inside: true };
+      if (isWithin(d, p)) return { dir: d, inside: false };
+    }
+  }
+  return undefined;
+}
+
 const LOOPBACK = new BlockList();
 LOOPBACK.addSubnet("127.0.0.0", 8, "ipv4");
 LOOPBACK.addAddress("::1", "ipv6");
@@ -275,6 +305,12 @@ export async function loadConfig(
     }
     const real = realpathSync(abs);
     if (!insideData("allowedRoots", real)) continue;
+    // Parents of dataDir (dataDir itself, `~`) stay: `resolveWorkspacePath` refuses workspaces that overlap an owned dir.
+    const owned = ownedDirOverlap(real, dataDir);
+    if (owned?.inside) {
+      console.warn(`[config] allowedRoots entry ${real} is inside the runner-owned ${owned.dir}, which is never a workspace; dropped`);
+      continue;
+    }
     if (!allowedRoots.includes(real)) allowedRoots.push(real);
   }
   const skillDirs = raw.skillDirs.map(expandHome).filter((dir) => insideData("skillDirs", existsSync(dir) ? realpathSync(dir) : dir));

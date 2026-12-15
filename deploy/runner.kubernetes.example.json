@@ -7,7 +7,7 @@
   "maxManagers": 1,
   "acceptUntrusted": true,
   "dataDir": "/data",
-  "allowedRoots": ["/data/repos"],
+  "allowedRoots": ["/data/projects"],
   "skillDirs": ["/data/home/.omp/agent/skills", "/data/home/.claude/skills"],
   "hostBind": "0.0.0.0",
   "sandbox": {

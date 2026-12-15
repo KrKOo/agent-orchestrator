@@ -5,8 +5,9 @@
  * - NetworkPolicies, created before any pod so no pod of the run ever runs unpoliced. They stand in for docker's
  *   `--internal` network: the sandbox pod (`orch-run-<r>`) may talk only to its egress pod on 3128 and accepts no
  *   ingress. The egress pod (`orch-egress-<r>`) accepts only its sandbox, and may reach the runner's MCP and gateway
- *   ports (`sandboxHost` as an ipBlock), DNS, and in `allowlist`/`open` mode ports 80/443 anywhere except
- *   link-local ranges (cloud metadata). Private ranges stay reachable, as they are from the docker egress container.
+ *   ports (`sandboxHost` as an ipBlock), DNS, and, in `open` mode or with a non-empty `allowlist`, ports 80/443
+ *   anywhere except link-local ranges (cloud metadata). Private ranges stay reachable, as they are from the docker
+ *   egress container.
  * - The egress pod runs the same squid image and squid.conf as docker (a Secret, mounted at `/etc/squid/orch.conf`).
  *   Squid still enforces the domain allowlist and the runner ports: the policies only bound which addresses and
  *   ports squid can reach at all. A ClusterIP Service fronts it; the sandbox's proxy URL holds the Service IP, so
@@ -26,7 +27,7 @@ import { mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { isUnusableRunnerIp, type KubernetesSandboxConfig, type RunnerConfig } from "../config";
+import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
 import { HOME_HINT, hostUrl, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Mount, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
@@ -403,13 +404,22 @@ export function renderSandboxObjects(
  * outside `dataDir` cannot be mounted: optional ones are skipped with a run-log line, any other fails the run.
  */
 export async function mountToSubPath(m: Mount, env: Pick<KubeEnv, "dataDir" | "k8s">, log: (text: string) => void): Promise<VolumeMount | null> {
-  const rel = relative(env.dataDir, await realpath(m.hostPath));
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  const outside = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  const real = await realpath(m.hostPath);
+  const rel = relative(env.dataDir, real);
+  if (outside(rel)) {
     if (m.optional) {
       const text = `Skipping ${m.containerPath}: ${m.hostPath} is outside the runner dataDir ${env.dataDir}; put HOME under dataDir to provide it`;
       log(text);
       console.warn(`[sandbox] ${text}`);
       return null;
+    }
+    // Named under dataDir but resolving elsewhere: usually a runner-owned dir symlinked off the claim.
+    if (!outside(relative(env.dataDir, m.hostPath))) {
+      throw new Error(
+        `Mount source ${m.hostPath} resolves to ${real}, outside the runner dataDir ${env.dataDir}: the kubernetes provider mounts ` +
+          `only from the data PVC (${env.k8s.dataClaim}), so ${RUNNER_OWNED_DIRS.join(", ")} under dataDir must be real directories on it, not symlinks`,
+      );
     }
     throw new Error(
       `Mount source ${m.hostPath} is outside the runner dataDir ${env.dataDir}: the kubernetes provider mounts only from ` +

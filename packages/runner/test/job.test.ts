@@ -2506,7 +2506,8 @@ describe("runJob", () => {
       expect(diff).not.toContain("Subproject commit");
     });
 
-    test("a direct workspace containing the run's directory fails with a clear error", async () => {
+    // Its snapshots would include the run dir holding the store, so no two would ever match.
+    test("a direct workspace containing the runner's data dir is rejected before anything runs", async () => {
       mkdirSync(config.dataDir, { recursive: true });
       const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
       const run = assigned({
@@ -2515,16 +2516,15 @@ describe("runJob", () => {
       });
       await runJob(run, deps, new AbortController().signal);
 
-      const runDir = join(config.dataDir, "runs", run.runId);
-      expect(sent.at(-1)).toEqual({
-        t: "job.finished",
-        runId: run.runId,
-        status: "failed",
-        error: `git_snapshot cannot snapshot ${config.dataDir}: it contains this run's directory ${runDir}; use a workspace outside the runner's data dir (${config.dataDir})`,
-      });
-      // It fails before any step runs or any snapshot is stored.
-      expect(ofType(events, "step.started")).toEqual([]);
-      expect(existsSync(snapshotStore(runDir).gitDir)).toBe(false);
+      expect(sent).toEqual([
+        {
+          t: "job.rejected",
+          runId: run.runId,
+          reason: `Workspace path ${config.dataDir} contains the runner-owned ${join(config.dataDir, "repos")}, which is never a workspace`,
+        },
+      ]);
+      expect(events).toEqual([]);
+      expect(existsSync(snapshotStore(join(config.dataDir, "runs", run.runId)).gitDir)).toBe(false);
     });
   });
 });

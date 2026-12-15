@@ -17,7 +17,7 @@ an unpinned retry on another runner cannot collide with a live attempt. Pod sele
 | Object | Name | Purpose |
 |---|---|---|
 | NetworkPolicy | `orch-run-<r>-<t>` | Sandbox pod: no ingress; egress only to its egress pod on TCP 3128 (no DNS). |
-| NetworkPolicy | `orch-egress-<r>-<t>` | Egress pod: ingress from its sandbox on 3128; egress to the runner's MCP and gateway ports (`sandboxHost`), DNS, and in `allowlist`/`open` mode 80/443 anywhere except link-local (`169.254.0.0/16`, `fe80::/10`). |
+| NetworkPolicy | `orch-egress-<r>-<t>` | Egress pod: ingress from its sandbox on 3128; egress to the runner's MCP and gateway ports (`sandboxHost`), DNS, and, in `open` mode or with a non-empty `allowlist`, 80/443 anywhere except link-local (`169.254.0.0/16`, `fe80::/10`). |
 | Secret | `orch-egress-<r>-<t>` | squid.conf, mounted at `/etc/squid/orch.conf`. |
 | Pod + Service | `orch-egress-<r>-<t>` | squid (`orch/egress`); the sandbox's proxy URL holds the Service's ClusterIP. |
 | Secret | `orch-run-<r>-<t>` | The run env (the gateway bearer), loaded with `envFrom`; never in kubectl argv or the Pod spec. |
@@ -27,9 +27,11 @@ The policies are created first, so no pod of a run ever runs unpoliced. Squid st
 the runner ports; the policies bound what squid can reach at all. The run's objects are deleted when the sandbox is
 destroyed, and every object with the runner's label is deleted when the runner starts.
 
-Sandbox mounts are subPaths of the runner's data PVC (`dataClaim`): worktrees, PR checkouts, run sessions/context/
-config, `allowedRoots` repos and skill dirs. A mount whose source is outside `dataDir` fails the run, except the
-optional omp user dirs (`~/.omp/agent/{agents,skills}`), which are skipped with a line in the run log.
+Sandbox mounts are subPaths of the runner's data PVC (`dataClaim`): worktrees, `github_repo` run repos and repo
+caches, PR checkouts, run sessions/context/config, `allowedRoots` repos and skill dirs. A mount whose source is
+outside `dataDir` fails the run, except the optional omp user dirs (`~/.omp/agent/{agents,skills}`), which are skipped
+with a line in the run log. The runner-owned `repos`, `worktrees`, `runs` and `checkouts` under `dataDir` must be real
+directories on the PVC: a symlink off the claim fails every run that mounts from it.
 
 ## Runner pod
 
@@ -68,6 +70,9 @@ volumeMounts:
 ## Paths
 
 `allowedRoots` and `skillDirs` must be under `dataDir`; entries outside it are dropped at startup with a warning.
+`allowedRoots` entries inside the runner-owned `repos`, `worktrees`, `runs` or `checkouts` dirs are dropped too (on
+any provider), so keep `local_path` repos in a sibling such as `/data/projects`. `dataDir` itself (or a parent) may
+stay an allowed root, but a workspace that is or contains an owned dir is refused when the run starts.
 `commandDirs` are unrestricted: commands are read on the runner, never mounted.
 
 ## `sandbox.kubernetes` fields

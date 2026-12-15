@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { mkdir, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
@@ -68,7 +68,6 @@ import { hostUrl } from "./sandbox/files";
 import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
-import { isWithinRoot } from "./fs-rpc";
 import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, resolveWorkspacePath } from "./workspace";
 
 export interface JobDeps {
@@ -523,7 +522,7 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
   }
   try {
     if (def.workspace.kind === "local_path") {
-      await resolveWorkspacePath(def.workspace.path, deps.config.allowedRoots, run.overrides?.workspaceRoot);
+      await resolveWorkspacePath(def.workspace.path, deps.config, run.overrides?.workspaceRoot);
     }
     const lookupAll = () => {
       for (const step of def.steps) {
@@ -1151,13 +1150,6 @@ export async function runJob(
    */
   const takeStartSnapshot = async (): Promise<string> => {
     const ws = workspace!;
-    // The store, the diffs and `snapshot-start` live in the run dir: a workspace holding it would snapshot them as its
-    // own files, so no two snapshots would ever match (`changed` stuck at true) and the store would grow every pass.
-    if (isWithinRoot(await realpath(runDir), await realpath(ws.hostPath))) {
-      throw new Error(
-        `git_snapshot cannot snapshot ${ws.hostPath}: it contains this run's directory ${runDir}; use a workspace outside the runner's data dir (${deps.config.dataDir})`,
-      );
-    }
     const file = join(runDir, SNAPSHOT_START_FILE);
     const startsOver = fromStepIdx === 0 && (def.workspace.kind === "github_repo" || (def.workspace.kind === "local_path" && def.workspace.isolation === "worktree"));
     if (resume && !startsOver) {
