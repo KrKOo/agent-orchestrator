@@ -1,4 +1,12 @@
-import { branchBlocks, conditionBranches, RETRYABLE_STATUSES, TERMINAL_STATUSES, type RunEvent, type RunStatus } from "@orch/protocol";
+import {
+  branchBlocks,
+  conditionBranches,
+  RETRYABLE_STATUSES,
+  TERMINAL_STATUSES,
+  type RunEvent,
+  type RunStatus,
+  workspaceHeldByRunner,
+} from "@orch/protocol";
 import { and, eq, gte, isNull, lt, max, type ExtractTablesWithRelations } from "drizzle-orm";
 import type { SQLiteBunTransaction } from "drizzle-orm/bun-sqlite/session";
 import { schema, type Db } from "./db";
@@ -93,7 +101,8 @@ export class RunService {
   /**
    * Moves a `failed` or `cancelled` run back to `queued` so the scheduler re-dispatches it: steps `idx >= fromStepIdx`
    * reset to pending, earlier steps keep their outputs, and the step cursor travels with the run.
-   * Resuming a `local_path` workspace past step 1 pins the run to the previous runner (it holds the worktree).
+   * Resuming a runner-held workspace (`local_path`, `github_repo`) past step 1 pins the run to the previous runner
+   * (it holds the worktree or run repo).
    * Appends the server-invented `run.status {status: "queued"}` event so the transcript stays one run.
    */
   retry(runId: string, fromStepIdx: number): RetryOutcome {
@@ -128,7 +137,7 @@ export class RunService {
         .set({ status: "pending", output: null, structured: null, startedAt: null, finishedAt: null })
         .where(and(eq(runSteps.runId, runId), gte(runSteps.idx, fromStepIdx)))
         .run();
-      const resumeRunnerId = fromStepIdx > 0 && run.definition.workspace.kind === "local_path" ? run.runnerId : null;
+      const resumeRunnerId = fromStepIdx > 0 && workspaceHeldByRunner(run.definition.workspace) ? run.runnerId : null;
       tx.update(runs)
         .set({ status: "queued", runnerId: null, error: null, finishedAt: null, resumeFrom: fromStepIdx, resumeRunnerId })
         .where(eq(runs.id, runId))

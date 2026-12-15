@@ -142,7 +142,9 @@ export function Flows() {
                     <span className="cell-workspace mono small">
                       {f.definition.workspace.kind === "local_path"
                         ? `${f.definition.workspace.path}${f.definition.bindings?.["workspace.path"] ? ` · input ${f.definition.bindings["workspace.path"]}` : ""}`
-                        : "PR checkout"}
+                        : f.definition.workspace.kind === "github_repo"
+                          ? `github: ${f.definition.workspace.repo}${f.definition.bindings?.["workspace.repo"] ? ` · input ${f.definition.bindings["workspace.repo"]}` : ""}`
+                          : "PR checkout"}
                     </span>
                     <span className="cell-version">v{f.version}</span>
                     <span className="cell-updated">

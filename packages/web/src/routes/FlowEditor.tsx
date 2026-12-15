@@ -141,7 +141,8 @@ function normalizeDraft(raw: unknown): FlowDefinition | string {
     ...r,
     inputs: Array.isArray(r.inputs) ? r.inputs : [],
     runnerLabels: Array.isArray(r.runnerLabels) ? r.runnerLabels : [],
-    workspace: r.workspace?.kind === "github_checkout" ? r.workspace : { ...DEFAULT_LOCAL_WORKSPACE, ...r.workspace },
+    workspace:
+      r.workspace?.kind === "github_checkout" || r.workspace?.kind === "github_repo" ? r.workspace : { ...DEFAULT_LOCAL_WORKSPACE, ...r.workspace },
     harness: { ...NEW_FLOW.harness, ...r.harness },
     sandbox: {
       ...NEW_FLOW.sandbox,
@@ -300,7 +301,9 @@ function settingsSubtitle(def: FlowDefinition): string {
     return `on PRs · ${def.trigger.repos.join(", ") || "(no repositories)"}`;
   }
   if (pullRequestInputOf(def)) return "manual · pull request checkout";
-  return def.workspace.kind === "local_path" ? def.workspace.path || "(choose a workspace path)" : "manual";
+  const ws = def.workspace;
+  if (ws.kind === "github_repo") return ws.repo ? `${ws.repo}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
+  return ws.kind === "local_path" ? ws.path || "(choose a workspace path)" : "manual";
 }
 
 function stepSubtitle(step: Step, def: FlowDefinition): string {

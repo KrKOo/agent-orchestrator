@@ -13,8 +13,9 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 8: typed inputs (select/model/path/number/boolean) and bindings.
  * 9: tasks: manager runs (`AssignedRun.manager`, `manager.inbox`, `manager.tool` RPC, `manager.*` events),
  *    per-run `overrides`, `maxManagers` capability.
+ * 10: `github_repo` workspaces (an older runner cannot parse a `job.assign` carrying one).
  */
-export const WIRE_PROTOCOL = 9;
+export const WIRE_PROTOCOL = 10;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;

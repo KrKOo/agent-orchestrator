@@ -53,6 +53,17 @@ describe("isEligible", () => {
     expect(isEligible(at("/Users/me/Documents/repo"), runner({ capabilities: caps({ allowedRoots: [] }) }), NOW)).toBe(false);
   });
 
+  test("github_repo needs no allowed root: it lives in the runner data dir", () => {
+    const run = {
+      ...ownerRun,
+      definition: flowDef({
+        workspace: { kind: "github_repo", repo: "acme/app" },
+        steps: [{ id: "p", name: "P", kind: "prompt", prompt: "x" }],
+      }),
+    };
+    expect(isEligible(run, runner({ capabilities: caps({ allowedRoots: [] }) }), NOW)).toBe(true);
+  });
+
   test("isUnderRoot handles trailing slashes and the filesystem root", () => {
     expect(isUnderRoot("/a/b", "/a/")).toBe(true);
     expect(isUnderRoot("/ab", "/a")).toBe(false);
@@ -199,6 +210,30 @@ describe("Scheduler.kick", () => {
     deps.scheduler.kick();
     expect(deps.runs.get(pinned)).toMatchObject({ status: "assigned", runnerId: "r1" });
     expect(prev.of("job.assign").map((m) => m.run.runId)).toEqual([pinned]);
+  });
+
+  test("a github_repo retry past step 0 is pinned to the runner holding the run repo", () => {
+    const deps = testDeps();
+    const prev = connectRunner(deps, "r1", caps());
+    const def = flowDef({
+      workspace: { kind: "github_repo", repo: "acme/app" },
+      steps: [
+        { id: "a", name: "A", kind: "prompt", prompt: "first" },
+        { id: "b", name: "B", kind: "prompt", prompt: "second" },
+      ],
+    });
+    const run = addRun(deps, { definition: def, status: "failed", runnerId: "r1" });
+    deps.db
+      .update(schema.runSteps)
+      .set({ status: "succeeded", output: "A out" })
+      .where(and(eq(schema.runSteps.runId, run), eq(schema.runSteps.stepId, "a")))
+      .run();
+    deps.runs.retry(run, 1);
+    expect(deps.runs.get(run)).toMatchObject({ resumeRunnerId: "r1" });
+
+    deps.scheduler.kick();
+    expect(deps.runs.get(run)).toMatchObject({ status: "assigned", runnerId: "r1", resumeFrom: 1 });
+    expect(prev.of("job.assign").map((m) => m.run.runId)).toEqual([run]);
   });
 
   test("a queued run pinned to a runner unknown or offline for more than 10 minutes fails resume_runner_lost", () => {

@@ -589,6 +589,27 @@ describe("manager.tool authorization", () => {
     expect(listed.map((f) => f.flowId)).toEqual([inside]);
   });
 
+  test("github_repo flows are hidden from the manager and refused for child runs", async () => {
+    const deps = testDeps();
+    const { managerRunId } = await createTask(deps, client(deps));
+    const now = Date.now();
+    const definition = flowDef({
+      workspace: { kind: "github_repo", repo: "acme/app" },
+      steps: [{ id: "p", name: "P", kind: "prompt", prompt: "work" }],
+    });
+    const flowId = `gh-repo-${now}`;
+    deps.db.insert(schema.flows).values({ id: flowId, name: "repo flow", definition, version: 1, createdAt: now, updatedAt: now }).run();
+
+    const listed = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flowId: string }[];
+    expect(listed.map((f) => f.flowId)).not.toContain(flowId);
+    await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId } })).rejects.toThrow(
+      `flow ${flowId} not found`,
+    );
+    await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId } })).rejects.toThrow(
+      "task runs use the task's local repositories",
+    );
+  });
+
   test("a workspace path escaping the task repo with .. is rejected", async () => {
     const deps = testDeps();
     const { managerRunId } = await createTask(deps, client(deps));

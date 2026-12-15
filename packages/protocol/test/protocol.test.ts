@@ -1074,13 +1074,17 @@ describe("git_snapshot steps", () => {
     expect(isActionStep(res.flow.steps[1]!)).toBe(false);
   });
 
-  test("needs a writable local_path workspace outside pull request flows", () => {
+  test("needs a writable local_path or github_repo workspace outside pull request flows", () => {
     expect(errorsOf([impl, snap], { workspace: { ...baseFlow.workspace, access: "ro" } })).toEqual([
-      'steps.1 (snap): git_snapshot requires a local_path workspace with access "rw"',
+      'steps.1 (snap): git_snapshot requires a local_path or github_repo workspace with access "rw"',
     ]);
     expect(errorsOf([snap], { inputs: [], workspace: { kind: "github_checkout" } })).toContain(
-      'steps.0 (snap): git_snapshot requires a local_path workspace with access "rw"',
+      'steps.0 (snap): git_snapshot requires a local_path or github_repo workspace with access "rw"',
     );
+    expect(errorsOf([impl, snap], { workspace: { kind: "github_repo", repo: "acme/widget" } })).toEqual([]);
+    expect(errorsOf([impl, snap], { workspace: { kind: "github_repo", repo: "acme/widget", access: "ro" } })).toEqual([
+      'steps.1 (snap): git_snapshot requires a local_path or github_repo workspace with access "rw"',
+    ]);
     const pr = validateFlow({ ...prFlow, steps: [...prFlow.steps, snap] });
     expect(pr.ok ? [] : pr.errors).toContain("steps.1 (snap): flows with a pull request input cannot contain git_snapshot steps");
   });
@@ -1273,7 +1277,7 @@ describe("input bindings", () => {
         ],
       }),
     ).toEqual([
-      'bindings.workspace.isolation: with option "direct" of input "iso": steps.1 (commit): git_commit requires workspace isolation "worktree" with access "rw"',
+      'bindings.workspace.isolation: with option "direct" of input "iso": steps.1 (commit): git_commit requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
     ]);
   });
 
@@ -1365,5 +1369,89 @@ describe("input bindings", () => {
     expect(parseInputValue(path, "")).toEqual({ ok: true, value: "/repos/a" });
     const text: ValueInputDef = { key: "t", label: "T", type: "text", required: false };
     expect(parseInputValue(text, "  keep spacing ")).toEqual({ ok: true, value: "  keep spacing " });
+  });
+});
+
+describe("github_repo workspaces", () => {
+  const repoFlow = {
+    name: "gh",
+    inputs: [],
+    workspace: { kind: "github_repo", repo: "acme/widget" },
+    harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+    steps: [
+      { id: "msg", name: "Msg", kind: "prompt", prompt: "write" },
+      { id: "commit", name: "Commit", kind: "git_commit", messageFrom: "msg" },
+      { id: "push", name: "Push", kind: "git_push" },
+      { id: "pr", name: "PR", kind: "github_pr", titleFrom: "msg", bodyFrom: "msg" },
+    ],
+  };
+  const errorsOf = (flow: unknown): string[] => {
+    const res = validateFlow(flow);
+    return res.ok ? [] : res.errors;
+  };
+
+  test("parses with and without baseRef; access defaults to rw", () => {
+    const res = validateFlow(repoFlow);
+    if (!res.ok) throw new Error(res.errors.join("\n"));
+    expect(res.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/widget", access: "rw" });
+    expect(errorsOf({ ...repoFlow, workspace: { ...repoFlow.workspace, baseRef: "release/1.x" } })).toEqual([]);
+  });
+
+  test("rejects repos that are not two plain path segments and unsafe base branches", () => {
+    for (const repo of ["../x", "a/..", "./b", "a"]) {
+      expect(errorsOf({ ...repoFlow, workspace: { kind: "github_repo", repo } }).length, repo).toBeGreaterThan(0);
+    }
+    for (const baseRef of ["a..b", "-x", ""]) {
+      expect(errorsOf({ ...repoFlow, workspace: { kind: "github_repo", repo: "acme/widget", baseRef } }).length, baseRef).toBeGreaterThan(0);
+    }
+  });
+
+  test("commit/push/PR steps need access rw", () => {
+    expect(errorsOf({ ...repoFlow, workspace: { ...repoFlow.workspace, access: "ro" } })).toEqual([
+      'steps.1 (commit): git_commit requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
+      'steps.2 (push): git_push requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
+      'steps.3 (pr): github_pr requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
+    ]);
+  });
+
+  test("a pull request input still requires the PR checkout", () => {
+    expect(
+      errorsOf({ ...prFlow, workspace: { kind: "github_repo", repo: "acme/widget" } }),
+    ).toContain('workspace: flows with a pull request input require workspace kind "github_checkout"');
+  });
+
+  test("workspace bindings follow the workspace kind", () => {
+    const repoInput = { key: "target", label: "Target", type: "text", required: false, default: "acme/other" };
+    expect(errorsOf({ ...repoFlow, inputs: [repoInput], bindings: { "workspace.repo": "target" } })).toEqual([]);
+    const baseInput = { key: "base", label: "Base", type: "text", required: false, default: "a..b" };
+    expect(errorsOf({ ...repoFlow, inputs: [baseInput], bindings: { "workspace.baseRef": "base" } })).toEqual([
+      'bindings.workspace.baseRef: with default "a..b" of input "base": workspace.baseRef: invalid branch name',
+    ]);
+    expect(errorsOf({ ...repoFlow, inputs: [{ ...repoInput, type: "path", default: "/x" }], bindings: { "workspace.path": "target" } })).toEqual([
+      "bindings.workspace.path: only local_path workspaces have this field",
+    ]);
+    const prompt = { id: "p", name: "P", kind: "prompt", prompt: "x" };
+    expect(errorsOf({ ...baseFlow, inputs: [repoInput], steps: [prompt], bindings: { "workspace.repo": "target" } })).toEqual([
+      "bindings.workspace.repo: only github_repo workspaces have this field",
+    ]);
+  });
+
+  test("materializeFlow writes a bound repo and base branch, and revalidates them", () => {
+    const flow = validateFlow({
+      ...repoFlow,
+      inputs: [
+        { key: "target", label: "Target", type: "text", required: false },
+        { key: "base", label: "Base", type: "text", required: false },
+      ],
+      bindings: { "workspace.repo": "target", "workspace.baseRef": "base" },
+    });
+    if (!flow.ok) throw new Error(flow.errors.join("\n"));
+    const res = materializeFlow(flow.flow, { target: "acme/other", base: "dev" });
+    if (!res.ok) throw new Error(res.errors.join("\n"));
+    expect(res.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/other", baseRef: "dev", access: "rw" });
+    const kept = materializeFlow(flow.flow, { target: "", base: "" });
+    expect(kept.ok && kept.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/widget", access: "rw" });
+    const bad = materializeFlow(flow.flow, { target: "acme/..", base: "" });
+    expect(bad.ok ? [] : bad.errors).toEqual(["inputs.target: workspace.repo: invalid repository"]);
   });
 });

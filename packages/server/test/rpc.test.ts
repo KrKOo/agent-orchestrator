@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { RunnerRpcCall } from "@orch/protocol";
 import { PatCredentials } from "../src/github/credentials";
 import { handleRunnerRpc, RunnerSession } from "../src/ws/runner";
-import { addRun, addRunner, FakeLink, testDeps } from "./helpers";
+import { addRun, addRunner, FakeLink, flowDef, testDeps } from "./helpers";
 
 interface Recorded {
   method: string;
@@ -103,5 +103,56 @@ describe("runner RPC authorization", () => {
     const link = new FakeLink();
     await new RunnerSession(deps, "r2", link).handle(JSON.stringify(tokenCall(runId)));
     expect(link.sent).toEqual([{ t: "rpc.result", rpcId: "c1", ok: false, error: "forbidden" }]);
+  });
+
+  describe("github_repo workspaces", () => {
+    const def = (repo: string, access: "rw" | "ro" = "rw") =>
+      flowDef({ workspace: { kind: "github_repo", repo, access }, steps: [{ id: "p", name: "P", kind: "prompt", prompt: "x" }] });
+    const tokenFor = (runId: string, repo: string, access: "read" | "write") =>
+      ({
+        t: "rpc.call",
+        rpcId: "gh",
+        method: "github.token",
+        params: { runId, repo, access },
+      }) as RunnerRpcCall;
+    const prFor = (runId: string, repo: string) =>
+      ({
+        t: "rpc.call",
+        rpcId: "pr",
+        method: "github.createPullRequest",
+        params: { runId, repo, head: "orch/abc", base: null, title: "t", body: "b", draft: false },
+      }) as RunnerRpcCall;
+
+    test("own repo gets read and write tokens, case-insensitively", async () => {
+      const deps = testDeps({ credentials: new PatCredentials("ghp_secret") });
+      const runId = addRun(deps, { status: "running", runnerId: "r1", definition: def("Acme/App") });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "acme/app", "read"))).toMatchObject({ ok: true });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "ACME/APP", "write"))).toMatchObject({ ok: true });
+    });
+
+    test("another repo gets no token and no PR", async () => {
+      const gh = fakeGitHub();
+      const deps = testDeps({ credentials: new PatCredentials("ghp_secret"), fetch: gh.fetch });
+      const runId = addRun(deps, { status: "running", runnerId: "r1", definition: def("acme/app") });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "acme/other", "read"))).toMatchObject({ ok: false, error: "forbidden" });
+      expect(await handleRunnerRpc(deps, "r1", prFor(runId, "acme/other"))).toMatchObject({ ok: false, error: "forbidden" });
+      expect(gh.calls).toEqual([]);
+    });
+
+    test("read-only access gets read tokens only", async () => {
+      const gh = fakeGitHub();
+      const deps = testDeps({ credentials: new PatCredentials("ghp_secret"), fetch: gh.fetch });
+      const runId = addRun(deps, { status: "running", runnerId: "r1", definition: def("acme/app", "ro") });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "acme/app", "read"))).toMatchObject({ ok: true });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "acme/app", "write"))).toMatchObject({ ok: false, error: "forbidden" });
+      expect(await handleRunnerRpc(deps, "r1", prFor(runId, "acme/app"))).toMatchObject({ ok: false, error: "forbidden" });
+      expect(gh.calls).toEqual([]);
+    });
+
+    test("local_path owner runs keep their unrestricted token", async () => {
+      const deps = testDeps({ credentials: new PatCredentials("ghp_secret") });
+      const runId = addRun(deps, { status: "running", runnerId: "r1" });
+      expect(await handleRunnerRpc(deps, "r1", tokenFor(runId, "someone/else", "write"))).toMatchObject({ ok: true });
+    });
   });
 });

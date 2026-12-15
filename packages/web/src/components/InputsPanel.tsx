@@ -1,8 +1,10 @@
 import {
   type Catalog,
   type FlowDefinition,
+  flowBindableField,
   flowBindings,
   type GitHubPullRequestTrigger,
+  type GitHubRepoWorkspace,
   type InputDef,
   INPUT_TYPES,
   type InputType,
@@ -29,6 +31,18 @@ export const DEFAULT_LOCAL_WORKSPACE: LocalPathWorkspace = {
   baseRef: "HEAD",
   access: "rw",
 };
+
+export const DEFAULT_GITHUB_REPO_WORKSPACE: GitHubRepoWorkspace = { kind: "github_repo", repo: "", access: "rw" };
+
+/** Switches a non-PR flow's workspace kind, dropping the workspace bindings the new kind has no field for. */
+function withWorkspaceKind(def: FlowDefinition, kind: "local_path" | "github_repo"): FlowDefinition {
+  if (def.workspace.kind === kind) return def;
+  const next = { ...def, workspace: kind === "local_path" ? DEFAULT_LOCAL_WORKSPACE : DEFAULT_GITHUB_REPO_WORKSPACE };
+  const bindings = Object.fromEntries(
+    Object.entries(def.bindings ?? {}).filter(([path]) => !path.startsWith("workspace.") || flowBindableField(next, path).ok),
+  );
+  return { ...next, bindings: Object.keys(bindings).length ? bindings : undefined };
+}
 
 const FORK_POLICY_LABEL: Record<GitHubPullRequestTrigger["forkPolicy"], string> = {
   skip: "skip (never run)",
@@ -139,6 +153,8 @@ export function InputsPanel({
   const bind = (path: string) => <BindInput def={def} target={{ path }} onChange={onChange} />;
   const setLocal = (patch: Partial<LocalPathWorkspace>) =>
     onChange({ ...def, workspace: { ...(ws.kind === "local_path" ? ws : DEFAULT_LOCAL_WORKSPACE), ...patch } });
+  const setRepo = (patch: Partial<GitHubRepoWorkspace>) =>
+    onChange({ ...def, workspace: { ...(ws.kind === "github_repo" ? ws : DEFAULT_GITHUB_REPO_WORKSPACE), ...patch } });
   const setPr = (patch: Partial<GitHubPullRequestTrigger>) => {
     if (trigger.kind === "github_pull_request") onChange({ ...def, trigger: { ...trigger, ...patch } });
   };
@@ -318,49 +334,103 @@ export function InputsPanel({
         ) : (
           <>
             <label className="field">
-              <span>Local path (on the runner)</span>
-              <div className="row gap">
-                <input
-                  className="mono grow"
-                  placeholder="/absolute/path/to/repo"
-                  value={ws.path}
-                  onChange={(e) => setLocal({ path: e.target.value })}
-                />
-                <button type="button" className="btn small" onClick={() => setPicking(true)}>
-                  Browse…
-                </button>
-              </div>
-              {bind("workspace.path")}
+              <span>Kind</span>
+              <select
+                value={ws.kind}
+                onChange={(e) => onChange(withWorkspaceKind(def, e.target.value as "local_path" | "github_repo"))}
+              >
+                <option value="local_path">Local path (on the runner)</option>
+                <option value="github_repo">GitHub repository (cloned by the runner)</option>
+              </select>
             </label>
-            <div className="grid3">
-              <label className="field">
-                <span>Isolation</span>
-                <select
-                  value={ws.isolation}
-                  onChange={(e) => setLocal({ isolation: e.target.value as LocalPathWorkspace["isolation"] })}
-                >
-                  <option value="worktree">worktree</option>
-                  <option value="direct">direct</option>
-                </select>
-                {bind("workspace.isolation")}
-              </label>
-              <label className="field">
-                <span>Base ref</span>
-                <input className="mono" value={ws.baseRef} onChange={(e) => setLocal({ baseRef: e.target.value })} />
-                {bind("workspace.baseRef")}
-              </label>
-              <label className="field">
-                <span>Access</span>
-                <select
-                  value={ws.access}
-                  onChange={(e) => setLocal({ access: e.target.value as LocalPathWorkspace["access"] })}
-                >
-                  <option value="rw">read-write</option>
-                  <option value="ro">read-only</option>
-                </select>
-                {bind("workspace.access")}
-              </label>
-            </div>
+            {ws.kind === "github_repo" ? (
+              <>
+                <label className="field">
+                  <span>Repository</span>
+                  <input
+                    className="mono"
+                    placeholder="owner/name"
+                    value={ws.repo}
+                    onChange={(e) => setRepo({ repo: e.target.value.trim() })}
+                  />
+                  {bind("workspace.repo")}
+                </label>
+                <div className="grid2">
+                  <label className="field">
+                    <span>Base branch</span>
+                    <input
+                      className="mono"
+                      placeholder="default branch"
+                      value={ws.baseRef ?? ""}
+                      onChange={(e) => setRepo({ baseRef: e.target.value.trim() || undefined })}
+                    />
+                    {bind("workspace.baseRef")}
+                  </label>
+                  <label className="field">
+                    <span>Access</span>
+                    <select
+                      value={ws.access}
+                      onChange={(e) => setRepo({ access: e.target.value as GitHubRepoWorkspace["access"] })}
+                    >
+                      <option value="rw">read-write</option>
+                      <option value="ro">read-only</option>
+                    </select>
+                    {bind("workspace.access")}
+                  </label>
+                </div>
+                <p className="muted small">
+                  Each run gets its own clone on the runner, on its own branch; results leave only through git push and
+                  pull request steps.
+                </p>
+              </>
+            ) : (
+              <>
+                <label className="field">
+                  <span>Local path (on the runner)</span>
+                  <div className="row gap">
+                    <input
+                      className="mono grow"
+                      placeholder="/absolute/path/to/repo"
+                      value={ws.path}
+                      onChange={(e) => setLocal({ path: e.target.value })}
+                    />
+                    <button type="button" className="btn small" onClick={() => setPicking(true)}>
+                      Browse…
+                    </button>
+                  </div>
+                  {bind("workspace.path")}
+                </label>
+                <div className="grid3">
+                  <label className="field">
+                    <span>Isolation</span>
+                    <select
+                      value={ws.isolation}
+                      onChange={(e) => setLocal({ isolation: e.target.value as LocalPathWorkspace["isolation"] })}
+                    >
+                      <option value="worktree">worktree</option>
+                      <option value="direct">direct</option>
+                    </select>
+                    {bind("workspace.isolation")}
+                  </label>
+                  <label className="field">
+                    <span>Base ref</span>
+                    <input className="mono" value={ws.baseRef} onChange={(e) => setLocal({ baseRef: e.target.value })} />
+                    {bind("workspace.baseRef")}
+                  </label>
+                  <label className="field">
+                    <span>Access</span>
+                    <select
+                      value={ws.access}
+                      onChange={(e) => setLocal({ access: e.target.value as LocalPathWorkspace["access"] })}
+                    >
+                      <option value="rw">read-write</option>
+                      <option value="ro">read-only</option>
+                    </select>
+                    {bind("workspace.access")}
+                  </label>
+                </div>
+              </>
+            )}
           </>
         )}
       </section>

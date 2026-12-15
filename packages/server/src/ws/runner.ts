@@ -40,6 +40,8 @@ export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: str
  * - Task runs (`runs.taskId`): `github.token` and `github.createPullRequest` only for the task's repos. The runner
  *   derives the repo from the clone's `origin`, so a workspace that is some other clone inside a task repo path
  *   must not reach outside the task (and around the manager's merge rules).
+ * - `github_repo` runs: `github.token` and `github.createPullRequest` only for the workspace's own repository, and
+ *   no `write` token when its access is `ro`.
  * - `github.createComment`: a `github_comment` step of the run; the target issue/PR comes from the run's stored inputs.
  * - `manager.tool`: a manager run's tool call, authorized and dispatched by `manager-tools.ts`.
  * Everything else gets `forbidden`.
@@ -54,6 +56,9 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
   const taskRepos =
     run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos.map((r) => r.github.toLowerCase()) ?? []);
   const repoAllowed = (repo: string) => taskRepos === null || taskRepos.includes(repo.toLowerCase());
+  const ws = run.definition.workspace;
+  // A `github_repo` run works on one repository: tokens and PRs for any other are out of its scope.
+  const workspaceRepoAllowed = (repo: string) => ws.kind !== "github_repo" || repo.toLowerCase() === ws.repo.toLowerCase();
   try {
     switch (call.method) {
       case "manager.tool": {
@@ -69,14 +74,16 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         const { repo, access } = call.params;
         const ownRepo = gh !== null && repo.toLowerCase() === gh.repo.toLowerCase();
         const allowed = run.trust === "owner" || (access === "read" && ownRepo);
-        if (!allowed || !repoAllowed(repo)) return forbidden;
+        if (!allowed || !repoAllowed(repo) || !workspaceRepoAllowed(repo)) return forbidden;
+        if (ws.kind === "github_repo" && ws.access === "ro" && access !== "read") return forbidden;
         const token = await deps.credentials.tokenFor(repo, access, ownRepo ? gh?.installationId : undefined);
         return { t: "rpc.result", rpcId, ok: true, result: { token } };
       }
       case "github.createPullRequest": {
         if (run.trust !== "owner") return forbidden;
         const { repo, head, base, title, body, draft } = call.params;
-        if (!repoAllowed(repo)) return forbidden;
+        if (!repoAllowed(repo) || !workspaceRepoAllowed(repo)) return forbidden;
+        if (ws.kind === "github_repo" && ws.access === "ro") return forbidden;
         const token = await deps.credentials.tokenFor(repo, "write");
         const result = await deps.github.createPullRequest(token, { repo, head, base, title, body, draft });
         return { t: "rpc.result", rpcId, ok: true, result };
