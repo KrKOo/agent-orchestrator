@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
 import { ulid } from "ulid";
-import type { RunnerConfig } from "../src/config";
+import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
 import { PUSH_BUNDLE_FILE, pushBundle } from "../src/git";
-import { forcePushLease, orchBranch, prepareWorkspace, repoCacheDir, type WorkspaceContext } from "../src/workspace";
+import { mountToSubPath } from "../src/sandbox/kubernetes";
+import type { Mount } from "../src/sandbox/types";
+import { forcePushLease, orchBranch, prepareWorkspace, repoCacheDir, resolveWorkspacePath, type WorkspaceContext } from "../src/workspace";
 
 let root: string;
 let config: RunnerConfig;
@@ -83,6 +85,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: { authorName: "Orch Test", authorEmail: "orch@test" },
+    sandbox: { provider: "docker" },
   };
   ghRoot = join(root, "gh");
   mkdirSync(join(ghRoot, "acme"), { recursive: true });
@@ -181,6 +184,59 @@ describe("github_repo workspace", () => {
     ]);
     expect(sh(ws.hostPath, "git", "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
     expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(mainSha);
+  });
+
+  test("on the kubernetes provider, rw and ro mounts keep their access as subPaths of the data claim", async () => {
+    const env = { dataDir: config.dataDir, k8s: { dataClaim: "orch-runner-data" } as KubernetesSandboxConfig };
+    const toVolumes = (mounts: Mount[]) => Promise.all(mounts.map((m) => mountToSubPath(m, env, () => {})));
+
+    const rwRun = repoRun({}, {}, [{ kind: "git_snapshot", id: "snap", name: "Snap" }]);
+    const rw = await prepareWorkspace(rwRun, config, wctx(rwRun.runId));
+    const dir = rw.hostPath;
+    const gitDir = join(dir, ".git");
+    const sub = `worktrees/${rwRun.runId}`;
+    expect(await toVolumes(rw.mounts)).toEqual([
+      { name: "data", mountPath: dir, subPath: sub },
+      { name: "data", mountPath: gitDir, subPath: `${sub}/.git` },
+      { name: "data", mountPath: join(gitDir, "hooks"), subPath: `${sub}/.git/hooks`, readOnly: true },
+      { name: "data", mountPath: join(gitDir, "config"), subPath: `${sub}/.git/config`, readOnly: true },
+      // A file subPath: the sandbox cannot repoint the run repo's object store at anything but the cache.
+      { name: "data", mountPath: join(gitDir, "objects", "info", "alternates"), subPath: `${sub}/.git/objects/info/alternates`, readOnly: true },
+      { name: "data", mountPath: repoCacheDir(config, "acme/widget"), subPath: "repos/acme/widget.git", readOnly: true },
+      { name: "data", mountPath: "/orch/context", subPath: `runs/${rwRun.runId}/context`, readOnly: true },
+    ]);
+
+    const roRun = repoRun({ access: "ro" });
+    const ro = await prepareWorkspace(roRun, config, wctx(roRun.runId));
+    expect(await toVolumes(ro.mounts)).toEqual([
+      { name: "data", mountPath: ro.hostPath, subPath: `worktrees/${roRun.runId}`, readOnly: true },
+      { name: "data", mountPath: repoCacheDir(config, "acme/widget"), subPath: "repos/acme/widget.git", readOnly: true },
+    ]);
+  });
+
+  // A local_path workspace there would let one run's sandbox poison the cache every later run of the repo mounts.
+  test("runner-owned dirs are never local_path workspaces, even under an allowed root", async () => {
+    const run = repoRun();
+    await prepareWorkspace(run, config, wctx(run.runId));
+    const cfg = { ...config, allowedRoots: [root] };
+    const cache = repoCacheDir(config, "acme/widget");
+    const repos = join(config.dataDir, "repos");
+    await expect(resolveWorkspacePath(cache, cfg)).rejects.toThrow(`Workspace path ${cache} is inside the runner-owned ${repos}, which is never a workspace`);
+
+    // A sibling of the owned dirs is a normal workspace.
+    const project = join(config.dataDir, "projects", "app");
+    mkdirSync(project, { recursive: true });
+    expect(await resolveWorkspacePath(project, cfg)).toBe(project);
+
+    // The check runs on the realpath.
+    const link = join(config.dataDir, "projects", "cache-link");
+    symlinkSync(cache, link);
+    await expect(resolveWorkspacePath(link, cfg)).rejects.toThrow(`Workspace path ${cache} is inside the runner-owned ${repos}`);
+
+    // Allowed roots that contain the owned dirs stay usable for other paths, but are not workspaces themselves.
+    for (const parent of [config.dataDir, root]) {
+      await expect(resolveWorkspacePath(parent, cfg)).rejects.toThrow(`Workspace path ${parent} contains the runner-owned ${repos}`);
+    }
   });
 
   test("the token never lands on disk", async () => {

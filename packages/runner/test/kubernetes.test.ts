@@ -442,9 +442,20 @@ describe("kubernetes mounts", () => {
     );
   });
 
-  test("a symlink under dataDir that escapes it fails", async () => {
-    const m: Mount = { hostPath: join(dataDir, "escape"), containerPath: "/x", readonly: true };
-    await expect(mountToSubPath(m, env(), () => {})).rejects.toThrow("is outside the runner dataDir");
+  test("a runner-owned dir symlinked off the claim fails, saying it must be a real directory on the PVC", async () => {
+    const offClaim = join(outside, "checkouts");
+    mkdirSync(join(offClaim, RUN_ID), { recursive: true });
+    symlinkSync(offClaim, join(dataDir, "checkouts"));
+    const source = join(dataDir, "checkouts", RUN_ID);
+    const m: Mount = { hostPath: source, containerPath: source, readonly: true };
+    await expect(mountToSubPath(m, env(), () => {})).rejects.toThrow(
+      `Mount source ${source} resolves to ${join(offClaim, RUN_ID)}, outside the runner dataDir ${dataDir}: the kubernetes provider ` +
+        "mounts only from the data PVC (orch-runner-data), so repos, worktrees, runs, checkouts under dataDir must be real directories on it, not symlinks",
+    );
+    // Any other symlink under dataDir that escapes it fails the same way.
+    await expect(mountToSubPath({ hostPath: join(dataDir, "escape"), containerPath: "/x", readonly: true }, env(), () => {})).rejects.toThrow(
+      `resolves to ${outside}, outside the runner dataDir`,
+    );
   });
 
   test("create mounts in depth order and fails a run with a required outside mount before creating anything", async () => {
@@ -642,6 +653,36 @@ describe("KubectlClient", () => {
     const kube = new KubectlClient("orch", spawn);
     kube.exec("orch-run-x", "sandbox", ["sh", "-c", "script", "orch-exec", "/a b", "ls", "-la"]);
     expect(calls[0]!.argv).toEqual(["kubectl", "exec", "-i", "-n", "orch", "orch-run-x", "-c", "sandbox", "--", "sh", "-c", "script", "orch-exec", "/a b", "ls", "-la"]);
+  });
+
+  test("exec passes 2 MiB of every byte value, CR, LF and NUL through stdin and stdout unchanged", async () => {
+    const argvs: string[][] = [];
+    // Stands in for the pod: runs what kubectl would run remotely (the argv after `--`) locally.
+    const spawn: Spawn = (argv) => {
+      argvs.push(argv);
+      return Bun.spawn(argv.slice(argv.indexOf("--") + 1), { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    };
+    const kube = new FakeKube();
+    const sandbox = await provider(kube).create(spec());
+    const client = new KubectlClient("orch", spawn);
+    kube.exec = (pod, container, argv) => client.exec(pod, container, argv);
+
+    const payload = new Uint8Array(2 * 1024 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 256;
+    // Line-ending and terminator runs a tty or text decoding would rewrite.
+    payload.set([0x0d, 0x0a, 0x00, 0x0d, 0x0d, 0x0a, 0x0a, 0x00, 0x00, 0x0d], 4096 + 7);
+    const proc = sandbox.exec(["cat"], root);
+    const write = async () => {
+      const writer = proc.stdin.getWriter();
+      for (let off = 0; off < payload.length; off += 64 * 1024) await writer.write(payload.subarray(off, off + 64 * 1024));
+      await writer.close();
+    };
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).bytes(), new Response(proc.stderr).text(), proc.exited, write()]);
+
+    expect(argvs).toEqual([["kubectl", "exec", "-i", "-n", "orch", RUN_NAME, "-c", "sandbox", "--", "sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", root, "cat"]]);
+    expect({ code, err }).toEqual({ code: 0, err: "" });
+    expect(out.length).toBe(payload.length);
+    expect(Buffer.from(out).equals(Buffer.from(payload))).toBe(true);
   });
 
   test("create sends the objects on stdin and parses one printed document per object", async () => {

@@ -42,7 +42,7 @@ runners:
       maxConcurrentJobs: 4
       acceptUntrusted: true
       config:
-        allowedRoots: [/data/repos]
+        allowedRoots: [/data/projects]
       storage:
         size: 50Gi
       sandbox:

@@ -86,7 +86,8 @@ runners:
     maxConcurrentJobs: 2
     maxManagers: 1
     acceptUntrusted: false
-    # Extra runner.json content: allowedRoots, skillDirs, commandDirs, git, ports. Paths must be under /data.
+    # Extra runner.json content: allowedRoots, skillDirs, commandDirs, git, ports. Paths must be under /data;
+    # allowedRoots inside the runner-owned /data/{repos,worktrees,runs,checkouts} are dropped (use e.g. /data/projects).
     config: {}
     storage:
       size: 20Gi

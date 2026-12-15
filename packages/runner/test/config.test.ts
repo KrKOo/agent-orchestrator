@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ConfigEnv, loadConfig, resolveKubernetesConfig } from "../src/config";
@@ -98,7 +98,7 @@ describe("loadConfig sandbox", () => {
 
   test("kubernetes drops allowedRoots and skillDirs outside dataDir", async () => {
     const dataDir = join(root, "pvc");
-    const inside = join(dataDir, "repos");
+    const inside = join(dataDir, "projects");
     const outside = join(root, "elsewhere");
     mkdirSync(inside, { recursive: true });
     mkdirSync(outside, { recursive: true });
@@ -148,6 +148,30 @@ describe("loadConfig sandbox", () => {
   test("a kubernetes block under the docker provider is ignored", async () => {
     const config = await load({ sandbox: { kubernetes: { namespace: "orch" } } });
     expect(config.sandbox).toEqual({ provider: "docker" });
+  });
+
+  test("allowedRoots inside a runner-owned dir are dropped; dataDir, its parents and siblings stay", async () => {
+    const dataDir = join(root, "owned-data");
+    const projects = join(dataDir, "projects");
+    const link = join(root, "owned-link");
+    for (const dir of [projects, join(dataDir, "repos", "acme"), join(dataDir, "worktrees", "w1"), join(dataDir, "runs"), join(dataDir, "checkouts")]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    symlinkSync(join(dataDir, "repos", "acme"), link);
+    const allowedRoots = [
+      join(dataDir, "repos"),
+      join(dataDir, "worktrees", "w1"),
+      join(dataDir, "runs"),
+      join(dataDir, "checkouts"),
+      link,
+      projects,
+      dataDir,
+      root,
+    ];
+    for (const config of [await load({ dataDir, allowedRoots }), await load({ ...kube(), dataDir, allowedRoots })]) {
+      // Kubernetes also drops `root`, which is outside dataDir.
+      expect(config.allowedRoots).toEqual(config.sandbox.provider === "docker" ? [projects, dataDir, root] : [projects, dataDir]);
+    }
   });
 });
 

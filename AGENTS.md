@@ -65,7 +65,7 @@ flowchart LR
   - Hardening: `--cap-drop ALL`, no-new-privileges, host uid, no root inside; `$HOME` is the per-run volume (not tmpfs, which counts against `--memory`), `/tmp` tmpfs.
   - Secrets: passed via `-e NAME` (docker env), never in argv. The gateway bearer is the only secret inside the sandbox; GitHub credentials stay on the server.
   - Kubernetes (`sandbox/kubernetes.ts`, design comment at the top; `deploy/kubernetes.md`): `kubectl` behind `KubeClient`. Per run (`<r>` lowercased run id, labels `orch.runner`/`orch.run`/`orch.role`): NetworkPolicies `orch-run-<r>`/`orch-egress-<r>` first, then squid.conf Secret + egress Pod + ClusterIP Service `orch-egress-<r>`, then env Secret (`envFrom`) + sandbox Pod `orch-run-<r>` (restricted pod security, runner uid, pinned to `NODE_NAME`). Mounts are subPaths of the data PVC (`dataClaim`, mounted at `dataDir` in the runner pod; `mountToSubPath`); `$HOME` is `runs/<runId>/home`, recreated per attempt and seeded from the image's `/home/agent` by an init container; `/tmp` is a memory emptyDir. `destroy()`/`reap()` delete `RUN_OBJECT_KINDS` by label. The provider's `sandboxHost` comes from `sandbox.kubernetes.sandboxHost` (default `POD_IP`).
-  - Runner `dataDir` layout: `repos/<owner>/<name>.git` (shared bare caches), `worktrees/<runId>` (independent `github_repo` run repos), `runs/<runId>` (run dirs, snapshots, context), `checkouts/<runId>` (PR checkouts). Never prune `repos/`: live run repos borrow its objects through alternates.
+  - Runner `dataDir` layout: `repos/<owner>/<name>.git` (shared bare caches), `worktrees/<runId>` (independent `github_repo` run repos), `runs/<runId>` (run dirs, snapshots, context), `checkouts/<runId>` (PR checkouts). Never prune `repos/`: live run repos borrow its objects through alternates. These four are `RUNNER_OWNED_DIRS` (`config.ts`): `allowedRoots` entries inside them are dropped at load, and `resolveWorkspacePath` refuses a `local_path` that is inside or contains one. On kubernetes they must be real directories on the PVC (`mountToSubPath` names them when a mount resolves off the claim).
 - **Retry**: reuses the same run id with a `resumeFrom` cursor. `resumeRunnerId` pins `local_path` and `github_repo` runs to the runner holding the worktree/run repo. ACP sessions do not resume; agent steps restart fresh.
 
 ## Key Directories
@@ -130,7 +130,7 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - **Security invariants (do not weaken)**:
   - Untrusted runs: no `local_path` or `github_repo` workspace, no action steps, no `approval: ask`, no open network. These are checked on both server and runner.
   - PR title/body are wrapped in `<untrusted_pr_text>`; comments go through `neutralizeMentions`.
-  - Runner paths must pass `allowedRoots` (realpathed); mount paths go through `assertMountPath` (docker).
+  - Runner paths must pass `allowedRoots` (realpathed) and must not overlap a runner-owned `dataDir` subdir (`ownedDirOverlap`); mount paths go through `assertMountPath` (docker).
   - Kubernetes sandboxes mount only realpathed subPaths of the data PVC; a non-`optional` mount outside `dataDir` fails the run. Pods are created only after the run's NetworkPolicies; the run env goes through a Secret, never argv or the Pod spec.
   - WS close codes: 4401 unauthorized, 4403 bad Origin, 4404 not found, 4409 replaced connection.
 
