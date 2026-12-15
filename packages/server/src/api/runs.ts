@@ -20,7 +20,7 @@ import { schema } from "../db";
 import type { AppDeps } from "../deps";
 import { RpcError } from "../hub";
 import { findingRow, runRow, stepRow } from "../rows";
-import { cancelRun, holder, type Op, respondElicitation, respondIntervention, respondPermission, retryRun, startRun } from "../run-ops";
+import { approveRun, cancelRun, holder, type Op, respondElicitation, respondIntervention, respondPermission, retryRun, startRun } from "../run-ops";
 import { eventsAfter } from "../ws/browser";
 import { issueMessages, readJson } from "./util";
 
@@ -146,23 +146,7 @@ export function runRoutes(deps: AppDeps): { flowRuns: Hono; runs: Hono } {
     return opResponse(c, retryRun(deps, c.req.param("id"), parsed.data.fromStepId));
   });
 
-  app.post("/:id/approve", (c) => {
-    const id = c.req.param("id");
-    const approved = deps.db
-      .update(runs)
-      .set({ status: "queued" })
-      .where(and(eq(runs.id, id), eq(runs.status, "awaiting_approval")))
-      .returning({ id: runs.id })
-      .all();
-    if (approved.length === 0) {
-      const run = deps.runs.get(id);
-      if (!run) return c.json({ error: "Run not found" }, 404);
-      return c.json({ error: `Run is ${run.status}, not awaiting approval` }, 409);
-    }
-    console.log(`[runs] run ${id} approved by ${c.get("user")?.login ?? "local user"}`);
-    deps.scheduler.kick();
-    return c.json({ ok: true });
-  });
+  app.post("/:id/approve", (c) => opResponse(c, approveRun(deps, c.req.param("id"), c.get("user")?.login ?? "local user")));
 
   /**
    * `PUT /:id/handler`: hand a task child run's requests to the user or back to the manager. The manager reads the

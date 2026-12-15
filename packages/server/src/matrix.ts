@@ -3,6 +3,9 @@
 // room bound to it, and plain text in a bound room becomes a user message of the task. Only `allowedUsers` count.
 import {
   CreateTaskBody,
+  INTERVENTION_MESSAGE_ISSUE,
+  InterventionAnswer,
+  interventionMessageValid,
   PostTaskMessageBody,
   RUN_STATUSES,
   TASK_TITLE_MAX,
@@ -17,12 +20,19 @@ import type { MatrixConfig } from "./config";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
 import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from "./matrix-client";
-import { cancelRun } from "./run-ops";
+import { type OpenRequest, summarizeToolCall } from "./manager";
+import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
+import { isTerminal } from "./runs";
 import { childPrUrls, TaskError } from "./tasks";
 
 const { matrixRooms, matrixState } = schema;
 
 type TaskRecord = typeof schema.tasks.$inferSelect;
+type RunRecord = typeof schema.runs.$inferSelect;
+type PermissionRequest = Extract<OpenRequest, { type: "acp.permission_request" }>;
+type InterventionRequest = Extract<OpenRequest, { type: "intervention.request" }>;
+type PermissionOption = PermissionRequest["payload"]["options"][number];
+type Choice = { id: string; label: string };
 
 /** Long-poll timeout of one `/sync`. */
 const SYNC_TIMEOUT_MS = 30_000;
@@ -84,7 +94,21 @@ const HELP = `Commands:
 !pick [n|choice] — answer this room's task's open question by choice number, id or label (without one: show the choices)
 !done, !archive, !reopen [n|id] — set the task status
 !stop [n|id] — stop the task's manager run
-Without <n|id>, commands act on this room's task. Ids match by prefix.`;
+!requests [n|id] — open permission requests and gates of the task's child runs, with the commands that answer them
+!allow <run> [option] — allow the run's oldest permission request (without an option: its only allow option)
+!deny <run> — deny the run's oldest permission request
+!answer <run> <text> — send text to the session of the run's open gate
+!continue <run> [choice] — continue past the run's gate (gates with choices need one: number, id or label)
+!repeat <run> — repeat the ask loop of the run's gate
+!retry <run> [step], !cancel <run>, !approve <run> — retry a failed or cancelled run, cancel one, approve one awaiting approval
+Without <n|id>, commands act on this room's task. Ids match by prefix.
+<run> is [task/]run: a worker run of this room's task, or of task <n|id> before the "/"; the 8 characters !runs shows, or any unique start or end of its id.`;
+
+/** Cap of the quoted gate question and tool call in a request line. */
+const REQUEST_TEXT_MAX = 200;
+
+/** Answers sent from Matrix pass the same schema as REST and the manager tools. */
+const GateAnswer = InterventionAnswer.refine(interventionMessageValid, INTERVENTION_MESSAGE_ISSUE);
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -219,6 +243,79 @@ const shortTaskId = (id: string): string => id.slice(0, 8);
 const shortRunId = (id: string): string => id.slice(-8);
 
 type Resolved = { task: TaskRecord } | { error: string };
+/** A resolved `[task/]run` argument; `ref` is how replies name the run (task part only outside the task's rooms). */
+type ResolvedRun = { task: TaskRecord; run: RunRecord; ref: string } | { error: string };
+
+/** `text` on one line (whitespace runs collapsed), cut to `max` characters with an ellipsis. */
+function clip(text: string, max: number): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+}
+
+/** `arg` split into its first word and the (trimmed) rest. */
+function splitFirst(arg: string): [string, string] {
+  const m = /^(\S*)\s*([\s\S]*)$/.exec(arg)!;
+  return [m[1]!, m[2]!.trim()];
+}
+
+function opError(op: OpError): string {
+  return "error" in op.body ? op.body.error : op.body.errors.join("; ");
+}
+
+/** A choice by 1-based number, id or label (case-insensitive), as `!pick` and `!continue` take it. */
+function matchChoice<C extends Choice>(choices: C[], arg: string): C | undefined {
+  const n = /^\d+$/.test(arg) ? Number(arg) : NaN;
+  const lower = arg.toLowerCase();
+  return (
+    (n >= 1 && n <= choices.length ? choices[n - 1] : undefined) ??
+    choices.find((c) => c.id === lower) ??
+    choices.find((c) => c.label.toLowerCase() === lower)
+  );
+}
+
+function numberedChoices(choices: Choice[]): string {
+  return choices.map((c, i) => `${i + 1}. ${c.label} (${c.id})`).join("\n");
+}
+
+function optionsText(options: PermissionOption[]): string {
+  return options.map((o) => `${o.optionId} (${o.name})`).join(", ") || "none";
+}
+
+/**
+ * The option `!allow` picks without an id: the only `allow_once` one, else the only `allow*` one. Several (or no)
+ * candidates need an explicit id, since guessing could grant more than meant (`allow_always`).
+ */
+function defaultAllow(options: PermissionOption[]): PermissionOption | undefined {
+  const once = options.filter((o) => o.kind === "allow_once");
+  if (once.length === 1) return once[0];
+  const allow = options.filter((o) => o.kind.startsWith("allow"));
+  return allow.length === 1 ? allow[0] : undefined;
+}
+
+/** The session `!answer` chats with: the gate's preselected one, else the first. */
+function gateSession(gate: InterventionRequest): string | undefined {
+  return gate.payload.session ?? gate.payload.sessions[0]?.id;
+}
+
+/** One line per open request, for `!requests` and run notices: what it asks and the commands that answer it. */
+function requestLine(ref: string, ev: OpenRequest): string {
+  if (ev.type === "acp.permission_request") {
+    const p = ev.payload;
+    const allow = defaultAllow(p.options);
+    const commands = `!allow ${ref} ${allow ? allow.optionId : "<option>"} · !deny ${ref}`;
+    return `${ref} permission ${p.requestId} — ${clip(summarizeToolCall(p.toolCall), REQUEST_TEXT_MAX)} — options: ${optionsText(p.options)} → ${commands}`;
+  }
+  const p = ev.payload;
+  const commands = [p.choices ? `!continue ${ref} <choice>` : `!continue ${ref}`];
+  if (gateSession(ev) !== undefined) commands.push(`!answer ${ref} <text>`);
+  if (p.repeat) commands.push(`!repeat ${ref}`);
+  const choices = p.choices ? ` — choices: ${p.choices.map((c) => `${c.id} (${c.label})`).join(", ")}` : "";
+  const question = clip(firstLine(p.message), REQUEST_TEXT_MAX);
+  return `${ref} intervention ${p.requestId} [step ${ev.stepId ?? "?"}] — "${question}"${choices} → ${commands.join(" · ")}`;
+}
+
+const isPermission = (e: OpenRequest): e is PermissionRequest => e.type === "acp.permission_request";
+const isIntervention = (e: OpenRequest): e is InterventionRequest => e.type === "intervention.request";
 
 /**
  * The Matrix bridge. `TaskService.publish` calls subscribers synchronously inside task writes, so every send goes
@@ -467,7 +564,7 @@ export class MatrixService {
     const key = eventKey(m.roomId, m.eventId);
     try {
       const cmd = /^!(\S+)\s*([\s\S]*)$/.exec(text);
-      if (cmd) this.command(m.roomId, m.eventId, cmd[1]!.toLowerCase(), cmd[2]!.trim());
+      if (cmd) this.command(m.roomId, m.eventId, m.sender, cmd[1]!.toLowerCase(), cmd[2]!.trim());
       else this.plainText(m.roomId, m.eventId, text);
     } catch (err) {
       const tries = (this.eventFailures.get(key) ?? 0) + 1;
@@ -482,7 +579,7 @@ export class MatrixService {
     this.deps.db.transaction((tx) => this.markProcessed(tx, m.roomId, m.eventId));
   }
 
-  private command(roomId: string, eventId: string, name: string, arg: string): void {
+  private command(roomId: string, eventId: string, sender: string, name: string, arg: string): void {
     switch (name) {
       case "help":
         return this.reply(roomId, HELP);
@@ -522,11 +619,38 @@ export class MatrixService {
           const run = this.deps.tasks.liveManagerRun(task);
           if (!run) return this.reply(roomId, `Task "${task.title}" has no live manager run.`);
           const out = cancelRun(this.deps, run.id);
-          if (!out.ok) return this.reply(roomId, "error" in out.body ? out.body.error : out.body.errors.join("; "));
+          if (!out.ok) return this.reply(roomId, opError(out));
           this.reply(roomId, `Stopping manager run ${run.id}.`);
         });
       case "pick":
         return this.pick(roomId, eventId, arg);
+      case "requests":
+        return this.withTask(roomId, arg, (task) => this.reply(roomId, this.requestsText(roomId, task)));
+      case "allow":
+        return this.allow(roomId, arg);
+      case "deny":
+        return this.deny(roomId, arg);
+      case "answer":
+        return this.answer(roomId, arg);
+      case "continue":
+        return this.continueGate(roomId, arg);
+      case "repeat":
+        return this.repeat(roomId, arg);
+      case "retry":
+        return this.withChildRun(roomId, arg, "!retry [task/]run [step]", ({ run, ref }, step) => {
+          const out = retryRun(this.deps, run.id, step === "" ? undefined : step);
+          this.reply(roomId, out.ok ? `Retrying ${ref}${step === "" ? "" : ` from step ${step}`}.` : opError(out));
+        });
+      case "cancel":
+        return this.withChildRun(roomId, arg, "!cancel [task/]run", ({ run, ref }) => {
+          const out = cancelRun(this.deps, run.id);
+          this.reply(roomId, out.ok ? `Cancelling ${ref}.` : opError(out));
+        });
+      case "approve":
+        return this.withChildRun(roomId, arg, "!approve [task/]run", ({ run, ref }) => {
+          const out = approveRun(this.deps, run.id, `matrix ${sender}`);
+          this.reply(roomId, out.ok ? `Approved ${ref}; it is queued.` : opError(out));
+        });
       default:
         return this.reply(roomId, `Unknown command !${name}. Send !help for the list.`);
     }
@@ -585,12 +709,7 @@ export class MatrixService {
     const q = [...messages].reverse().find((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
     if (!q?.choices || messages.some((m) => m.role === "user" && m.seq > q.seq)) return this.reply(roomId, "The manager has no open question.");
     if (arg === "") return this.reply(roomId, choicesText(q));
-    const n = /^\d+$/.test(arg) ? Number(arg) : NaN;
-    const lower = arg.toLowerCase();
-    const choice =
-      (n >= 1 && n <= q.choices.length ? q.choices[n - 1] : undefined) ??
-      q.choices.find((c) => c.id === lower) ??
-      q.choices.find((c) => c.label.toLowerCase() === lower);
+    const choice = matchChoice(q.choices, arg);
     if (!choice) return this.reply(roomId, `No such choice.\n${choicesText(q)}`);
     try {
       this.withMute(task.id, () =>
@@ -605,6 +724,174 @@ export class MatrixService {
       return this.reply(roomId, err.message);
     }
     this.reply(roomId, `Picked "${choice.label}".`);
+  }
+
+  private requestsText(roomId: string, task: TaskRecord): string {
+    const prefix = this.runPrefix(roomId, task);
+    // `taskRuns` is newest first; requests are listed oldest run first, each run's oldest request first.
+    const live = this.deps.tasks
+      .taskRuns(task.id)
+      .filter((r) => r.role === "worker" && !isTerminal(r.status))
+      .reverse();
+    const lines = live.flatMap((r) => this.deps.manager.openRequests(r.id).map((ev) => requestLine(prefix + shortRunId(r.id), ev)));
+    if (lines.length === 0) return `No open requests in task "${task.title}".`;
+    return [`Open requests in "${task.title}":`, ...lines].join("\n");
+  }
+
+  private allow(roomId: string, arg: string): void {
+    this.withChildRun(roomId, arg, "!allow [task/]run [option]", ({ run, ref }, optionId) => {
+      const open = this.openPermission(roomId, run, ref);
+      if (!open) return;
+      const options = open.req.payload.options;
+      // A named option must be one of the request's allow options: the runner turns an unknown id into a denial, and
+      // takes a reject option as one (rejecting is `!deny`'s job, so `!allow` never confirms a denial as allowed).
+      const allowOptions = options.filter((o) => o.kind.startsWith("allow"));
+      const option = optionId === "" ? defaultAllow(options) : allowOptions.find((o) => o.optionId === optionId);
+      if (!option) {
+        const why = optionId === "" ? "Name the option to allow" : `${ref}'s request has no allow option "${optionId}"`;
+        return this.reply(roomId, `${why}: !allow ${ref} <option>. Allow options: ${optionsText(allowOptions)}`);
+      }
+      const out = respondPermission(this.deps, run.id, open.req.payload.requestId, option.optionId);
+      this.reply(roomId, out.ok ? `Allowed ${option.name} (${option.optionId}) on ${ref}.${open.more}` : opError(out));
+    });
+  }
+
+  private deny(roomId: string, arg: string): void {
+    this.withChildRun(roomId, arg, "!deny [task/]run", ({ run, ref }, extra) => {
+      if (extra !== "") return this.reply(roomId, "Usage: !deny [task/]run");
+      const open = this.openPermission(roomId, run, ref);
+      if (!open) return;
+      // No reject option: `null` is a denial too (as the runner treats any answer without a known option).
+      const option = open.req.payload.options.find((o) => o.kind.startsWith("reject"));
+      const out = respondPermission(this.deps, run.id, open.req.payload.requestId, option?.optionId ?? null);
+      const what = option ? ` ${option.name} (${option.optionId})` : "";
+      this.reply(roomId, out.ok ? `Denied${what} on ${ref}.${open.more}` : opError(out));
+    });
+  }
+
+  private answer(roomId: string, arg: string): void {
+    this.withChildRun(roomId, arg, "!answer [task/]run <text>", ({ run, ref }, text) => {
+      if (text === "") return this.reply(roomId, "Usage: !answer [task/]run <text>");
+      const gate = this.openGate(roomId, run, ref);
+      if (!gate) return;
+      const session = gateSession(gate);
+      if (session === undefined) return this.reply(roomId, `This gate has no session to chat with; use !continue ${ref}.`);
+      const label = gate.payload.sessions.find((s) => s.id === session)?.label ?? session;
+      this.answerGate(roomId, run, gate, { action: "message", session, text }, `Sent to ${label} on ${ref}.`);
+    });
+  }
+
+  private continueGate(roomId: string, arg: string): void {
+    this.withChildRun(roomId, arg, "!continue [task/]run [choice]", ({ run, ref }, pick) => {
+      const gate = this.openGate(roomId, run, ref);
+      if (!gate) return;
+      const choices = gate.payload.choices;
+      if (!choices) {
+        if (pick !== "") return this.reply(roomId, `The gate on ${ref} has no choices; send !continue ${ref}`);
+        return this.answerGate(roomId, run, gate, { action: "continue" }, `Continued ${ref}.`);
+      }
+      const choice = pick === "" ? undefined : matchChoice(choices, pick);
+      if (!choice) {
+        const why = pick === "" ? "This gate needs a choice" : "No such choice";
+        return this.reply(roomId, `${why}: !continue ${ref} <n|choice>\n${numberedChoices(choices)}`);
+      }
+      this.answerGate(roomId, run, gate, { action: "continue", choice: choice.id }, `Continued ${ref} with "${choice.label}".`);
+    });
+  }
+
+  private repeat(roomId: string, arg: string): void {
+    this.withChildRun(roomId, arg, "!repeat [task/]run", ({ run, ref }) => {
+      const gate = this.openGate(roomId, run, ref);
+      if (!gate) return;
+      const r = gate.payload.repeat;
+      if (!r) return this.reply(roomId, `Gate on ${ref} cannot repeat.`);
+      const done = `Repeating ${ref} from step ${r.toStepId} (pass ${r.iteration} of ${r.maxIterations}).`;
+      this.answerGate(roomId, run, gate, { action: "repeat" }, done);
+    });
+  }
+
+  /** Sends an answer to `gate`, validated with the schema REST and the manager tools use; replies with `done` or the error. */
+  private answerGate(roomId: string, run: RunRecord, gate: InterventionRequest, answer: Omit<InterventionAnswer, "stepId">, done: string): void {
+    const parsed = GateAnswer.safeParse({ ...answer, stepId: gate.stepId ?? "" });
+    if (!parsed.success) return this.reply(roomId, parsed.error.issues.map((i) => i.message).join("; "));
+    const out = respondIntervention(this.deps, run.id, gate.payload.requestId, parsed.data);
+    this.reply(roomId, out.ok ? done : opError(out));
+  }
+
+  /** The run's oldest open permission request (with "(N more open)" for the reply), or replies that it has none. */
+  private openPermission(roomId: string, run: RunRecord, ref: string): { req: PermissionRequest; more: string } | undefined {
+    const open = this.deps.manager.openRequests(run.id).filter(isPermission);
+    if (open.length === 0) {
+      this.reply(roomId, `${ref} has no open permission request.`);
+      return undefined;
+    }
+    return { req: open[0]!, more: open.length > 1 ? ` (${open.length - 1} more open)` : "" };
+  }
+
+  /** The run's newest open intervention (a run has one gate open at a time), or replies that it has none. */
+  private openGate(roomId: string, run: RunRecord, ref: string): InterventionRequest | undefined {
+    const gate = this.deps.manager.openRequests(run.id).findLast(isIntervention);
+    if (!gate) this.reply(roomId, `${ref} has no open intervention.`);
+    return gate;
+  }
+
+  /**
+   * Resolves the `[task/]run` first word of `arg` (see `resolveChildRun`) and runs `fn` with it and the rest of
+   * `arg`, or replies why it could not (`usage` without a run).
+   */
+  private withChildRun(roomId: string, arg: string, usage: string, fn: (r: { task: TaskRecord; run: RunRecord; ref: string }, rest: string) => void): void {
+    const [ref, rest] = splitFirst(arg);
+    if (ref === "") return this.reply(roomId, `Usage: ${usage}`);
+    const r = this.resolveChildRun(roomId, ref);
+    if ("error" in r) return this.reply(roomId, r.error);
+    fn(r, rest);
+  }
+
+  /**
+   * `[task/]run`: the task part as `resolveTask` takes it (none: the room's task); the run part, case-insensitively,
+   * the task's worker run with that full id, else the only one starting with it, else the only one ending with it
+   * (`!runs` shows id ends: ULID starts are timestamps, shared by runs started together). Manager runs and other
+   * tasks' runs never match, so these commands only reach the task's own children.
+   */
+  private resolveChildRun(roomId: string, ref: string): ResolvedRun {
+    const slash = ref.indexOf("/");
+    const taskArg = slash < 0 ? "" : ref.slice(0, slash);
+    const runArg = slash < 0 ? ref : ref.slice(slash + 1);
+    if (runArg === "") return { error: "Name a run: [task/]run, e.g. the 8 characters !runs shows." };
+    const t = this.resolveTask(roomId, taskArg);
+    if ("error" in t) return t;
+    const { task } = t;
+    const needle = runArg.toUpperCase();
+    const workers = this.deps.tasks.taskRuns(task.id).filter((r) => r.role === "worker");
+    let matches = workers.filter((r) => r.id === needle);
+    if (matches.length === 0) matches = workers.filter((r) => r.id.startsWith(needle));
+    if (matches.length === 0) matches = workers.filter((r) => r.id.endsWith(needle));
+    if (matches.length > 1) return { error: `"${runArg}" matches ${matches.length} child runs of task "${task.title}"; give more of the id.` };
+    const run = matches[0] ? this.deps.runs.get(matches[0].id) : undefined;
+    if (!run) {
+      if (needle.length === 26 && this.deps.runs.get(needle)) return { error: `Run ${needle} is not a child run of task "${task.title}".` };
+      return { error: `No child run of task "${task.title}" matches "${runArg}".` };
+    }
+    return { task, run, ref: this.runPrefix(roomId, task) + shortRunId(run.id) };
+  }
+
+  /**
+   * Prefix that names `task` in a `[task/]run` reference: none in its own rooms, else the shortest start of its id
+   * (at least `shortTaskId`'s 8 characters) that `resolveTask` maps to it alone. ULID starts are timestamps, so tasks
+   * created close together share their first characters. An all-digit start would read as a `!tasks` number.
+   */
+  private runPrefix(roomId: string, task: TaskRecord): string {
+    if (this.boundTask(roomId)?.id === task.id) return "";
+    const others = this.deps.tasks
+      .list(true)
+      .filter((t) => t.id !== task.id)
+      .map((t) => t.id.toLowerCase());
+    const id = task.id.toLowerCase();
+    for (let len = shortTaskId(id).length; len < id.length; len++) {
+      const start = id.slice(0, len);
+      if (!/^\d+$/.test(start) && !others.some((o) => o.startsWith(start))) return `${task.id.slice(0, len)}/`;
+    }
+    return `${task.id}/`;
   }
 
   private listTasks(roomId: string): void {
@@ -780,14 +1067,32 @@ export class MatrixService {
     if (notice) this.toRooms(taskId, `Task "${item.task.title}" ${notice}`, true);
   }
 
-  /** Manager rows as text (questions with numbered choices), run events as notices when `notifyRuns`; never user rows. */
+  /**
+   * Manager rows as text (questions with numbered choices), run events as notices when `notifyRuns`; never user rows.
+   * A request event names the open request with the commands that answer it (see `notifiedRequest`).
+   */
   private relay(m: TaskMessage): void {
     if (m.role === "manager") {
       const choices = m.choices?.length ? `\n\n${choicesText(m)}` : "";
       this.toRooms(m.taskId, `${m.text}${choices}`, false);
     } else if (m.role === "event" && this.cfg?.notifyRuns) {
-      this.toRooms(m.taskId, `[${m.event ?? "event"}] ${m.runId ? shortRunId(m.runId) : "-"}: ${firstLine(m.text)}`, true);
+      const request = m.runId ? this.notifiedRequest(m.runId, m) : undefined;
+      // Only rooms bound to the task get this, so the run needs no task prefix.
+      const line = request ? requestLine(shortRunId(m.runId!), request) : `${m.runId ? shortRunId(m.runId) : "-"}: ${firstLine(m.text)}`;
+      this.toRooms(m.taskId, `[${m.event ?? "event"}] ${line}`, true);
     }
+  }
+
+  /**
+   * The open request an `intervention`/`permission`/`awaiting_user` row is about. `relay` runs inside the row's
+   * append, after `RunService.ingest` stored the request. The first two embed `requestId <id>;` (so a re-delivery of
+   * several open requests maps each row to its own); `awaiting_user` names none and means the run's open gate.
+   */
+  private notifiedRequest(runId: string, m: TaskMessage): OpenRequest | undefined {
+    if (m.event !== "intervention" && m.event !== "permission" && m.event !== "awaiting_user") return undefined;
+    const open = this.deps.manager.openRequests(runId);
+    if (m.event === "awaiting_user") return open.findLast(isIntervention);
+    return open.find((r) => m.text.includes(`requestId ${r.payload.requestId};`));
   }
 
   private toRooms(taskId: string, text: string, notice: boolean): void {
@@ -846,6 +1151,5 @@ export class MatrixService {
 }
 
 function choicesText(q: TaskMessage): string {
-  const lines = (q.choices ?? []).map((c, i) => `${i + 1}. ${c.label} (${c.id})`);
-  return `${lines.join("\n")}\n\nReply with !pick <n>`;
+  return `${numberedChoices(q.choices ?? [])}\n\nReply with !pick <n>`;
 }

@@ -6,67 +6,12 @@ import type { AppDeps } from "../src/deps";
 import { MatrixError } from "../src/matrix-client";
 import { CHUNK_MAX, CONTENT_MAX_BYTES, MatrixService, reconnectDelayMs, sleep } from "../src/matrix";
 import { addRun, addTask, flowDef, testDeps } from "./helpers";
-
-const ALICE = "@alice:ex.org";
-const BOT = "@bot:ex.org";
-const ROOM = "!room:ex.org";
+import { ALICE, BOT, MATRIX, ROOM, sentBody, setup } from "./matrix-helpers";
 
 const taskSettings = {
   repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }],
   managerModels: { model: "anthropic/claude-sonnet-4-5" },
 };
-
-const MATRIX = { homeserverUrl: "https://hs.test", accessToken: "syt_tok", userId: BOT, allowedUsers: [ALICE] };
-
-/** The `body` field of a request our client sent (its own JSON). */
-function sentBody(init: RequestInit): string {
-  const parsed: unknown = JSON.parse(String(init.body));
-  return typeof parsed === "object" && parsed !== null && "body" in parsed ? String(parsed.body) : "";
-}
-
-interface Sent {
-  roomId: string;
-  msgtype: string;
-  body: string;
-  formatted_body?: string;
-  "m.mentions"?: unknown;
-}
-
-/** A homeserver that accepts every send and join; `sent` records the sends in order. */
-function homeserver(): { fetch: typeof fetch; sent: Sent[] } {
-  const sent: Sent[] = [];
-  const fn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
-    const path = new URL(String(input)).pathname;
-    const send = /\/rooms\/([^/]+)\/send\//.exec(path);
-    if (send) {
-      sent.push({ roomId: decodeURIComponent(send[1]!), ...(JSON.parse(String(init.body)) as Omit<Sent, "roomId">) });
-      return Response.json({ event_id: `$e${sent.length}` });
-    }
-    const join = /\/rooms\/([^/]+)\/join$/.exec(path);
-    if (join) return Response.json({ room_id: decodeURIComponent(join[1]!) });
-    return Response.json({ errcode: "M_UNRECOGNIZED" }, { status: 404 });
-  };
-  return { fetch: fn as typeof fetch, sent };
-}
-
-function setup(matrix: Record<string, unknown> = {}): { deps: AppDeps; svc: MatrixService; sent: Sent[]; say: (text: string, sender?: string) => Promise<string[]> } {
-  const hs = homeserver();
-  const deps = testDeps({
-    config: { matrix: { homeserverUrl: "https://hs.test", accessToken: "syt_tok", userId: BOT, allowedUsers: [ALICE], ...matrix } },
-    matrixFetch: hs.fetch,
-  });
-  const svc = deps.matrix!;
-  let eventNo = 0;
-  /** Sends `text` into ROOM and returns the bodies the bot sent in reaction (earlier queued sends excluded). */
-  const say = async (text: string, sender = ALICE): Promise<string[]> => {
-    await svc.flush();
-    const before = hs.sent.length;
-    await svc.handleMessage({ roomId: ROOM, eventId: `$in${++eventNo}`, sender, body: text, msgtype: "m.text" });
-    await svc.flush();
-    return hs.sent.slice(before).map((s) => s.body);
-  };
-  return { deps, svc, sent: hs.sent, say };
-}
 
 function binding(deps: AppDeps, roomId = ROOM): string | undefined {
   return deps.db.select().from(schema.matrixRooms).where(eq(schema.matrixRooms.roomId, roomId)).get()?.taskId;

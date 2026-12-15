@@ -309,11 +309,30 @@ the room to it; without `taskSettings` the bot answers with a hint.
 | `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
 | `!done`, `!archive`, `!reopen [n\|id]` | Sets the task status |
 | `!stop [n\|id]` | Stops the task's manager run |
+| `!requests [n\|id]` | Open permission requests and intervention gates of the task's live child runs, one line each with the request id and the commands that answer it |
+| `!allow <run> [option]` | Allows the run's oldest open permission request. Without an option id: its only `allow_once` option, else its only `allow*` option; otherwise the bot lists the options. A named option must be one of the request's `allow*` options (rejecting is `!deny`) |
+| `!deny <run>` | Denies the run's oldest open permission request (its first `reject*` option, else no option) |
+| `!answer <run> <text>` | Sends text to the session of the run's open gate (its preselected session, else the first) |
+| `!continue <run> [choice]` | Continues past the run's open gate; a gate with choices needs one (number, id or label), without it the bot lists them |
+| `!repeat <run>` | Repeats the ask loop of the run's open gate |
+| `!retry <run> [step]` | Retries a failed or cancelled run, from `step` or the first unfinished step |
+| `!cancel <run>` | Cancels the run |
+| `!approve <run>` | Approves a run awaiting approval |
 
 Without an argument a command acts on the room's task. `<n>` is a number from the room's last `!tasks` listing (kept in
 memory, so gone after a server restart); anything else matches task ids by prefix, archived tasks included.
 
+`<run>` is `[task/]run`: without the task part, a child run of the room's task; `2/GHJKMNPQ` or `01M9TK/GHJKMNPQ` names a
+run of another task (the part before `/` as in `!status`). The run part is the 8 characters `!runs` shows (the end of
+the id), the full id, or any unique start or end of it, case-insensitive. Only the task's worker runs match: its manager
+run and other tasks' runs are refused. `!allow`/`!deny` answer the oldest open permission request and say how many more
+are open; `!answer`/`!continue`/`!repeat` answer the run's open gate. The task's status is not checked, as in the web UI.
+
 - `notifyRuns` (default off): also relay child run events (finished, waiting on an intervention, …) as one-line notices.
+  A request event (`intervention`, `permission`, `awaiting_user`) whose request is still open shows it like `!requests`,
+  e.g. `[permission] GHJKMNPQ permission <request id> — <tool call> — options: allow_once (Allow), reject_once (Reject) →
+  !allow GHJKMNPQ allow_once · !deny GHJKMNPQ`. Permission requests of runs the user handles raise no task event, so
+  they show up only in `!requests`.
 - `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). Without it, Matrix can only
   attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
 
