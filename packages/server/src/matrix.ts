@@ -20,6 +20,7 @@ import type { MatrixConfig } from "./config";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
 import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from "./matrix-client";
+import { safeSlice } from "./github/sanitize";
 import { type OpenRequest, summarizeToolCall } from "./manager";
 import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
 import { isTerminal } from "./runs";
@@ -49,6 +50,18 @@ export const CHUNK_MAX = 12_000;
 export const CONTENT_MAX_BYTES = 48_000;
 /** `sendChunks` stops halving here: a chunk this short is a few KB at most, whatever its characters. */
 const CHUNK_MIN = 500;
+/**
+ * `!history` page caps: at most this many entries, and entries are added (newest first) only while the page stays
+ * within `HISTORY_PAGE_CHARS` (one entry always fits). Below `CHUNK_MAX`, so a page is usually one Matrix event, and
+ * a command's output stays bounded however long the task's log is.
+ */
+export const HISTORY_PAGE_MAX = 20;
+export const HISTORY_PAGE_CHARS = 10_000;
+/** Characters of a user or manager message's text in history; a long manager reply would fill the page alone. */
+export const HISTORY_ENTRY_MAX = 1_500;
+/** Characters of an event's summary line in history: events are one-liners, their detail (child-run output) never shown. */
+const HISTORY_EVENT_MAX = 300;
+const HISTORY_CUT_MARKER = "… (cut; full text in the web UI)";
 /** Tries per sent chunk; only 429s, 5xx and network failures/timeouts are retried. */
 const SEND_ATTEMPTS = 5;
 /**
@@ -86,12 +99,13 @@ const STATUS_NOTICES: Partial<Record<TaskStatus, string>> = {
 
 const HELP = `Commands:
 !tasks — list tasks (their numbers work as <n> below)
-!use <n|id> — bind this room to a task; plain messages then go to its manager
+!use <n|id> — bind this room to a task and post its latest history page; plain messages then go to its manager
 !leave — unbind this room
 !new <title> — create a task and bind this room to it
 !status [n|id] — task, manager and child runs
 !runs [n|id] — child runs with their PRs
 !pick [n|choice] — answer this room's task's open question by choice number, id or label (without one: show the choices)
+!history [seq] — this room's task's chat, newest page first; !history <seq> shows the page before message #seq
 !done, !archive, !reopen [n|id] — set the task status
 !stop [n|id] — stop the task's manager run
 !requests [n|id] — open permission requests and gates of the task's child runs, with the commands that answer them
@@ -250,6 +264,93 @@ type ResolvedRun = { task: TaskRecord; run: RunRecord; ref: string } | { error: 
 function clip(text: string, max: number): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+}
+
+/** The open question, as in the web UI: the newest manager question while no user message follows it. */
+function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
+  const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
+  if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
+  return q;
+}
+
+/** `text` with a closing fence added when its fence lines leave one open, so `toHtml` shows what follows as text. */
+function balanceFences(text: string): string {
+  const fences = text.split("\n").filter((line) => FENCE_RE.test(line)).length;
+  return fences % 2 === 0 ? text : `${text}\n${FENCE_CLOSE}`;
+}
+
+/** `YYYY-MM-DD HH:MMZ` in UTC, so history reads the same whatever the server's time zone. */
+function historyTime(ts: number): string {
+  const iso = new Date(ts).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z`;
+}
+
+/**
+ * The server-built head of an event's text (`ManagerService.event`): `<kind> for run <id> "<name>" (flow <id>): `, and
+ * for `run_finished` the `status <s>` its detail starts with. Everything after the head is detail (request ids, tool
+ * input, choice labels, outputs) and never shown. The lazy name stops at the first `" (flow …): `, so a match ends at
+ * or before the real head's end, never inside the detail.
+ */
+const EVENT_HEAD_RE = /^\S+ for run \S+ "([\s\S]*?)" \(flow [^)\s]*\): (?:status (\w+))?/;
+
+/**
+ * One history entry, from the message's own fields only (never current run state), so a replay always reads the
+ * same. Events show only the run name and finish status (see `EVENT_HEAD_RE`). Questions list their choices without
+ * the `!pick` hint, stale on old ones.
+ */
+function historyEntry(m: TaskMessage): string {
+  if (m.role === "event") {
+    const head = EVENT_HEAD_RE.exec(m.text);
+    const summary = head ? `"${head[1]}"${head[2] ? `: status ${head[2]}` : ""}` : "";
+    return clip(`[#${m.seq} event ${m.event ?? "-"} ${m.runId ? shortRunId(m.runId) : "-"}] ${summary}`, HISTORY_EVENT_MAX);
+  }
+  let text = m.text;
+  const cut = text.length > HISTORY_ENTRY_MAX;
+  if (cut) {
+    text = safeSlice(text, HISTORY_ENTRY_MAX);
+    // Back up to a line break only near the limit: one early in the text would leave little more than its first line.
+    const nl = text.lastIndexOf("\n");
+    if (nl >= HISTORY_ENTRY_MAX / 2) text = text.slice(0, nl);
+  }
+  // Balanced with the header on: a message starting with a fence line loses it to the header's line. The marker and
+  // the choices line follow the closing fence, and each is one line (`clip`) not starting with "```", so it is never a
+  // fence line itself.
+  const lines = [balanceFences(`[#${m.seq} ${m.role} ${historyTime(m.ts)}] ${text}`)];
+  if (cut) lines.push(HISTORY_CUT_MARKER);
+  if (m.choices?.length) lines.push(clip(`choices: ${m.choices.map((c, i) => `${i + 1}. ${c.label} (${c.id})`).join(" · ")}`, HISTORY_ENTRY_MAX));
+  return lines.join("\n");
+}
+
+/**
+ * One `!history` page of `messages` (the task's whole log, `seq` order): the newest entries below `before` (all
+ * without it), capped by `HISTORY_PAGE_MAX` and `HISTORY_PAGE_CHARS`, oldest first. `seq` cursors keep a page the same
+ * when newer messages arrive. `undefined` when the task has no messages at all.
+ */
+export function historyPage(task: { id: string; title: string }, messages: TaskMessage[], before?: number): string | undefined {
+  if (messages.length === 0) return undefined;
+  const older = before === undefined ? messages : messages.filter((m) => m.seq < before);
+  if (older.length === 0) return `No messages before #${before}.`;
+  const entries: string[] = [];
+  let chars = 0;
+  let start = older.length;
+  while (start > 0 && entries.length < HISTORY_PAGE_MAX) {
+    const entry = historyEntry(older[start - 1]!);
+    if (entries.length > 0 && chars + 1 + entry.length > HISTORY_PAGE_CHARS) break;
+    entries.push(entry);
+    chars += (entries.length > 1 ? 1 : 0) + entry.length;
+    start--;
+  }
+  entries.reverse();
+  const first = older[start]!.seq;
+  // The title on one line: a line break in it could start a fence line that swallows the entries below.
+  const title = clip(task.title, TASK_TITLE_MAX);
+  const lines = [`History of "${title}" (${shortTaskId(task.id)}): #${first}–#${older.at(-1)!.seq}`, ...entries];
+  lines.push(start > 0 ? `Older: !history ${first}` : "Start of history.");
+  if (before === undefined) {
+    const q = openQuestion(messages);
+    if (q) lines.push(`Open question #${q.seq} — !pick <n|choice>`);
+  }
+  return lines.join("\n");
 }
 
 /** `arg` split into its first word and the (trimmed) rest. */
@@ -588,7 +689,21 @@ export class MatrixService {
         return this.listTasks(roomId);
       case "use": {
         if (arg === "") return this.reply(roomId, "Usage: !use <n|id>");
-        return this.withTask(roomId, arg, (task) => this.bind(roomId, task.id));
+        return this.withTask(roomId, arg, (task) => {
+          this.bind(roomId, task.id);
+          // Read after `bind` subscribed: writes are synchronous, so every later message has a higher seq and comes
+          // once through the live relay.
+          const page = historyPage(task, this.deps.tasks.messages(task.id));
+          if (page !== undefined) this.reply(roomId, page);
+        });
+      }
+      case "history": {
+        if (arg !== "" && !/^[1-9]\d*$/.test(arg)) return this.reply(roomId, "Usage: !history [seq]");
+        const task = this.boundTask(roomId);
+        if (!task) return this.reply(roomId, "This room is not bound to a task. Send !use <n|id> first.");
+        const messages = this.deps.tasks.messages(task.id);
+        const page = historyPage(task, messages, arg === "" ? undefined : Number(arg));
+        return this.reply(roomId, page ?? `Task "${task.title}" has no messages yet.`);
       }
       case "leave": {
         const task = this.boundTask(roomId);
@@ -705,9 +820,8 @@ export class MatrixService {
     const task = this.boundTask(roomId);
     if (!task) return this.reply(roomId, "This room is not bound to a task. Send !use <n|id> first.");
     const messages = this.deps.tasks.messages(task.id);
-    // The open question, as in the web UI: the newest manager question while no user message follows it.
-    const q = [...messages].reverse().find((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
-    if (!q?.choices || messages.some((m) => m.role === "user" && m.seq > q.seq)) return this.reply(roomId, "The manager has no open question.");
+    const q = openQuestion(messages);
+    if (!q?.choices) return this.reply(roomId, "The manager has no open question.");
     if (arg === "") return this.reply(roomId, choicesText(q));
     const choice = matchChoice(q.choices, arg);
     if (!choice) return this.reply(roomId, `No such choice.\n${choicesText(q)}`);

@@ -298,15 +298,24 @@ Status changes (needs input, done, active again) arrive as notices, except those
 an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
 the room to it; without `taskSettings` the bot answers with a hint.
 
+**History.** `!history` posts the newest page of the room's task's chat: user and manager messages (questions with their
+choices) and run events as one-line summaries, without their details or any child-run output. A page holds at most 20
+entries and about 10,000 characters; a message over 1,500 characters is cut, with a note that the web UI has the full
+text. Below the entries comes `Older: !history <seq>`, which shows the page before message `#<seq>`, or `Start of
+history.`; the newest page then names the open question, if any (`Open question #<seq> — !pick <n|choice>`). Pages are
+cut by message number, so a page stays the same as new messages arrive. Timestamps are UTC. `!use` posts the latest
+page right after binding. Reading history never posts to the task or wakes its manager.
+
 | Command | Effect |
 |---|---|
 | `!help` | Command summary |
 | `!tasks` (`!managers`) | Lists non-archived tasks: number, short id, title, status, manager run status, running/total child runs; `*` marks this room's task |
-| `!use <n\|id>` / `!leave` | Bind / unbind this room |
+| `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
 | `!new <title>` | Creates a task with `taskSettings` and binds the room |
 | `!status [n\|id]` | Task status, manager run, integration branch and final PR per repo, child runs by status |
 | `!runs [n\|id]` | Child runs with status and PR links |
 | `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
+| `!history [seq]` | The newest page of this room's task's chat; with `seq`, the page before message `#seq` |
 | `!done`, `!archive`, `!reopen [n\|id]` | Sets the task status |
 | `!stop [n\|id]` | Stops the task's manager run |
 | `!requests [n\|id]` | Open permission requests and intervention gates of the task's live child runs, one line each with the request id and the commands that answer it |
