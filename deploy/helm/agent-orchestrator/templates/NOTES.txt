@@ -27,3 +27,23 @@ Runners (namespace {{ include "orch.runnersNamespace" . }}):
 Model credentials live on each runner's claim ($HOME=/data/home). Log in once per runner, then restart it:
   kubectl exec -it -n {{ include "orch.runnersNamespace" . }} {{ include "orch.fullname" . }}-runner-<name>-0 -- omp auth-broker login <provider>
 {{- end }}
+{{- if .Values.gitea.enabled }}
+{{- $ns := include "orch.giteaNamespace" . }}
+
+Gitea {{ .Values.gitea.image.tag }} (namespace {{ $ns }}):
+{{- if .Values.gitea.ingress.enabled }}
+  Public:     {{ .Values.gitea.server.rootUrl }}
+{{- else }}
+  Public:     none (gitea.ingress.enabled is false)
+{{- end }}
+  In-cluster: http://gitea-http.{{ $ns }}.svc.cluster.local:{{ .Values.gitea.service.http.port }}/ (for the chart's runner pods)
+
+  The Secret {{ .Values.gitea.secrets.existingSecret }} must exist (created out of band; README, Gitea install):
+    kubectl -n {{ $ns }} get secret {{ .Values.gitea.secrets.existingSecret }}
+  Wait for the rollout (DB migrations after an upgrade can take up to 10 minutes):
+    kubectl -n {{ $ns }} rollout status deploy/gitea --timeout=10m
+  First install only: create the admin (registration and the web installer are disabled):
+    kubectl -n {{ $ns }} exec deploy/gitea -- gitea --config /etc/gitea/app.ini \
+      admin user create --admin --username <admin> --email <email> --random-password --must-change-password
+  Uninstalling (or disabling Gitea) keeps the PVC gitea-data and the Secret; delete them by hand to wipe it.
+{{- end }}

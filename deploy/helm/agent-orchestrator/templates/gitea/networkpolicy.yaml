@@ -1,0 +1,33 @@
+{{- if and .Values.gitea.enabled .Values.gitea.networkPolicy.enabled }}
+# Gitea's pod admits the chart's runner pods (host-side git of in-cluster runners) and gitea.networkPolicy.ingressFrom
+# (the ingress controller), on 3000 only. Both namespace and pod labels must match, so sandbox and egress pods in the
+# runners' namespace never reach Gitea. Egress stays open (migrations from other forges).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gitea
+  namespace: {{ include "orch.giteaNamespace" . }}
+  labels:
+    {{- include "orch.giteaLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "orch.giteaSelectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "orch.runnersNamespace" . }}
+          podSelector:
+            matchLabels:
+              {{- include "orch.selectorLabels" (dict "root" $ "component" "runner") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 3000 }
+    {{- with .Values.gitea.networkPolicy.ingressFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: 3000 }
+    {{- end }}
+{{- end }}

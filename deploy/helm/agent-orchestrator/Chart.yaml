@@ -1,7 +1,7 @@
 apiVersion: v2
 name: agent-orchestrator
-description: Agent Orchestrator server and Kubernetes runners (sandboxes run as pods in the runners' namespace)
+description: Agent Orchestrator server, Kubernetes runners (sandboxes run as pods in the runners' namespace) and an optional shared Gitea
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.30.0-0"

@@ -1,0 +1,16 @@
+{{- if .Values.gitea.enabled }}
+# Non-secret GITEA__* settings. Secrets come from gitea.secrets.existingSecret (deployment.yaml), never from here.
+# A change rolls the pod through the checksum/config annotation on the Deployment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gitea-env
+  namespace: {{ include "orch.giteaNamespace" . }}
+  labels:
+    {{- include "orch.giteaLabels" . | nindent 4 }}
+data:
+  {{- include "orch.giteaManagedEnv" . | nindent 2 }}
+  {{- range $k, $v := .Values.gitea.extraSettings }}
+  {{ $k }}: {{ toString $v | quote }}
+  {{- end }}
+{{- end }}

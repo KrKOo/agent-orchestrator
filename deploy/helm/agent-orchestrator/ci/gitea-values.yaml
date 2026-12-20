@@ -1,0 +1,24 @@
+# The optional shared Gitea (README.md, "Gitea (optional)"), behind ingress-nginx with TLS from cert-manager. Works
+# alone or on top of example-values.yaml; both ways are exercised by packages/runner/test/helm-chart.test.ts.
+
+gitea:
+  enabled: true
+  # namespace: ""             # default <release namespace>-gitea; never the runners' namespace
+  server:
+    domain: git.example.com
+    rootUrl: https://git.example.com/
+  secrets:
+    existingSecret: gitea-secrets   # secret_key, internal_token, jwt_secret, lfs_jwt_secret; created out of band
+  extraSettings:
+    GITEA__ui__DEFAULT_THEME: gitea-dark
+  ingress:
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt
+      # Git pushes and LFS uploads arrive as single large request bodies (compose Caddyfile: 2GB).
+      nginx.ingress.kubernetes.io/proxy-body-size: 2g
+    tls:
+      enabled: true
+      secretName: gitea-tls
+  persistence:
+    size: 20Gi

@@ -1,0 +1,22 @@
+{{- if .Values.gitea.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea-data
+  namespace: {{ include "orch.giteaNamespace" . }}
+  labels:
+    {{- include "orch.giteaLabels" . | nindent 4 }}
+  annotations:
+    # Repos, SQLite DB and LFS objects: kept on `helm uninstall` and when gitea.enabled is turned off.
+    helm.sh/resource-policy: keep
+spec:
+  # ReadWriteOnce: one pod only (deployment.yaml).
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.gitea.persistence.storageClass }}
+  # Cannot be changed once the claim exists.
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.gitea.persistence.size | quote }}
+{{- end }}

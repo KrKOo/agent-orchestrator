@@ -117,3 +117,78 @@ runners:
   #     existingSecret: orch-runner-k8s   # or `token: <token>` to have the chart create the Secret
   #     labels: [k8s]
   list: []
+
+# Optional shared Gitea (README.md, "Gitea (optional)"): one replica with SQLite, HTTP only, in its own namespace.
+# Disabled by default; nothing below renders until gitea.enabled is true.
+gitea:
+  enabled: false
+  # Namespace of every Gitea object. Must exist (the chart does not create it) and must differ from the runners'
+  # namespace, whose Role reaches every Secret and pod in it; the release namespace is allowed (README.md).
+  # Empty: <release namespace>-gitea.
+  namespace: ""
+  image:
+    # Prefixed with images.registry like the chart's own images, e.g. registry.example.com/docker.gitea.com/gitea.
+    repository: docker.gitea.com/gitea
+    # Pinned (never empty or latest): Gitea migrates the DB on start and cannot downgrade (README.md, Gitea
+    # upgrades). Keep the -rootless suffix (non-root, read-only root filesystem) and keep the default in sync with
+    # deploy/gitea/compose.yml.
+    tag: 1.24.5-rootless
+    pullPolicy: IfNotPresent
+  server:
+    # Public host of the web UI and HTTPS clones; also the Ingress host and TLS host.
+    domain: git.example.com
+    # External URL, with trailing slash; its host must equal domain (checked at render time).
+    rootUrl: https://git.example.com/
+  secrets:
+    # The only key: secrets come from this Secret, created out of band and never by the chart, in gitea.namespace.
+    # Keys secret_key, internal_token, jwt_secret, lfs_jwt_secret. Without it the pod stays in
+    # CreateContainerConfigError.
+    existingSecret: gitea-secrets
+  # Further non-secret settings as environment, GITEA__<section>__<KEY>: "<value>" (quote the values). They land in
+  # a ConfigMap: settings the chart manages and secret-looking ones (…PASSWD, …PASSWORD, …SECRET, …TOKEN, …_KEY)
+  # are rejected at render time.
+  extraSettings: {}
+  persistence:
+    # Repos, SQLite DB, LFS objects; PVC gitea-data, kept on helm uninstall. Can grow if the StorageClass allows it.
+    size: 10Gi
+    # "" = cluster default StorageClass. Cannot be changed once the claim exists.
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  service:
+    # Service gitea-http, ClusterIP only (not configurable): no LoadBalancer or NodePort. Git runs over HTTP(S);
+    # SSH is disabled.
+    http:
+      # Service port; Gitea itself listens on 3000 in the pod.
+      port: 3000
+      annotations: {}
+  ingress:
+    enabled: true
+    # Empty: ingress.className, then the cluster's default IngressClass.
+    className: ""
+    # E.g. a cert-manager issuer, or the request body size for pushes and LFS uploads
+    # (ingress-nginx: nginx.ingress.kubernetes.io/proxy-body-size: 2g).
+    annotations: {}
+    tls:
+      enabled: true
+      # TLS secret for server.domain in gitea.namespace, created beforehand or issued by cert-manager.
+      secretName: gitea-tls
+  networkPolicy:
+    # Ingress to the Gitea pod on 3000 only from the chart's runner pods and ingressFrom. Egress stays open
+    # (migrations from other forges).
+    enabled: true
+    # Extra peers allowed to reach Gitea on 3000 (the ingress controller).
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+  volumeShell:
+    # Helper pod for cold backup and restore of gitea-data. Render it only with `helm template --show-only
+    # templates/gitea/volume-shell.yaml --set gitea.volumeShell.enabled=true` while Gitea is scaled to 0
+    # (README.md, Gitea backups); never enable it in a release.
+    enabled: false
