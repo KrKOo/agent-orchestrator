@@ -234,7 +234,10 @@ export function renderNetworkPolicies(spec: Pick<CreateSandbox, "runId" | "netwo
   };
   const egressRules: NetworkPolicyManifest["spec"]["egress"] = [
     {
-      to: runnerIps.map((ip) => ({ ipBlock: { cidr: `${ip}/${isIP(ip) === 6 ? 128 : 32}` } })),
+      to: [
+        ...runnerIps.map((ip) => ({ ipBlock: { cidr: `${ip}/${isIP(ip) === 6 ? 128 : 32}` } })),
+        ...(env.k8s.runnerPodLabels ? [{ podSelector: { matchLabels: env.k8s.runnerPodLabels } }] : []),
+      ],
       ports: [tcp(env.ports.mcp), tcp(env.ports.gateway)],
     },
     // Squid resolves allowlisted domains (and a named sandboxHost) itself.

@@ -196,6 +196,8 @@ describe.skipIf(!helm)("helm chart", () => {
       // Sandboxes are pinned to the runner's node: the runner must schedule where they can.
       expect(pod.nodeSelector).toEqual(k8s.nodeSelector);
       expect(pod.tolerations).toEqual(k8s.tolerations);
+      // The egress policy selects the runner pod by these, so they must be the pod's own labels.
+      expect(k8s.runnerPodLabels).toEqual(sts.spec!.template!.metadata!.labels!);
 
       // The provider's own pods, from this config, pass the same profile as the chart's.
       const kubeEnv: KubeEnv = { runnerId: config.runnerId, dataDir: config.dataDir, ports: config.ports, k8s, uid: 1000, gid: 1000 };

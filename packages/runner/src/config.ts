@@ -26,6 +26,12 @@ export interface KubernetesSandboxConfig {
   egressImage: string;
   nodeSelector: Record<string, string>;
   tolerations: Toleration[];
+  /**
+   * Labels of the runner pod, added to the egress policy as a `podSelector` peer next to `sandboxHost`'s ipBlocks:
+   * whether an ipBlock matches pod IPs is up to the CNI (Cilium and GKE Dataplane V2: never). Matches only when the
+   * runner runs in `namespace`. Unset: ipBlocks only.
+   */
+  runnerPodLabels?: Record<string, string>;
 }
 
 export type SandboxConfig = { provider: "docker" } | { provider: "kubernetes"; kubernetes: KubernetesSandboxConfig };
@@ -79,6 +85,11 @@ const RawKubernetes = z.object({
   egressImage: z.string().min(1).default(EGRESS_IMAGE),
   nodeSelector: z.record(z.string(), z.string()).default({}),
   tolerations: z.array(RawToleration).default([]),
+  // Empty would select every pod in the namespace (other runners' MCP and gateway ports included).
+  runnerPodLabels: z
+    .record(z.string(), z.string())
+    .refine((labels) => Object.keys(labels).length > 0, "runnerPodLabels must not be empty: it would select every pod")
+    .optional(),
 });
 export type RawKubernetesConfig = z.infer<typeof RawKubernetes>;
 
@@ -170,6 +181,7 @@ export function resolveKubernetesConfig(raw: RawKubernetesConfig, { env, readNam
     egressImage: raw.egressImage,
     nodeSelector: raw.nodeSelector,
     tolerations: raw.tolerations,
+    ...(raw.runnerPodLabels ? { runnerPodLabels: raw.runnerPodLabels } : {}),
   };
 }
 

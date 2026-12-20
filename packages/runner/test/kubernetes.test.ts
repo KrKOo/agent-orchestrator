@@ -316,6 +316,18 @@ describe("kubernetes network policies", () => {
     ]);
   });
 
+  test("runnerPodLabels add the runner pod as a peer next to its ipBlocks (CNIs whose ipBlocks skip pod IPs)", () => {
+    const runnerPodLabels = { "app.kubernetes.io/component": "runner", "agent-orchestrator/runner": "k8s" };
+    const [, egress] = renderNetworkPolicies(spec({ network: { mode: "gateway_only", allow: [] } }), kubeEnv({ runnerPodLabels }), ["10.1.2.3"]) as [
+      NetworkPolicyManifest,
+      NetworkPolicyManifest,
+    ];
+    expect(egress.spec.egress[0]).toEqual({
+      to: [{ ipBlock: { cidr: "10.1.2.3/32" } }, { podSelector: { matchLabels: runnerPodLabels } }],
+      ports: [{ protocol: "TCP", port: 7802 }, { protocol: "TCP", port: 7804 }],
+    });
+  });
+
   test("allowlist and open add web ports anywhere except link-local", () => {
     const web: NetworkPolicyManifest["spec"]["egress"][number] = {
       to: [

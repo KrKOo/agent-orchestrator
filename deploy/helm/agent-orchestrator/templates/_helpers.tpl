@@ -125,6 +125,10 @@ Top-level fields fall back by key (so `false`/`0` in an entry still win); config
 {{- if $r.sandbox.runtimeClassName -}}
 {{- $_ := set $k8s "runtimeClassName" $r.sandbox.runtimeClassName -}}
 {{- end -}}
+{{- /* Must equal the StatefulSet's pod labels (runner-statefulset.yaml): the egress policy selects the runner by them. */ -}}
+{{- $podLabels := fromYaml (include "orch.selectorLabels" (dict "root" $root "component" "runner")) -}}
+{{- $_ := set $podLabels (include "orch.runnerNameLabel" $root) $r.name -}}
+{{- $_ := set $k8s "runnerPodLabels" $podLabels -}}
 {{- $_ := set $cfg "serverUrl" $serverUrl -}}
 {{- $_ := set $cfg "runnerId" (toString $r.id) -}}
 {{- $_ := set $cfg "labels" ($r.labels | default list) -}}

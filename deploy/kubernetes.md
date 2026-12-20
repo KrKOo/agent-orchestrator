@@ -86,11 +86,16 @@ stay an allowed root, but a workspace that is or contains an owned dir is refuse
 | `imagePullSecrets` | `[]` | Both pods. |
 | `egressImage` | `orch/egress:latest` | |
 | `nodeSelector`, `tolerations` | `{}`, `[]` | Both pods. |
+| `runnerPodLabels` | none (the chart sets the runner pod's labels) | Egress policy peer for the runner pod, next to the ipBlocks; must not be empty. |
 
 `sandboxHost` must be the runner pod's IP or a name that resolves to pod IPs (a headless Service). Loopback,
 unspecified addresses and `localhost` are rejected. It is resolved when a sandbox is created and written into the
 egress policy as `/32` (`/128`) ipBlocks. A ClusterIP Service name
 does not work: policies apply after DNAT, so traffic to the Service IP never matches the pod-IP ipBlock.
+
+Whether an ipBlock matches pod IPs is left to the CNI: Calico matches them, Cilium (by default) and GKE Dataplane V2
+do not. Set `runnerPodLabels` to the runner pod's labels (the chart does) so the egress policy also selects the
+runner pod by label; that peer only matches when the runner pod is in `namespace`.
 
 ## Cluster requirements
 
