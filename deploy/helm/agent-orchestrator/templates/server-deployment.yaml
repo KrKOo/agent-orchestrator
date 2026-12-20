@@ -1,0 +1,105 @@
+{{- $cfg := fromYaml (include "orch.serverConfig" .) }}
+{{- $githubApp := eq (($cfg.github | default dict).kind | default "") "app" }}
+{{- $secret := include "orch.serverSecretName" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "orch.serverName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "server") | nindent 4 }}
+spec:
+  # SQLite on a ReadWriteOnce volume: never two writers, never two attachments, so no surge on upgrade.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "orch.selectorLabels" (dict "root" $ "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "orch.selectorLabels" (dict "root" $ "component" "server") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "orch.serverConfig" . | sha256sum }}
+        {{- if not .Values.server.existingSecret }}
+        # Secrets reach the pod as env vars, read only at start: rotating a chart-managed one must roll the pod.
+        # An existingSecret is outside the chart; restart the Deployment after changing it.
+        checksum/secret: {{ include (print $.Template.BasePath "/server-secret.yaml") . | sha256sum }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- include "orch.podSecurity" . | nindent 8 }}
+      {{- with .Values.images.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: server
+          image: {{ include "orch.image" (dict "root" $ "image" .Values.images.server) }}
+          imagePullPolicy: {{ .Values.images.server.pullPolicy }}
+          args: [serve]
+          env:
+            # `kubectl exec … runner-token create` inherits these, so it reads the same config.
+            - name: ORCH_SERVER_CONFIG
+              value: /etc/orch/orch.server.json
+            # Secrets, all optional: the server's config validation reports whichever its config needs and lacks.
+            {{- range $name, $key := dict "ORCH_SESSION_SECRET" "session-secret" "ORCH_AUTH_PASSWORD" "auth-password" "ORCH_GITHUB_TOKEN" "github-token" "ORCH_GITHUB_CLIENT_SECRET" "github-client-secret" "ORCH_GITHUB_WEBHOOK_SECRET" "github-webhook-secret" "ORCH_MATRIX_ACCESS_TOKEN" "matrix-access-token" }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef: { name: {{ $secret }}, key: {{ $key }}, optional: true }
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 7800
+              protocol: TCP
+          # No unauthenticated health route: probe the socket.
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 20
+            failureThreshold: 6
+          securityContext:
+            {{- include "orch.containerSecurity" . | nindent 12 }}
+          {{- with .Values.server.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/orch/orch.server.json, subPath: orch.server.json, readOnly: true }
+            {{- if $githubApp }}
+            - { name: github-app, mountPath: /etc/orch/secrets, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.server.persistence.existingClaim | default (printf "%s-data" (include "orch.serverName" .)) }}
+        - name: config
+          configMap:
+            name: {{ include "orch.serverName" . }}
+        {{- if $githubApp }}
+        - name: github-app
+          secret:
+            secretName: {{ $secret }}
+            items: [{ key: github-app.pem, path: github-app.pem }]
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

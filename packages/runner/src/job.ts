@@ -1,4 +1,5 @@
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
@@ -54,7 +55,7 @@ import { AcpHarness } from "./acp-session";
 import type { RunnerConfig } from "./config";
 import type { RunnerRpcMethod } from "./connection";
 import type { Gateway } from "./gateway";
-import { commitAll, diffTrees, pushBranch, snapshotStore, snapshotTree, treeExists } from "./git";
+import { commitAll, commitIdentity, diffTrees, PUSH_BUNDLE_FILE, pushBranch, pushBundle, snapshotStore, snapshotTree, treeExists } from "./git";
 import { harnessRoleModels, harnesses } from "./harness/omp";
 import { modelProvider } from "./harness/types";
 import type { Library } from "./library";
@@ -63,18 +64,18 @@ import { ManagerInbox, MANAGER_IDLE_MS, runManagerLoop } from "./manager-loop";
 import { HarnessModelState, sameModels } from "./model-switch";
 import { OmpJsonTranslator } from "./omp-json";
 import { TRUNCATED_MARK } from "./outbox";
+import { hostUrl } from "./sandbox/files";
 import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
-import { isWithinRoot } from "./fs-rpc";
-import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, prepareWorkspace, resolveWorkspacePath } from "./workspace";
+import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, resolveWorkspacePath } from "./workspace";
 
 export interface JobDeps {
   config: RunnerConfig;
   library: Library;
   gateway: Gateway;
   mcp: McpOutputServer;
-  /** DockerSandboxProvider in prod, FakeSandbox in tests. */
+  /** DockerSandboxProvider or KubernetesSandboxProvider in prod, FakeSandbox in tests. */
   sandboxes: SandboxProvider;
   /** Outbox for seq continuation on resume (`seed`); emits go through `emit`. */
   seedOutbox(runId: string, seqFrom: number): void;
@@ -89,7 +90,7 @@ export interface JobDeps {
   /** job.accepted / job.rejected / job.finished */
   send(msg: RunnerMessage): void;
   rpc<T>(method: RunnerRpcMethod, params: unknown): Promise<T>;
-  /** Git origin for PR checkouts; defaults to `GITHUB_GIT_URL` (tests use a local `file://` dir). */
+  /** Git origin for clones, fetches and pushes; defaults to `GITHUB_GIT_URL` (tests use a local `file://` dir). */
   githubGitUrl?: string;
   /** Budget for the agent-naming call; defaults to `NAME_TIMEOUT_MS` (tests shorten it). */
   nameTimeoutMs?: number;
@@ -324,6 +325,139 @@ function rejectWhenAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   return promise;
 }
 
+/** Exit code of `SANDBOX_COMMIT_SCRIPT` when the work tree has nothing to commit. */
+const NOTHING_TO_COMMIT = 3;
+
+/**
+ * `git_commit` inside the sandbox (`$1`/`$2`: author name and email, each optional; the message on stdin). Same
+ * steps as the host's `commitAll`, with hooks off; prints the new HEAD sha last.
+ */
+const SANDBOX_COMMIT_SCRIPT = `set -e
+if [ -n "$1" ]; then export GIT_AUTHOR_NAME="$1" GIT_COMMITTER_NAME="$1"; fi
+if [ -n "$2" ]; then export GIT_AUTHOR_EMAIL="$2" GIT_COMMITTER_EMAIL="$2"; fi
+git -c core.hooksPath=/dev/null add -A
+if git diff --cached --quiet; then exit ${NOTHING_TO_COMMIT}; fi
+git -c core.hooksPath=/dev/null commit --quiet --no-verify -F -
+git rev-parse HEAD`;
+
+/**
+ * Renames the pre-full-ULID branch of a continuing `github_repo` run from inside its sandbox, before any step.
+ * The host cannot do it: the run repo's `.git` is sandbox-writable, so a host `git branch -m` would follow a
+ * planted `commondir` or ref symlink out of the repo (`PreparedWorkspace.branchMigration`).
+ */
+const SANDBOX_BRANCH_MIGRATION_SCRIPT = `set -e
+expected=$1
+target=$2
+current=$(git -c core.hooksPath=/dev/null symbolic-ref --quiet --short HEAD) || {
+  echo "HEAD is not a branch" >&2
+  exit 1
+}
+if [ "$current" != "$expected" ]; then
+  echo "HEAD is on $current, not $expected" >&2
+  exit 1
+fi
+if git -c core.hooksPath=/dev/null show-ref --verify --quiet "refs/heads/$target"; then
+  echo "branch $target already exists" >&2
+  exit 1
+fi
+git -c core.hooksPath=/dev/null branch -m "$expected" "$target"
+`;
+
+async function migrateLegacyBranchInSandbox(
+  sandbox: Sandbox,
+  hostPath: string,
+  migration: { from: string; to: string },
+  abort: AbortSignal,
+): Promise<void> {
+  const proc = sandbox.exec(
+    ["bash", "-c", SANDBOX_BRANCH_MIGRATION_SCRIPT, "orch-branch-migration", migration.from, migration.to],
+    hostPath,
+  );
+  try {
+    const [stdout, stderr, code] = await rejectWhenAborted(
+      Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]),
+      abort,
+    );
+    if (code !== 0) {
+      throw new Error(`git branch migration failed: ${stderr.trim() || stdout.trim() || "exit " + code}`);
+    }
+  } finally {
+    // No-op after a normal exit; on abort it stops the rename.
+    proc.kill();
+  }
+}
+
+/**
+ * Commits everything in the workspace at `hostPath` from inside `sandbox` and returns the new HEAD sha, for repos
+ * whose `.git` host git must not write (`PreparedWorkspace.commitInSandbox`). The sha is whatever the sandbox
+ * reports: it is the agent's repo, and the push sends whatever its HEAD is anyway.
+ */
+async function commitInSandbox(
+  sandbox: Sandbox,
+  hostPath: string,
+  message: string,
+  identity: { name: string; email: string },
+  abort: AbortSignal,
+): Promise<string> {
+  const proc = sandbox.exec(["bash", "-c", SANDBOX_COMMIT_SCRIPT, "orch-commit", identity.name, identity.email], hostPath);
+  try {
+    const stdin = proc.stdin.getWriter();
+    await stdin.write(new TextEncoder().encode(message));
+    await stdin.close();
+    const [stdout, stderr, code] = await rejectWhenAborted(
+      Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]),
+      abort,
+    );
+    if (code === NOTHING_TO_COMMIT) throw new Error("No changes to commit");
+    if (code !== 0) throw new Error(`git commit failed: ${stderr.trim() || `exit ${code}`}`);
+    const sha = stdout.trim().split("\n").at(-1) ?? "";
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) throw new Error(`git commit printed no commit sha: ${sha.slice(0, 100)}`);
+    return sha;
+  } finally {
+    // No-op after a normal exit; on abort it stops the commit.
+    proc.kill();
+  }
+}
+/**
+ * Exports HEAD's history from inside the sandbox as a bundle and streams it to `bundleFile`, which the host
+ * creates exclusively in the host-only run dir. The sandbox legitimately reads its own git dir; the host treats
+ * the bytes as opaque, so a `commondir`, symlinked `refs`/`objects` or `HEAD` planted there cannot redirect the
+ * host's push to another repository's objects (`PreparedWorkspace.pushInSandbox`).
+ */
+async function bundleInSandbox(sandbox: Sandbox, hostPath: string, bundleFile: string, abort: AbortSignal): Promise<void> {
+  await rm(bundleFile, { force: true });
+  const out = await open(
+    bundleFile,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  let proc: SandboxProcess | undefined;
+  try {
+    const running = sandbox.exec(
+      ["bash", "-c", "git -c core.hooksPath=/dev/null bundle create - HEAD", "orch-push-bundle"],
+      hostPath,
+    );
+    proc = running;
+    const stderr = new Response(running.stderr).text();
+    const writeStdout = async () => {
+      for await (const chunk of running.stdout) {
+        let written = 0;
+        while (written < chunk.byteLength) {
+          const { bytesWritten } = await out.write(chunk.subarray(written));
+          if (bytesWritten <= 0) throw new Error("short write exporting git bundle");
+          written += bytesWritten;
+        }
+      }
+    };
+    const [, err, code] = await rejectWhenAborted(Promise.all([writeStdout(), stderr, running.exited]), abort);
+    if (code !== 0) throw new Error(`git bundle failed: ${err.trim() || `exit ${code}`}`);
+  } finally {
+    await out.close();
+    // No-op after a normal exit; on abort or a failed sandbox exec it stops the export.
+    proc?.kill();
+  }
+}
+
 /** Elicitation content values ACP accepts; anything else is dropped. */
 function elicitationContent(content: Record<string, unknown> | undefined): Record<string, acp.ElicitationContentValue> | undefined {
   if (!content) return undefined;
@@ -344,6 +478,7 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
   if (run.trust === "untrusted") {
     if (!deps.config.acceptUntrusted) return "Runner does not accept untrusted runs";
     if (def.workspace.kind === "local_path") return "Untrusted runs cannot mount local paths";
+    if (def.workspace.kind === "github_repo") return "Untrusted runs cannot use a github_repo workspace";
     // Defense in depth: `validateFlow` already rejects action steps in PR flows, and an untrusted
     // run needs a `github_pull_request` input, but the runner must not depend on that staying true.
     // Shell steps are allowed: they run in the same sandbox the agent already executes code in.
@@ -370,19 +505,24 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
     }
   }
   // Task child-run overrides widen what the run can push and where it starts: gate them to owner
-  // `local_path` runs (branch fields to worktrees), and force-pushing (which discards remote history) to the
-  // orchestrator's own branches.
+  // `local_path` runs (branch fields to worktrees) and `github_repo` runs (whose run repo they act on), and
+  // force-pushing (which discards remote history) to the orchestrator's own branches.
   if (run.overrides) {
     if (run.trust !== "owner") return "Overrides require an owner run";
-    if (def.workspace.kind !== "local_path") return "Overrides require a local_path workspace";
-    if (hasBranchOverrides(run.overrides) && def.workspace.isolation !== "worktree") return "Overrides require a worktree workspace";
+    if (def.workspace.kind === "github_repo") {
+      if (run.overrides.workspaceRoot !== undefined) return "workspaceRoot requires a local_path workspace";
+    } else if (def.workspace.kind !== "local_path") {
+      return "Overrides require a local_path or github_repo workspace";
+    } else if (hasBranchOverrides(run.overrides) && def.workspace.isolation !== "worktree") {
+      return "Overrides require a worktree workspace";
+    }
     if (run.overrides.forcePush && (!run.overrides.pushBranch || !run.overrides.pushBranch.startsWith(ORCH_BRANCH_PREFIX))) {
       return "forcePush requires an orch/* pushBranch";
     }
   }
   try {
     if (def.workspace.kind === "local_path") {
-      await resolveWorkspacePath(def.workspace.path, deps.config.allowedRoots, run.overrides?.workspaceRoot);
+      await resolveWorkspacePath(def.workspace.path, deps.config, run.overrides?.workspaceRoot);
     }
     const lookupAll = () => {
       for (const step of def.steps) {
@@ -1003,21 +1143,15 @@ export async function runJob(
 
   /**
    * The run's start snapshot: a fresh run records the workspace now. A retry reads the first attempt's, so
-   * `since: "start"` keeps meaning the run's start, except a retry from step 0 of a worktree run: `prepareWorkspace`
-   * resets the worktree to its base, so the run starts over. A `direct` workspace is never reset, so even a retry from
-   * step 0 still holds the first attempt's edits, which the start must not absorb.
+   * `since: "start"` keeps meaning the run's start, except a retry from step 0 of a worktree or `github_repo` run:
+   * `prepareWorkspace` resets the worktree to its base (recreates the run repo), so the run starts over. A `direct`
+   * workspace is never reset, so even a retry from step 0 still holds the first attempt's edits, which the start
+   * must not absorb.
    */
   const takeStartSnapshot = async (): Promise<string> => {
     const ws = workspace!;
-    // The store, the diffs and `snapshot-start` live in the run dir: a workspace holding it would snapshot them as its
-    // own files, so no two snapshots would ever match (`changed` stuck at true) and the store would grow every pass.
-    if (isWithinRoot(await realpath(runDir), await realpath(ws.hostPath))) {
-      throw new Error(
-        `git_snapshot cannot snapshot ${ws.hostPath}: it contains this run's directory ${runDir}; use a workspace outside the runner's data dir (${deps.config.dataDir})`,
-      );
-    }
     const file = join(runDir, SNAPSHOT_START_FILE);
-    const startsOver = fromStepIdx === 0 && def.workspace.kind === "local_path" && def.workspace.isolation === "worktree";
+    const startsOver = fromStepIdx === 0 && (def.workspace.kind === "github_repo" || (def.workspace.kind === "local_path" && def.workspace.isolation === "worktree"));
     if (resume && !startsOver) {
       const saved = (await readFile(file, "utf8").catch(() => "")).trim();
       if (saved && (await treeExists(snapshots, saved, signal))) return saved;
@@ -1079,6 +1213,10 @@ export async function runJob(
     if (step.kind === "git_commit") {
       const message = plainText(resolveFromRef(step.messageFrom, ctx));
       if (!message) throw new Error(`Commit message from step ${step.messageFrom} is empty`);
+      if (ws.commitInSandbox) {
+        const identity = await commitIdentity(deps.config.git);
+        return { status: "succeeded", output: await commitInSandbox(sandbox!, ws.hostPath, `${message}\n`, identity, abort) };
+      }
       const file = join(runDir, "commit-msg");
       await writeFile(file, `${message}\n`);
       return { status: "succeeded", output: await commitAll(ws.hostPath, file, deps.config.git, abort) };
@@ -1093,8 +1231,27 @@ export async function runJob(
       // overwrite remote work this run has not seen (lease against the push target as this run found it, kept
       // host-only in the run dir, or an empty expected value when it recorded none = the branch must not exist).
       const target = run.overrides?.pushBranch ?? ws.branch;
-      const lease = run.overrides?.forcePush ? await forcePushLease(runDir) : undefined;
-      await pushBranch(ws.hostPath, ws.repo, target, token, abort, lease);
+      const baseUrl = deps.githubGitUrl ?? GITHUB_GIT_URL;
+      if (ws.pushInSandbox) {
+        // The run repo's git dir is sandbox-writable: export a bundle from inside, then let host git read only
+        // that bundle in a host-owned quarantine repo. A normal run-branch push leases against the commit this
+        // run last pushed (host-only record), so a retry from step 0 replaces its own recreated branch but no
+        // one else's work; the first push requires the branch not to exist. An overridden push target keeps the
+        // normal fast-forward-only push unless `forcePush` explicitly asks for a lease.
+        const ownBranch = target === ws.branch;
+        const lease = run.overrides?.forcePush
+          ? await forcePushLease(runDir)
+          : ownBranch
+            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, token, abort)
+            : undefined;
+        const bundleFile = join(runDir, PUSH_BUNDLE_FILE);
+        await bundleInSandbox(sandbox!, ws.hostPath, bundleFile, abort);
+        const sha = await pushBundle(runDir, bundleFile, ws.repo, target, token, abort, lease, baseUrl);
+        if (ownBranch && !run.overrides?.forcePush) await recordPushedBranch(runDir, target, sha);
+      } else {
+        const lease = run.overrides?.forcePush ? await forcePushLease(runDir) : undefined;
+        await pushBranch(ws.hostPath, ws.repo, target, token, abort, lease, baseUrl, ws.gitEnv);
+      }
       pushed = true;
       return { status: "succeeded", output: target };
     }
@@ -1247,7 +1404,7 @@ export async function runJob(
         deps.gateway.listGatewayModels(modelFallback),
       ]);
       // A copy: switches append the models they wrote (`keepRoutable`).
-      gatewayModels = { url: `http://host.docker.internal:${deps.config.ports.gateway}`, providers, models: [...gwModels] };
+      gatewayModels = { url: hostUrl(deps.sandboxes.sandboxHost, deps.config.ports.gateway), providers, models: [...gwModels] };
       const skillMounts: Mount[] = [];
       for (const step of def.steps) {
         if (step.kind !== "skill") continue;
@@ -1268,7 +1425,12 @@ export async function runJob(
         network: def.sandbox.network,
         cpus: def.sandbox.cpus,
         memoryMb: def.sandbox.memoryMb,
+        log: (text) => emit({ type: "sandbox.log", payload: { stream: "stderr", text: `${text}\n` } }),
       });
+      if (workspace.branchMigration) {
+        await migrateLegacyBranchInSandbox(sandbox, workspace.hostPath, workspace.branchMigration, signal);
+        workspace.branchMigration = undefined;
+      }
       models.state.filesWritten(initialModels);
       keepRoutable(initialModels);
       checkCancelled();

@@ -11,6 +11,7 @@ import {
 } from "@orch/protocol";
 import { z } from "zod";
 import type { RunnerConfig } from "./config";
+import { hostUrl } from "./sandbox/files";
 
 export interface McpOutputServer {
   /** `getSpec` returns the active agent step's structured-output spec; it is evaluated per MCP request so the tool schema follows the step. */
@@ -110,8 +111,11 @@ function secretMatches(header: string | null, secret: string): boolean {
   return got.length === expected.length && timingSafeEqual(got, expected);
 }
 
-/** Per-run MCP endpoint `/mcp/<runId>` (stateless Streamable HTTP), reachable from sandboxes via the egress proxy. */
-export async function startMcpServer(cfg: RunnerConfig): Promise<McpOutputServer> {
+/**
+ * Per-run MCP endpoint `/mcp/<runId>` (stateless Streamable HTTP), reachable from sandboxes via the egress proxy at
+ * `sandboxHost` (`SandboxProvider.sandboxHost`).
+ */
+export async function startMcpServer(cfg: RunnerConfig, sandboxHost: string): Promise<McpOutputServer> {
   const runs = new Map<string, { secret: string; sink: McpRunSink; getSpec?: () => StructuredOutput | undefined }>();
   const fetch = async (req: Request): Promise<Response> => {
     const m = /^\/mcp\/([^/]+)$/.exec(new URL(req.url).pathname);
@@ -144,7 +148,7 @@ export async function startMcpServer(cfg: RunnerConfig): Promise<McpOutputServer
     registerRun(runId, sink, getSpec) {
       const secret = randomBytes(32).toString("base64url");
       runs.set(runId, { secret, sink, ...(getSpec ? { getSpec } : {}) });
-      return { url: `http://host.docker.internal:${cfg.ports.mcp}/mcp/${runId}`, secret };
+      return { url: `${hostUrl(sandboxHost, cfg.ports.mcp)}/mcp/${runId}`, secret };
     },
     unregisterRun(runId) {
       runs.delete(runId);

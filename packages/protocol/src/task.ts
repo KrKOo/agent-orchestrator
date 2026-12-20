@@ -3,6 +3,7 @@
 // goes through the scoped manager tools below (MCP in the sandbox → `manager.tool` RPC → server).
 import { z } from "zod";
 import {
+  BranchName,
   HarnessModels,
   harnessModelErrors,
   INTERVENTION_MESSAGE_ISSUE,
@@ -22,22 +23,6 @@ export type TaskStatus = z.infer<typeof TaskStatus>;
 export const TASK_TITLE_MAX = 200;
 /** Max length of one chat message the user posts. */
 export const TASK_MESSAGE_MAX = 20_000;
-
-/**
- * A plain git branch name we are willing to put into git argv and refspecs: no `..`, `//`, leading `-`/`/`,
- * trailing `/` or `.lock`, and only `[A-Za-z0-9._/-]`.
- */
-export function isSafeBranch(name: string): boolean {
-  return (
-    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) &&
-    !name.includes("..") &&
-    !name.includes("//") &&
-    !name.endsWith("/") &&
-    !name.endsWith(".lock") &&
-    name.length <= 200
-  );
-}
-export const BranchName = z.string().refine(isSafeBranch, "invalid branch name");
 
 /** Prefix of every branch the orchestrator owns; the only branches it merges from or force-pushes. */
 export const ORCH_BRANCH_PREFIX = "orch/";
@@ -133,7 +118,8 @@ export type ManagerContext = z.infer<typeof ManagerContext>;
 
 /**
  * Per-run workspace and push overrides the server sets on task child runs; flow definitions stay unchanged.
- * Only valid for owner runs with a `local_path` workspace; the branch fields need worktree isolation. Remote
+ * Only valid for owner runs with a `local_path` workspace (the branch fields need worktree isolation) or a
+ * `github_repo` workspace, whose run repo they act on (`workspaceRoot` is `local_path` only). Remote
  * branches are fetched on the host (never in the sandbox) into `refs/orch/remote/<branch>`, so the user's
  * remote-tracking refs are untouched.
  */

@@ -2,6 +2,7 @@ import type { ModelEntry } from "@orch/protocol";
 import type { Subprocess } from "bun";
 import { z } from "zod";
 import type { RunnerConfig } from "./config";
+import { hostPort, hostUrl } from "./sandbox/files";
 
 export interface Gateway {
   /** Gateway bearer token: the only secret handed to sandboxes. */
@@ -23,6 +24,29 @@ const STABLE_UPTIME_MS = 30_000;
 const PROVIDER_CACHE_MS = 15 * 60_000;
 
 export class PortInUseError extends Error {}
+
+/**
+ * The environment for every omp process the runner starts on its host: the runner's own, minus the server credential
+ * (`ORCH_RUNNER_TOKEN`, which omp never needs) and any inherited broker URL (set per process where needed).
+ */
+function ompEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.OMP_AUTH_BROKER_URL;
+  delete env.ORCH_RUNNER_TOKEN;
+  return env;
+}
+
+/** The installed omp's version (`omp/1.2.3` → `1.2.3`); "unknown" when omp is missing or fails. */
+export async function ompVersion(): Promise<string> {
+  try {
+    const proc = Bun.spawn([OMP, "--version"], { env: ompEnv(), stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (code === 0) return stdout.trim().replace(/^omp\//, "");
+  } catch {
+    // omp missing: startGateway reports it
+  }
+  return "unknown";
+}
 
 /** True when nothing accepts connections on `host:port` and it can be bound right now. */
 async function portFree(host: string, port: number): Promise<boolean> {
@@ -170,36 +194,38 @@ function modelsFrom(body: unknown): ModelEntry[] | null {
 }
 
 /**
- * Starts `omp auth-broker serve` and `omp auth-gateway serve` on `hostBind`, waits for both to be healthy,
- * and reads the gateway bearer token. Throws `PortInUseError` when a configured port is taken.
+ * Starts `omp auth-broker serve` and `omp auth-gateway serve`, waits for both to be healthy, and reads the gateway
+ * bearer token. The gateway binds `hostBind`. The broker does too for docker; for kubernetes, where `hostBind` is
+ * pod-wide (0.0.0.0 or the pod IP), it stays on loopback: only the gateway in this pod talks to it.
+ * Throws `PortInUseError` when a configured port is taken.
  */
 export async function startGateway(cfg: RunnerConfig): Promise<Gateway> {
   const host = cfg.hostBind;
+  const brokerHost = cfg.sandbox.provider === "kubernetes" ? "127.0.0.1" : host;
   const { broker: brokerPort, gateway: gatewayPort } = cfg.ports;
-  for (const [key, port, label] of [
-    ["broker", brokerPort, "auth-broker"],
-    ["gateway", gatewayPort, "auth-gateway"],
+  for (const [key, bind, port, label] of [
+    ["broker", brokerHost, brokerPort, "auth-broker"],
+    ["gateway", host, gatewayPort, "auth-gateway"],
   ] as const) {
-    if (!(await portFree(host, port))) {
+    if (!(await portFree(bind, port))) {
       throw new PortInUseError(`Port ${port} in use (${label}); set ports.${key} in runner.json`);
     }
   }
 
-  const brokerUrl = `http://${host}:${brokerPort}`;
-  const gatewayUrl = `http://${host}:${gatewayPort}`;
-  const baseEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseEnv.OMP_AUTH_BROKER_URL;
+  const brokerUrl = hostUrl(brokerHost, brokerPort);
+  const gatewayUrl = hostUrl(host, gatewayPort);
+  const baseEnv = ompEnv();
   const gatewayEnv = { ...baseEnv, OMP_AUTH_BROKER_URL: brokerUrl };
 
   const broker = new Supervised(
     "auth-broker",
-    [OMP, "auth-broker", "serve", `--bind=${host}:${brokerPort}`],
+    [OMP, "auth-broker", "serve", `--bind=${hostPort(brokerHost, brokerPort)}`],
     baseEnv,
     `${brokerUrl}/v1/healthz`,
   );
   const gateway = new Supervised(
     "auth-gateway",
-    [OMP, "auth-gateway", "serve", `--bind=${host}:${gatewayPort}`],
+    [OMP, "auth-gateway", "serve", `--bind=${hostPort(host, gatewayPort)}`],
     gatewayEnv,
     `${gatewayUrl}/healthz`,
   );

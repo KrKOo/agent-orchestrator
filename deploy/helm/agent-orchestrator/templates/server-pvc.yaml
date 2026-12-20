@@ -1,0 +1,20 @@
+{{- if not .Values.server.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "orch.serverName" . }}-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "orch.labels" (dict "root" $ "component" "server") | nindent 4 }}
+  annotations:
+    # The SQLite database: kept on `helm uninstall`.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ .Values.server.persistence.accessMode }}]
+  {{- with .Values.server.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.server.persistence.size }}
+{{- end }}

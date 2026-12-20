@@ -25,7 +25,7 @@ bun packages/server/src/main.ts runner-token create --name laptop   # prints run
 { "runnerId": "<from CLI>", "token": "<from CLI>", "allowedRoots": ["/Users/me/Documents"] }
 ```
 
-Other runner fields (defaults): `serverUrl` (`ws://127.0.0.1:7800/runner/ws`), `labels`, `maxConcurrentJobs` (2), `acceptUntrusted` (false), `dataDir` (`~/.agent-orchestrator/runner`), `skillDirs`, `commandDirs` (`~/.omp/agent/*`, `~/.claude/*`), `ports` (`mcp` 7802, `broker` 7803, `gateway` 7804), `hostBind` (`127.0.0.1`; docker bridge IP on Linux), `dockerRuntime` (e.g. `runsc`), `git.authorName/authorEmail`.
+Other runner fields (defaults): `serverUrl` (`ws://127.0.0.1:7800/runner/ws`), `labels`, `maxConcurrentJobs` (2), `acceptUntrusted` (false), `dataDir` (`~/.agent-orchestrator/runner`), `skillDirs`, `commandDirs` (`~/.omp/agent/*`, `~/.claude/*`), `ports` (`mcp` 7802, `broker` 7803, `gateway` 7804), `hostBind` (`127.0.0.1`; docker bridge IP on Linux), `dockerRuntime` (e.g. `runsc`), `git.authorName/authorEmail`, `sandbox` (`{provider: "docker"}`; `{provider: "kubernetes", kubernetes: {…}}` for a runner inside a cluster, see [`deploy/kubernetes.md`](deploy/kubernetes.md)).
 
 ```sh
 bun run dev     # server :7800 (serves packages/web/dist), runner, vite :5173
@@ -41,6 +41,9 @@ Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev`
   (`orch-home-<runId>`, removed with the sandbox and by the runner's startup cleanup); `/tmp` is tmpfs.
   `.git/hooks` and `.git/config` are mounted read-only over the repo.
 - Model access goes through the host `omp auth-gateway`; the gateway bearer is the only secret in the sandbox.
+- Kubernetes runners map the same design onto pods: per-run NetworkPolicies instead of the `--internal` network, a
+  squid egress pod, a sandbox pod under the restricted pod security profile, mounts only from the runner's data PVC.
+  Isolation needs a NetworkPolicy-enforcing CNI; see [`deploy/kubernetes.md`](deploy/kubernetes.md).
 - Flow models are picked from the gateway's model list (`/api/catalog`, advertised by online runners) in the
   flow editor; `harness.modelRoles` maps extra omp roles (`slow`, `plan`, `task`, …) to models, with `smol`
   (`smolModel`) and unset roles falling back to `model`.

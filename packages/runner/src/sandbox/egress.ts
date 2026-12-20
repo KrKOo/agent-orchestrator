@@ -1,13 +1,19 @@
+import { isIP } from "node:net";
 import { DOMAIN_RE, type NetworkPolicy } from "@orch/protocol";
 
-/** Squid config for a run's egress proxy: the only route out of the sandbox's internal network. */
-export function renderSquidConf(policy: NetworkPolicy, ports: { mcp: number; gateway: number }): string {
+/**
+ * Squid config for a run's egress proxy: the only route out of the sandbox's network. `host` is where the runner's
+ * MCP and gateway ports are reached (`SandboxProvider.sandboxHost`): an IP literal or a DNS name.
+ */
+export function renderSquidConf(policy: NetworkPolicy, ports: { mcp: number; gateway: number }, host: string): string {
   for (const domain of policy.allow) {
     if (!DOMAIN_RE.test(domain)) throw new Error(`Invalid allow entry: ${domain}`);
   }
+  // The host lands in an acl line: anything but an IP or a host name could inject squid directives.
+  if (!isIP(host) && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(host)) throw new Error(`Invalid orchestrator host: ${host}`);
   const lines = [
     "http_port 3128",
-    "acl orch_host dstdomain host.docker.internal",
+    isIP(host) ? `acl orch_host dst ${host}` : `acl orch_host dstdomain ${host}`,
     `acl orch_host_ports port ${ports.mcp} ${ports.gateway}`,
     "acl web_ports port 80 443",
     "acl CONNECT method CONNECT",

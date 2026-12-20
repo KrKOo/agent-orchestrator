@@ -117,6 +117,24 @@ export interface GitHubIssueInput {
   body: string;
 }
 
+export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/**
+ * A plain git branch name we are willing to put into git argv and refspecs: no `..`, `//`, leading `-`/`/`,
+ * trailing `/` or `.lock`, and only `[A-Za-z0-9._/-]`.
+ */
+export function isSafeBranch(name: string): boolean {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) &&
+    !name.includes("..") &&
+    !name.includes("//") &&
+    !name.endsWith("/") &&
+    !name.endsWith(".lock") &&
+    name.length <= 200
+  );
+}
+export const BranchName = z.string().refine(isSafeBranch, "invalid branch name");
+
 export const LocalPathWorkspace = z.object({
   kind: z.literal("local_path"),
   path: z.string().refine((p) => p.startsWith("/"), "workspace.path must be absolute"),
@@ -132,8 +150,39 @@ export type LocalPathWorkspace = z.infer<typeof LocalPathWorkspace>;
  */
 export const GitHubCheckoutWorkspace = z.object({ kind: z.literal("github_checkout") });
 
-export const WorkspaceSpec = z.discriminatedUnion("kind", [LocalPathWorkspace, GitHubCheckoutWorkspace]);
+/** `owner/name` that is safe as two path segments (the runner's repo cache dir): no `.` or `..` segment. */
+export const GitHubRepoName = z
+  .string()
+  .regex(REPO_RE, 'repo must be "owner/name"')
+  .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository");
+
+/**
+ * A GitHub repository the runner clones into its own data dir (a shared, read-only object cache plus one
+ * independent repo per run); results leave only via `git_push` / `github_pr`. Owner runs only.
+ */
+export const GitHubRepoWorkspace = z.object({
+  kind: z.literal("github_repo"),
+  repo: GitHubRepoName,
+  /** Branch the run starts from; default: the repository's default branch, resolved by the runner. */
+  baseRef: BranchName.optional(),
+  /** `ro`: the run repo is mounted read-only with a detached HEAD. */
+  access: z.enum(["rw", "ro"]).default("rw"),
+});
+export type GitHubRepoWorkspace = z.infer<typeof GitHubRepoWorkspace>;
+
+export const WorkspaceSpec = z.discriminatedUnion("kind", [LocalPathWorkspace, GitHubCheckoutWorkspace, GitHubRepoWorkspace]);
 export type WorkspaceSpec = z.infer<typeof WorkspaceSpec>;
+
+/** Workspaces whose files live on one runner across attempts: a continuing retry must go back to that runner. */
+export function workspaceHeldByRunner(ws: WorkspaceSpec): boolean {
+  return ws.kind === "local_path" || ws.kind === "github_repo";
+}
+
+/** Workspaces the runner can commit in and push from: their own branch, writable. */
+export function isWritableWorktree(ws: WorkspaceSpec): boolean {
+  if (ws.kind === "local_path") return ws.isolation === "worktree" && ws.access === "rw";
+  return ws.kind === "github_repo" && ws.access === "rw";
+}
 
 export const NetworkPolicy = z.object({
   mode: z.enum(["gateway_only", "allowlist", "open"]).default("gateway_only"),
@@ -165,6 +214,10 @@ export const NETWORK_PRESETS: Record<string, { label: string; domains: string[] 
 };
 
 export const SandboxSpec = z.object({
+  /**
+   * "docker" means "container sandbox": docker and kubernetes runners both accept it. Choose the runner
+   * (and with it the backend) through `runnerLabels`.
+   */
   provider: z.literal("docker").default("docker"),
   image: z.string().min(1).default("orch/sandbox-omp:latest"),
   network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }),
@@ -216,7 +269,6 @@ export const MODEL_ROLE_LABELS: Record<string, string> = {
   advisor: "Advisor · passive review",
 };
 
-export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const PR_EVENTS = ["opened", "synchronize", "reopened", "ready_for_review"] as const;
 export type PrEvent = (typeof PR_EVENTS)[number];
 
@@ -1023,15 +1075,15 @@ function checkFlow(flow: FlowDefinition, rawSteps: unknown): string[] {
 
     if (isActionStep(step)) {
       if (prFlow) errors.push(`${where}: flows with a pull request input cannot contain ${step.kind} steps`);
-      else if (flow.workspace.kind !== "local_path" || flow.workspace.isolation !== "worktree" || flow.workspace.access !== "rw") {
-        errors.push(`${where}: ${step.kind} requires workspace isolation "worktree" with access "rw"`);
+      else if (!isWritableWorktree(flow.workspace)) {
+        errors.push(`${where}: ${step.kind} requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"`);
       }
     }
     // Not an action step: it writes nothing to the workspace, its repo or a remote.
     if (step.kind === "git_snapshot") {
       if (prFlow) errors.push(`${where}: flows with a pull request input cannot contain git_snapshot steps`);
-      else if (flow.workspace.kind !== "local_path" || flow.workspace.access !== "rw") {
-        errors.push(`${where}: git_snapshot requires a local_path workspace with access "rw"`);
+      else if ((flow.workspace.kind !== "local_path" && flow.workspace.kind !== "github_repo") || flow.workspace.access !== "rw") {
+        errors.push(`${where}: git_snapshot requires a local_path or github_repo workspace with access "rw"`);
       }
     }
     if (step.kind === "github_comment") {
@@ -1104,22 +1156,23 @@ export interface BindableField {
 }
 
 /** Flow-level fields an input can set, by dotted path. `harness.modelRoles.<role>` is bindable too (`MODEL_ROLE_FIELD`). */
-export const FLOW_BINDABLE_FIELDS: Record<string, BindableField & { localPathOnly?: true }> = {
-  "workspace.path": { label: "Workspace path", kind: "string", types: ["path", "select", "text"], localPathOnly: true },
-  "workspace.baseRef": { label: "Base ref", kind: "string", types: ["text", "select"], localPathOnly: true },
+export const FLOW_BINDABLE_FIELDS: Record<string, BindableField & { workspaceKinds?: readonly WorkspaceSpec["kind"][] }> = {
+  "workspace.path": { label: "Workspace path", kind: "string", types: ["path", "select", "text"], workspaceKinds: ["local_path"] },
+  "workspace.repo": { label: "Repository", kind: "string", types: ["text", "select"], workspaceKinds: ["github_repo"] },
+  "workspace.baseRef": { label: "Base ref", kind: "string", types: ["text", "select"], workspaceKinds: ["local_path", "github_repo"] },
   "workspace.isolation": {
     label: "Isolation",
     kind: "string",
     types: ["select"],
     options: LocalPathWorkspace.shape.isolation.unwrap().options,
-    localPathOnly: true,
+    workspaceKinds: ["local_path"],
   },
   "workspace.access": {
     label: "Access",
     kind: "string",
     types: ["select"],
     options: LocalPathWorkspace.shape.access.unwrap().options,
-    localPathOnly: true,
+    workspaceKinds: ["local_path", "github_repo"],
   },
   "sandbox.image": { label: "Sandbox image", kind: "string", types: ["text", "select"] },
   "sandbox.cpus": { label: "CPUs", kind: "number", types: ["number", "select"] },
@@ -1201,7 +1254,9 @@ export function flowBindableField(def: Pick<FlowDefinition, "workspace">, path: 
   }
   if (!Object.hasOwn(FLOW_BINDABLE_FIELDS, path)) return { ok: false, error: "not a field inputs can set" };
   const field = FLOW_BINDABLE_FIELDS[path]!;
-  if (field.localPathOnly && def.workspace.kind !== "local_path") return { ok: false, error: `only local_path workspaces have this field` };
+  if (field.workspaceKinds && !field.workspaceKinds.includes(def.workspace.kind)) {
+    return { ok: false, error: `only ${field.workspaceKinds.join(" and ")} workspaces have this field` };
+  }
   return { ok: true, field };
 }
 

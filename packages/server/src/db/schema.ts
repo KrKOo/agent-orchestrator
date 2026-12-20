@@ -53,8 +53,9 @@ export const runs = sqliteTable(
     /** The run asked its runner's model for a name; `name` stays null until the `run.name` event. */
     autoName: integer("auto_name", { mode: "boolean" }).notNull().default(false),
     /**
-     * Set while a retried run resuming a `local_path` workspace past step 1 is non-terminal: the runner
-     * that ran the previous attempt (it holds the worktree); only it may take the run (cleared on terminal).
+     * Set while a retried run resuming a runner-held workspace (`local_path`, `github_repo`) past step 1 is
+     * non-terminal: the runner that ran the previous attempt (it holds the worktree or run repo); only it may take the
+     * run (cleared on terminal).
      */
     resumeRunnerId: text("resume_runner_id"),
     /** Host workspace (path/branch/repo) reported by the runner once the run starts. */

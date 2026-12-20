@@ -13,8 +13,9 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 8: typed inputs (select/model/path/number/boolean) and bindings.
  * 9: tasks: manager runs (`AssignedRun.manager`, `manager.inbox`, `manager.tool` RPC, `manager.*` events),
  *    per-run `overrides`, `maxManagers` capability.
+ * 10: `github_repo` workspaces (an older runner cannot parse a `job.assign` carrying one).
  */
-export const WIRE_PROTOCOL = 9;
+export const WIRE_PROTOCOL = 10;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
@@ -22,6 +23,13 @@ export type CatalogEntry = z.infer<typeof CatalogEntry>;
 /** One routable model advertised by a runner's gateway (`provider/model` id plus display name). */
 export const ModelEntry = z.object({ id: z.string(), name: z.string() });
 export type ModelEntry = z.infer<typeof ModelEntry>;
+
+/**
+ * Sandbox backends a runner can host runs in (advertised in hello). Runs do not pick one: a flow's
+ * `sandbox.provider` is always "docker" (container sandbox), and placement goes through `runnerLabels`.
+ */
+export const SandboxProviderId = z.enum(["docker", "kubernetes"]);
+export type SandboxProviderId = z.infer<typeof SandboxProviderId>;
 
 export const RunnerCapabilities = z.object({
   labels: z.array(z.string()),
@@ -36,7 +44,7 @@ export const RunnerCapabilities = z.object({
   harnesses: z.array(z.object({ id: z.string(), version: z.string() })),
   /** Optional on the wire (defaults empty) so pre-model runners still parse; runners advertise it in hello. */
   models: z.array(ModelEntry).default([]),
-  sandboxProviders: z.array(z.literal("docker")),
+  sandboxProviders: z.array(SandboxProviderId),
   acceptUntrusted: z.boolean(),
   skills: z.array(CatalogEntry),
   commands: z.array(CatalogEntry),

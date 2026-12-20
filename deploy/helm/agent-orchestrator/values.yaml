@@ -1,0 +1,119 @@
+# Agent Orchestrator: one server (web UI + API + SQLite) and any number of Kubernetes runners.
+# See README.md for the install order (server first, then runner tokens, then runners).
+
+images:
+  # Prefixed to every repository below and to the egress image, e.g. "registry.example.com/".
+  registry: ""
+  # Image pull secret names for the chart's pods; also passed to every sandbox and egress pod.
+  pullSecrets: []
+  server: { repository: orch/server, tag: latest, pullPolicy: IfNotPresent }
+  runner: { repository: orch/runner, tag: latest, pullPolicy: IfNotPresent }
+  # Squid egress proxy started per run by the runner (sandbox.kubernetes.egressImage).
+  egress: { repository: orch/egress, tag: latest }
+
+# uid/gid of the server and runner containers (and so of every sandbox, which runs as the runner's uid/gid).
+# Must match the numeric USER of deploy/runner.Dockerfile and the `bun` user of deploy/server.Dockerfile.
+podSecurity:
+  runAsUser: 1000
+  runAsGroup: 1000
+
+server:
+  # Browser-facing origin (scheme, host, port). Browser WebSockets with another Origin are closed with 4403.
+  # Empty: https://<ingress.host> (http:// without ingress.tls) when the ingress is enabled, else http://localhost:7800.
+  publicUrl: ""
+  # Deep-merged into orch.server.json (auth, github, ui; see deploy/orch.server.example.json). The chart sets bind,
+  # dataDir, publicUrl and github.privateKeyPath. Secrets do not belong here: use `secrets` or `existingSecret`.
+  config: {}
+  # Rendered into a Secret when existingSecret is empty; empty values are left out.
+  secrets:
+    sessionSecret: ""        # auth.mode "github" or "password": at least 32 characters
+    authPassword: ""         # auth.mode "password": at least 12 characters
+    githubToken: ""          # github.kind "pat"
+    githubClientSecret: ""   # github.kind "app"
+    githubWebhookSecret: ""  # github.kind "app"
+    githubAppPrivateKey: ""  # github.kind "app": PEM
+    matrixAccessToken: ""    # a matrix block in config
+  # Existing Secret with the keys session-secret, auth-password, github-token, github-client-secret,
+  # github-webhook-secret, github-app.pem, matrix-access-token (only those the config needs).
+  existingSecret: ""
+  persistence:
+    size: 5Gi
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    # Use this claim instead of creating one.
+    existingClaim: ""
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  networkPolicy:
+    enabled: true
+    # Extra peers allowed to reach the server on 7800 (the ingress controller); runner pods are always allowed.
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""
+  # Standard Ingress tls entries, e.g. [{ secretName: orch-tls, hosts: [orch.example.com] }].
+  tls: []
+  # Exposing a server with auth.mode "none" through the ingress requires setting this.
+  allowUnauthenticated: false
+
+runners:
+  # Namespace of the runner StatefulSets, their PVCs, RBAC, and every sandbox/egress pod they start (sandboxes mount
+  # the runner's PVC, which is namespace-scoped). Must exist, and must not be the release namespace: the runners'
+  # Role (secrets, pods/exec, delete) is namespace-wide and would reach the server's Secret and pod.
+  # Empty: <release namespace>-runners.
+  namespace: ""
+  serviceAccount:
+    create: true
+    # Empty: <fullname>-runner.
+    name: ""
+  networkPolicy:
+    # Ingress to runner pods only from their own egress pods, on the MCP and gateway ports; a deny-all baseline
+    # for sandbox pods.
+    enabled: true
+  # Every `list` entry falls back to these, field by field (config, storage and sandbox are deep-merged).
+  defaults:
+    # Empty: the in-cluster Service, ws://<fullname>-server.<release namespace>.svc:7800/runner/ws.
+    serverUrl: ""
+    # Key of the token in `existingSecret`.
+    tokenKey: token
+    labels: []
+    maxConcurrentJobs: 2
+    maxManagers: 1
+    acceptUntrusted: false
+    # Extra runner.json content: allowedRoots, skillDirs, commandDirs, git, ports. Paths must be under /data;
+    # allowedRoots inside the runner-owned /data/{repos,worktrees,runs,checkouts} are dropped (use e.g. /data/projects).
+    config: {}
+    storage:
+      size: 20Gi
+      storageClass: ""
+      # ReadWriteOnce (sandboxes are pinned to the runner's node) or ReadWriteMany. Not ReadWriteOncePod.
+      accessMode: ReadWriteOnce
+      existingClaim: ""
+    resources: {}
+    # Runner pod scheduling. nodeSelector/tolerations default to the sandbox ones: sandboxes are pinned to the
+    # runner's node, so the runner must run where sandboxes can.
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    sandbox:
+      runtimeClassName: ""
+      nodeSelector: {}
+      tolerations: []
+      # Added to images.pullSecrets for sandbox and egress pods.
+      imagePullSecrets: []
+    extraEnv: []
+    extraEnvFrom: []
+  # One entry per runner:
+  #   - name: k8s                 # DNS label, used in object names
+  #     id: <runnerId>            # printed by `runner-token create`
+  #     existingSecret: orch-runner-k8s   # or `token: <token>` to have the chart create the Secret
+  #     labels: [k8s]
+  list: []

@@ -4,66 +4,16 @@ import pkg from "../package.json";
 import { loadConfig, type RunnerConfig } from "./config";
 import { Connection, type RunnerRpcMethod } from "./connection";
 import { fsList } from "./fs-rpc";
-import { type Gateway, PortInUseError, startGateway } from "./gateway";
+import { type Gateway, ompVersion, PortInUseError, startGateway } from "./gateway";
 import { JobManager } from "./job";
 import { Library } from "./library";
 import { startMcpServer } from "./mcp-output";
 import { Outbox } from "./outbox";
 import { DockerSandboxProvider } from "./sandbox/docker";
+import { KubectlClient, KubernetesSandboxProvider } from "./sandbox/kubernetes";
+import type { SandboxProvider } from "./sandbox/types";
 
 const LIBRARY_RESCAN_MS = 60_000;
-
-async function run(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
-
-/** Removes containers, networks and home volumes left behind by a previous runner process. */
-async function reapDocker(runnerId: string): Promise<void> {
-  const label = `label=orch.runner=${runnerId}`;
-  try {
-    const containers = await run(["docker", "ps", "-aq", "--filter", label]);
-    if (containers.code !== 0) {
-      console.warn(`[main] docker unavailable, skipping cleanup: ${containers.stderr.trim()}`);
-      return;
-    }
-    const ids = containers.stdout.split("\n").filter(Boolean);
-    if (ids.length) {
-      console.log(`[main] removing ${ids.length} leftover container(s)`);
-      await run(["docker", "rm", "-f", ...ids]);
-    }
-    const networks = await run(["docker", "network", "ls", "-q", "--filter", label]);
-    const netIds = networks.stdout.split("\n").filter(Boolean);
-    if (netIds.length) {
-      console.log(`[main] removing ${netIds.length} leftover network(s)`);
-      await run(["docker", "network", "rm", ...netIds]);
-    }
-    // Volumes last: they cannot be removed while a container still uses them.
-    const volumes = await run(["docker", "volume", "ls", "-q", "--filter", label]);
-    const volNames = volumes.stdout.split("\n").filter(Boolean);
-    if (volNames.length) {
-      console.log(`[main] removing ${volNames.length} leftover volume(s)`);
-      await run(["docker", "volume", "rm", ...volNames]);
-    }
-  } catch (err) {
-    console.warn(`[main] docker unavailable, skipping cleanup: ${(err as Error).message}`);
-  }
-}
-
-async function ompVersion(): Promise<string> {
-  try {
-    const { code, stdout } = await run(["omp", "--version"]);
-    if (code === 0) return stdout.trim().replace(/^omp\//, "");
-  } catch {
-    // omp missing: startGateway reports it
-  }
-  return "unknown";
-}
 
 async function main(): Promise<void> {
   let config: RunnerConfig;
@@ -75,7 +25,17 @@ async function main(): Promise<void> {
   }
   console.log(`[main] runner ${config.runnerId} (data ${config.dataDir}, roots ${config.allowedRoots.join(", ") || "none"})`);
 
-  await reapDocker(config.runnerId);
+  let sandboxes: SandboxProvider;
+  try {
+    sandboxes =
+      config.sandbox.provider === "kubernetes"
+        ? new KubernetesSandboxProvider(config, new KubectlClient(config.sandbox.kubernetes.namespace))
+        : new DockerSandboxProvider(config);
+  } catch (err) {
+    console.error(`[main] ${(err as Error).message}`);
+    process.exit(1);
+  }
+  await sandboxes.reap();
 
   let gateway: Gateway;
   try {
@@ -85,7 +45,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const mcp = await startMcpServer(config);
+  const mcp = await startMcpServer(config, sandboxes.sandboxHost);
   const library = new Library(config.skillDirs, config.commandDirs);
   await library.scan();
   const harnessVersion = await ompVersion();
@@ -100,7 +60,7 @@ async function main(): Promise<void> {
     library,
     gateway,
     mcp,
-    sandboxes: new DockerSandboxProvider(config),
+    sandboxes,
     emit: (draft) => outbox.append(draft),
     flushEvents: () => outbox.flush(),
     seedOutbox: (runId, seqFrom) => outbox.seed(runId, seqFrom),
@@ -129,7 +89,7 @@ async function main(): Promise<void> {
         allowedRoots: config.allowedRoots,
         harnesses: [{ id: "omp", version: harnessVersion }],
         models,
-        sandboxProviders: ["docker"],
+        sandboxProviders: [sandboxes.id],
         acceptUntrusted: config.acceptUntrusted,
         skills,
         commands,
