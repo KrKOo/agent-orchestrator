@@ -167,7 +167,7 @@ describe("github_repo workspace", () => {
       mount(gitDir, false),
       mount(join(gitDir, "hooks"), true),
       mount(join(gitDir, "config"), true),
-      mount(join(gitDir, "objects", "info", "alternates"), true),
+      { hostPath: join(config.dataDir, "runs", run.runId, "alternates"), containerPath: join(gitDir, "objects", "info", "alternates"), readonly: true },
       mount(cache, true),
       { hostPath: join(config.dataDir, "runs", run.runId, "context"), containerPath: "/orch/context", readonly: true },
     ]);
@@ -200,8 +200,8 @@ describe("github_repo workspace", () => {
       { name: "data", mountPath: gitDir, subPath: `${sub}/.git` },
       { name: "data", mountPath: join(gitDir, "hooks"), subPath: `${sub}/.git/hooks`, readOnly: true },
       { name: "data", mountPath: join(gitDir, "config"), subPath: `${sub}/.git/config`, readOnly: true },
-      // A file subPath: the sandbox cannot repoint the run repo's object store at anything but the cache.
-      { name: "data", mountPath: join(gitDir, "objects", "info", "alternates"), subPath: `${sub}/.git/objects/info/alternates`, readOnly: true },
+      // A host-only file over the in-tree one: the sandbox cannot repoint the run repo's object store at anything but the cache.
+      { name: "data", mountPath: join(gitDir, "objects", "info", "alternates"), subPath: `runs/${rwRun.runId}/alternates`, readOnly: true },
       { name: "data", mountPath: repoCacheDir(config, "acme/widget"), subPath: "repos/acme/widget.git", readOnly: true },
       { name: "data", mountPath: "/orch/context", subPath: `runs/${rwRun.runId}/context`, readOnly: true },
     ]);
@@ -441,5 +441,24 @@ describe("github_repo workspace", () => {
   test("a continuing resume without the run repo on this runner fails", async () => {
     const run = repoRun({}, { resume: { fromStepIdx: 1, prior: [] } });
     await expect(prepareWorkspace(run, config, wctx(run.runId))).rejects.toThrow("is not on this runner");
+  });
+
+  test("a continuing resume mounts the host-only alternates, never a symlink the sandbox left in .git/objects", async () => {
+    const run = repoRun();
+    const ws = await prepareWorkspace(run, config, wctx(run.runId));
+    const gitDir = join(ws.hostPath, ".git");
+    const secret = join(config.dataDir, "secret.json");
+    writeFileSync(secret, "{}");
+    // What a sandbox can do: `.git/objects` is not a mount point, so it can be moved aside and rebuilt.
+    rmSync(join(gitDir, "objects", "info", "alternates"));
+    symlinkSync(secret, join(gitDir, "objects", "info", "alternates"));
+
+    const resume = { ...run, resume: { fromStepIdx: 1, prior: [] } };
+    const again = await prepareWorkspace(resume, config, wctx(run.runId));
+    const target = join(gitDir, "objects", "info", "alternates");
+    const m = again.mounts.find((x) => x.containerPath === target)!;
+    expect(m).toEqual({ hostPath: join(config.dataDir, "runs", run.runId, "alternates"), containerPath: target, readonly: true });
+    expect(readFileSync(m.hostPath, "utf8")).toBe(`${join(repoCacheDir(config, "acme/widget"), "objects")}\n`);
+    expect(again.mounts.some((x) => realpathSync(x.hostPath) === realpathSync(secret))).toBe(false);
   });
 });

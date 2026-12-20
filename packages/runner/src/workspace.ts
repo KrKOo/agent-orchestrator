@@ -443,11 +443,15 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
   let overrides: RunOverrides | undefined;
   let branchMigration: { from: string; to: string } | undefined;
 
+  // The mount source of the run repo's `objects/info/alternates`. Never the in-tree file: `.git/objects` is
+  // sandbox-writable, so a previous attempt could have swapped it for a symlink that a resume's bind mount (Docker) or
+  // subPath (Kubernetes) would follow to any host or PVC file. The run dir is host-only.
+  const alternates = join(wctx.runDir, "alternates");
   if ((run.resume?.fromStepIdx ?? 0) > 0) {
     // Resume mid-run: keep the previous attempt's repo as-is, no fetch (as for a `local_path` worktree). `lstat`: a
     // `.git` the sandbox swapped for a symlink is not the repo this runner built.
     const st = await lstat(gitDir).catch(() => null);
-    if (!st?.isDirectory()) {
+    if (!st?.isDirectory() || (rw && !existsSync(alternates))) {
       throw new Error(`The previous attempt's worktree (${dir}) is not on this runner; retry from the first step instead`);
     }
     const head = await gitOk(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { signal, env: gitEnv });
@@ -484,7 +488,11 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     await rm(dir, { recursive: true, force: true });
     await mkdir(dir, { recursive: true });
     await gitOk(dir, ["init", "--quiet"], { signal, env: gitEnv });
-    await writeFile(join(gitDir, "objects", "info", "alternates"), `${join(cache, "objects")}\n`);
+    const alternatesText = `${join(cache, "objects")}\n`;
+    // In-tree for host git reads (and `ro` runs, whose tree the sandbox cannot write); the sandbox gets `alternates`.
+    await writeFile(join(gitDir, "objects", "info", "alternates"), alternatesText);
+    await mkdir(wctx.runDir, { recursive: true });
+    await writeFile(alternates, alternatesText);
     for (const [b, sha] of shas) await gitOk(dir, ["update-ref", fetchedBranchRef(b), sha], { signal, env: gitEnv });
     const baseSha = shas.get(base)!;
     if (rw) await gitOk(dir, ["checkout", "--quiet", "-b", branch, baseSha], { signal, env: gitEnv });
@@ -498,7 +506,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
         // Its own mount point: the sandbox can write into `.git` but cannot rename or replace it.
         { hostPath: gitDir, containerPath: gitDir, readonly: false },
         ...(await gitOverlays(gitDir, true)),
-        { hostPath: join(gitDir, "objects", "info", "alternates"), containerPath: join(gitDir, "objects", "info", "alternates"), readonly: true },
+        { hostPath: alternates, containerPath: join(gitDir, "objects", "info", "alternates"), readonly: true },
         cacheMount,
         ...contextMounts,
       ]
