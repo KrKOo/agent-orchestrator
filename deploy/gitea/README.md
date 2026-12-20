@@ -9,14 +9,16 @@ A self-hosted Gitea next to the orchestrator, for:
 Single instance with SQLite, independent of the orch control plane (`deploy/compose.yml`). Deployment options:
 
 - **Docker Compose**: separate compose project `orch-gitea` (`compose.yml` here), described in this file.
-- **Kubernetes (Helm)**: chart in [`helm/gitea`](helm/gitea), see [`helm/README.md`](helm/README.md); same image and
-  settings, except SSH (HTTP only). That README replaces "Startup", "Initial admin", "Backup and restore" and
-  "Upgrades".
+- **Kubernetes (Helm)**: `gitea.*` in the orchestrator chart, off by default, see
+  [`../helm/agent-orchestrator/README.md#gitea-optional`](../helm/agent-orchestrator/README.md#gitea-optional); same
+  image and settings, except SSH (HTTP only). That section replaces "Startup", "Initial admin", "Backup and
+  restore" and "Upgrades", and covers migrating from the former standalone chart and Kustomize manifests.
 
 "Agent credentials", "Runner network reachability" and "Workflows" apply to both. With Kubernetes, run the `gitea`
-commands through `kubectl exec` (`$kg` in `helm/README.md`) instead of `$gc exec gitea`, and read `GITEA_DOMAIN` and
-`GITEA_ROOT_URL` as the chart values `server.domain` and `server.rootUrl`. `GITEA_SSH_PORT` has no equivalent: the
-chart is HTTP-only, git runs over HTTPS through the Ingress.
+commands through `kubectl exec` (`$kg` in that section) instead of `$gc exec gitea`, and read `GITEA_DOMAIN` and
+`GITEA_ROOT_URL` as the chart values `gitea.server.domain` and `gitea.server.rootUrl`. `GITEA_SSH_PORT` has no
+equivalent: the chart is HTTP-only, git runs over HTTPS through the Ingress, or over the in-cluster Service from the
+chart's own runner pods.
 
 The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
 indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
@@ -142,7 +144,8 @@ Accounts → orch-bot), or rotate it by generating a new one first.
 
 - Runner hosts reach Gitea at `GITEA_ROOT_URL` (HTTPS through the proxy) or, with compose only, over SSH on
   `GITEA_SSH_PORT`. Firewall the SSH port (and 443 if the instance is not meant to be public) to runner hosts and
-  admins. On Kubernetes, SSH is disabled and Gitea is reachable over HTTPS through the Ingress only.
+  admins. On Kubernetes, SSH is disabled: Gitea is reachable over HTTPS through the Ingress, and from the chart's
+  runner pods over its in-cluster Service.
 - Check from each runner host: `curl -fsS https://git.example.com/api/healthz`.
 - Sandboxes reach only ports 80/443 of domains in the flow's `sandbox.network.allow` (mode `allowlist`); never
   `:3000`, SSH, or an IP. Allowing `GITEA_DOMAIN` there would also need a credential inside the sandbox, so don't:
@@ -256,8 +259,8 @@ Start it with the **same or a newer** image tag than the backup was taken with.
 1. Read the release notes of every version between the pinned and the target tag for breaking changes
    (https://github.com/go-gitea/gitea/releases).
 2. Take a cold backup (above).
-3. Bump the pinned `image:` tag in `compose.yml` (keep the `-rootless` suffix), and keep the default `image.tag` in
-   `helm/gitea/values.yaml` (and `appVersion` in `helm/gitea/Chart.yaml`) in sync with it. Then:
+3. Bump the pinned `image:` tag in `compose.yml` (keep the `-rootless` suffix), and keep the default `gitea.image.tag`
+   in `../helm/agent-orchestrator/values.yaml` in sync with it. Then:
 
    ```sh
    $gc pull && $gc up -d

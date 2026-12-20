@@ -78,8 +78,8 @@ flowchart LR
 | `packages/runner/src` | `connection.ts` (WS + backoff + RPC), `outbox.ts` (durable seq'd events), `job.ts`, `acp-session.ts`, `harness/omp.ts`, `sandbox/`, `gateway.ts` (supervises `omp auth-broker`/`auth-gateway`), `mcp-output.ts`, `workspace.ts`, `git.ts`, `fs-rpc.ts`, `library.ts` (skills/commands scan) |
 | `packages/web/src` | `main.tsx` (router + QueryClient), `routes/` (Flows, FlowEditor, Runs, RunView, Runners), `components/`, `api.ts`, `ws.ts`, `runState.ts` |
 | `docker/sandbox-omp`, `docker/egress` | Sandbox image (debian trixie, build tools, sha256-pinned `omp`/`mise`/`rustup`; runtimes pinned in `mise.toml`; `sandbox-guide.md` → `~/.omp/agent/AGENTS.md`) and squid egress image |
-| `deploy/` | `server.Dockerfile`, `runner.Dockerfile` (kubernetes runner: omp + sha-pinned kubectl, uid 1000, `HOME=/data/home`), `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI), `gitea/` (shared Gitea: compose + Helm chart) |
-| `deploy/helm/agent-orchestrator` | Helm chart: server Deployment + one StatefulSet per kubernetes runner, RBAC, NetworkPolicies, Ingress; `ci/example-values.yaml`; checked by `packages/runner/test/helm-chart.test.ts` (skipped without `helm`) |
+| `deploy/` | `server.Dockerfile`, `runner.Dockerfile` (kubernetes runner: omp + sha-pinned kubectl, uid 1000, `HOME=/data/home`), `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI), `gitea/` (shared Gitea: compose; on Kubernetes it is part of the Helm chart) |
+| `deploy/helm/agent-orchestrator` | Helm chart: server Deployment + one StatefulSet per kubernetes runner, RBAC, NetworkPolicies, Ingress, optional shared Gitea (`gitea.*`, `templates/gitea/`, own namespace, never the runners'); `ci/example-values.yaml`, `ci/gitea-values.yaml`; checked by `packages/runner/test/helm-chart.test.ts` (skipped without `helm`) |
 | `scripts/build-images.ts` | Builds the images named in argv (`sandbox`, `egress`, `runner`, `server`; default `sandbox egress`); `bun run images:k8s` builds all four |
 
 ## Development Commands
@@ -155,7 +155,7 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - Deploy:
   - Server: `orch/server` image behind Caddy (`deploy/compose.yml`, env `ORCH_DOMAIN`).
   - Runners: run bare on hosts via systemd. `hostBind` must be reachable from containers (docker bridge IP on Linux).
-  - Kubernetes: server and kubernetes runners via the Helm chart (`deploy/helm/agent-orchestrator/README.md`).
+  - Kubernetes: server, kubernetes runners and the optional Gitea via the Helm chart (`deploy/helm/agent-orchestrator/README.md`).
 
 ## Testing & QA
 

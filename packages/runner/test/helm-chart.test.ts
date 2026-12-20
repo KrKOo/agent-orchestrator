@@ -10,6 +10,7 @@ import { type KubeEnv, renderEgressObjects, renderSandboxObjects } from "../src/
 // the provider's labels and kubectl calls, and the server's secret env names. Skipped without `helm` on PATH.
 const CHART = join(import.meta.dir, "../../../deploy/helm/agent-orchestrator");
 const EXAMPLE = join(CHART, "ci/example-values.yaml");
+const GITEA = join(CHART, "ci/gitea-values.yaml");
 const helm = Bun.which("helm");
 
 /** The slices of rendered manifests these tests read. */
@@ -45,7 +46,7 @@ interface VolumeView {
 }
 interface Manifest {
   kind: string;
-  metadata: { name: string; namespace?: string; labels?: Record<string, string> };
+  metadata: { name: string; namespace?: string; labels?: Record<string, string>; annotations?: Record<string, string> };
   data?: Record<string, string>;
   rules?: unknown[];
   roleRef?: { name: string };
@@ -85,6 +86,7 @@ const one = (objs: Manifest[], kind: string, pred?: (o: Manifest) => boolean): M
 };
 const podSpec = (o: Manifest): PodSpecView => o.spec!.template!.spec;
 const volumes = (spec: PodSpecView) => (spec.volumes ?? []) as unknown as VolumeView[];
+const isGitea = (o: Manifest) => o.metadata.labels?.["app.kubernetes.io/name"] === "gitea";
 
 const RESTRICTED_VOLUMES = ["configMap", "secret", "persistentVolumeClaim", "emptyDir", "projected", "downwardAPI", "csi", "ephemeral"];
 
@@ -115,19 +117,21 @@ describe.skipIf(!helm)("helm chart", () => {
   let root: string;
   let example: Manifest[];
   let defaults: Manifest[];
+  let gitea: Manifest[];
 
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "helm-chart-"));
     example = render("-f", EXAMPLE);
     defaults = render();
+    gitea = render("-f", GITEA);
   });
 
   afterAll(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  test("lints with default and example values", () => {
-    for (const args of [[], ["-f", EXAMPLE]]) {
+  test("lints with default, example and Gitea values", () => {
+    for (const args of [[], ["-f", EXAMPLE], ["-f", GITEA], ["-f", EXAMPLE, "-f", GITEA]]) {
       const { code, out } = run(["lint", CHART, ...args]);
       expect(code, out).toBe(0);
     }
@@ -238,7 +242,7 @@ describe.skipIf(!helm)("helm chart", () => {
   });
 
   test("no chart object carries the label the runner reaps by", () => {
-    for (const o of example) {
+    for (const o of [...example, ...gitea]) {
       expect(o.metadata.labels?.["orch.runner"]).toBeUndefined();
       expect(o.spec?.template?.metadata.labels["orch.runner"]).toBeUndefined();
     }
@@ -317,6 +321,83 @@ describe.skipIf(!helm)("helm chart", () => {
     for (const o of derived.filter((o) => o.metadata.labels?.["app.kubernetes.io/component"] === "server")) expect(o.metadata.namespace).toBe("orch");
   });
 
+  test("Gitea renders only when enabled, into its own namespace", () => {
+    expect(defaults.filter(isGitea)).toEqual([]);
+    expect(example.filter(isGitea)).toEqual([]);
+    const objs = gitea.filter(isGitea);
+    expect(objs.map((o) => o.kind).sort()).toEqual(["ConfigMap", "Deployment", "Ingress", "NetworkPolicy", "PersistentVolumeClaim", "Service"]);
+    // Every Gitea object, not just the labelled ones: the chart renders nothing else for it.
+    expect(gitea.length - objs.length).toBe(defaults.length);
+    for (const o of objs) expect(o.metadata.namespace).toBe("orch-gitea");
+    // The backup helper pod is never part of a release.
+    expect(find(gitea, "Pod")).toEqual([]);
+    const explicit = render("-f", GITEA, "--set", "gitea.namespace=git").filter(isGitea);
+    expect(explicit).toHaveLength(objs.length);
+    for (const o of explicit) expect(o.metadata.namespace).toBe("git");
+    // The release namespace is allowed (no server Role, no service account tokens in either pod).
+    for (const o of render("-f", GITEA, "--set", "gitea.namespace=orch").filter(isGitea)) expect(o.metadata.namespace).toBe("orch");
+  });
+
+  test("the Gitea pod and the volume-shell pod pass the restricted profile, on the kept data claim", () => {
+    const deployment = one(gitea, "Deployment", isGitea);
+    assertRestricted(podSpec(deployment), "gitea");
+    const shell = one(render("-f", GITEA, "--show-only", "templates/gitea/volume-shell.yaml", "--set", "gitea.volumeShell.enabled=true"), "Pod");
+    expect(shell.metadata.namespace).toBe("orch-gitea");
+    // Never selected by the Service.
+    expect(shell.metadata.labels?.["app.kubernetes.io/name"]).not.toBe("gitea");
+    const shellSpec = shell.spec as unknown as PodSpecView;
+    assertRestricted(shellSpec, "gitea-volume-shell");
+    const pvc = one(gitea, "PersistentVolumeClaim", isGitea);
+    expect(pvc.metadata.name).toBe("gitea-data");
+    expect(pvc.metadata.annotations?.["helm.sh/resource-policy"]).toBe("keep");
+    for (const spec of [podSpec(deployment), shellSpec]) {
+      expect(volumes(spec).find((v) => v.name === "data")?.persistentVolumeClaim?.claimName).toBe(pvc.metadata.name);
+    }
+  });
+
+  test("Gitea admits only runner pods and the ingress controller, on 3000", () => {
+    const objs = render("-f", EXAMPLE, "-f", GITEA);
+    const policy = one(objs, "NetworkPolicy", isGitea);
+    const deployment = one(objs, "Deployment", isGitea);
+    expect(deployment.spec!.template!.metadata.labels).toMatchObject(policy.spec!.podSelector!.matchLabels);
+    expect(policy.spec!.policyTypes).toEqual(["Ingress"]);
+    const runnerLabels = { "app.kubernetes.io/name": "agent-orchestrator", "app.kubernetes.io/instance": "rel", "app.kubernetes.io/component": "runner" };
+    expect(policy.spec!.ingress).toEqual([
+      // Namespace and pod labels in one peer: sandbox and egress pods in the runners' namespace do not match.
+      {
+        from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "orch-sandboxes" } }, podSelector: { matchLabels: runnerLabels } }],
+        ports: [{ protocol: "TCP", port: 3000 }],
+      },
+      { from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "ingress-nginx" } } }], ports: [{ protocol: "TCP", port: 3000 }] },
+    ]);
+    for (const sts of find(objs, "StatefulSet")) expect(sts.spec!.template!.metadata.labels).toMatchObject(runnerLabels);
+    expect(podSpec(deployment).containers[0]!.ports).toEqual([{ name: "http", containerPort: 3000, protocol: "TCP" }]);
+  });
+
+  test("no ConfigMap carries a secret, and the chart renders no Secret for Gitea", () => {
+    const sentinels: Record<string, string> = {};
+    const args = ["-f", GITEA, "--set", "runners.list[0].name=a", "--set", "runners.list[0].id=R1"];
+    for (const key of ["sessionSecret", "authPassword", "githubToken", "githubClientSecret", "githubWebhookSecret", "githubAppPrivateKey", "matrixAccessToken"]) {
+      sentinels[key] = `sentinel-${key}-7f3a9c`;
+      args.push("--set", `server.secrets.${key}=${sentinels[key]}`);
+    }
+    sentinels.runnerToken = "sentinel-runnerToken-7f3a9c";
+    args.push("--set", `runners.list[0].token=${sentinels.runnerToken}`);
+    const objs = render(...args);
+    // Not vacuous: every sentinel did render, into a Secret.
+    const secretData = find(objs, "Secret").flatMap((s) => Object.values(s.data ?? {}).map((v) => Buffer.from(v, "base64").toString()));
+    for (const value of Object.values(sentinels)) expect(secretData).toContain(value);
+    const maps = find(objs, "ConfigMap");
+    expect(maps.some(isGitea)).toBe(true);
+    for (const cm of maps) {
+      for (const [key, value] of Object.entries(cm.data ?? {})) {
+        expect(key, `${cm.metadata.name}/${key}`).not.toMatch(/SECRET_KEY|INTERNAL_TOKEN|JWT_SECRET/);
+        for (const sentinel of Object.values(sentinels)) expect(value, `${cm.metadata.name}/${key}`).not.toContain(sentinel);
+      }
+    }
+    expect(find(objs, "Secret", (o) => o.metadata.namespace === "orch-gitea")).toEqual([]);
+  });
+
   test("values that cannot work fail rendering", () => {
     const runner = ["--set", "runners.list[0].name=a", "--set", "runners.list[0].id=R1"];
     for (const [args, message] of [
@@ -324,6 +405,18 @@ describe.skipIf(!helm)("helm chart", () => {
       [[...runner, "--set", "runners.list[0].token=t", "--set", "runners.list[0].storage.accessMode=ReadWriteOncePod"], "ReadWriteOncePod cannot work"],
       [["--set", "ingress.enabled=true", "--set", "ingress.host=orch.example.com"], 'auth.mode "none" exposes an unauthenticated server'],
       [[...runner, "--set", "runners.list[0].token=t", "--set", "runners.namespace=orch"], "runners.namespace must differ from the release namespace"],
+      // Also without runners: a later upgrade can add them.
+      [["--set", "gitea.enabled=true", "--set", "gitea.namespace=orch-runners"], 'gitea.namespace "orch-runners" must differ from the runners namespace'],
+      [["--set", "gitea.enabled=true", "--set", "runners.namespace=shared", "--set", "gitea.namespace=shared"], 'gitea.namespace "shared" must differ from the runners namespace'],
+      [["--set", "gitea.enabled=true", "--set", "runners.namespace=orch-gitea"], 'gitea.namespace "orch-gitea" must differ from the runners namespace'],
+      [["--set", "gitea.enabled=true", "--set", "gitea.secrets.secretKey=s"], "gitea.secrets.secretKey: the only key is existingSecret"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.extraSettings.GITEA__security__INSTALL_LOCK=false"], "the chart manages this setting"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.extraSettings.GITEA__security__SECRET_KEY__FILE=/x"], "the chart manages this setting"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.extraSettings.GITEA__mailer__PASSWD=p"], "looks like a secret"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.extraSettings.GITEA__metrics__TOKEN=t"], "looks like a secret"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.image.tag=latest"], "gitea.image.tag must pin a version"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.server.rootUrl=https://other.example.com/"], "must equal gitea.server.domain"],
+      [["--set", "gitea.enabled=true", "--set", "gitea.service.ssh.port=22"], "gitea.service.ssh: SSH is disabled"],
     ] as const) {
       const { code, out } = run(["template", "rel", CHART, "-n", "orch", ...args]);
       expect(code).not.toBe(0);
