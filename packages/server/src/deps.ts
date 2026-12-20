@@ -6,6 +6,7 @@ import type { CheckReporter } from "./github/checks";
 import type { GitHubCredentials } from "./github/credentials";
 import type { Hub } from "./hub";
 import type { ManagerService } from "./manager";
+import type { MatrixService } from "./matrix";
 import type { RunService } from "./runs";
 import type { Scheduler } from "./scheduler";
 import type { ThemeStore } from "./themes";
@@ -32,4 +33,6 @@ export interface AppDeps {
   tasks: TaskService;
   /** Task projections and inbox delivery; attached to the hub by `createDeps`. */
   manager: ManagerService;
+  /** Matrix room bridge (issue #66); null without a `matrix` config. `main.ts` starts and stops it. */
+  matrix: MatrixService | null;
 }
