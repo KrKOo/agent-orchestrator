@@ -1,14 +1,16 @@
 # Agent Orchestrator Helm chart
 
-Deploys the orchestrator server (web UI, API, SQLite) and any number of runners that use the
-[Kubernetes sandbox provider](../../kubernetes.md): every run's sandbox and squid egress proxy are pods in the
-runners' namespace, which is always separate from the server's.
+Deploys the orchestrator server (web UI, API, SQLite), any number of runners that use the
+[Kubernetes sandbox provider](../../kubernetes.md) (every run's sandbox and squid egress proxy are pods in the
+runners' namespace, which is always separate from the server's), and optionally a shared Gitea
+(["Gitea (optional)"](#gitea-optional)).
 
 | Object | Per | Notes |
 |---|---|---|
 | Deployment, Service, PVC, ConfigMap, Secret, Ingress, NetworkPolicy | server | One replica, `Recreate` (SQLite on a ReadWriteOnce volume). |
 | StatefulSet, PVC, ConfigMap, Secret, NetworkPolicy | runner (`runners.list`) | One pod per runner identity. |
 | ServiceAccount, Role, RoleBinding, headless Service, sandbox baseline NetworkPolicy | runners namespace | Only when `runners.list` is non-empty. |
+| Deployment, Service, PVC, ConfigMap, Ingress, NetworkPolicy | Gitea (`gitea.enabled`) | One replica in `gitea.namespace`; off by default. |
 
 ## Prerequisites
 
@@ -16,17 +18,19 @@ runners' namespace, which is always separate from the server's.
 - A CNI that enforces NetworkPolicy (Calico, Cilium, …). Without one, sandboxes are not isolated and nothing
   reports it.
 - The kubelet's `podPidsLimit` set (there is no per-pod PID limit field).
-- Registry access for `orch/server`, `orch/runner`, `orch/egress`, and every flow's `sandbox.image` (default
-  `orch/sandbox-omp:latest`). Pull secrets go in `images.pullSecrets` (chart pods, sandbox and egress pods) and
-  `runners.list[].sandbox.imagePullSecrets` (sandbox and egress pods only).
+- Registry access for `orch/server`, `orch/runner`, `orch/egress`, every flow's `sandbox.image` (default
+  `orch/sandbox-omp:latest`) and, with Gitea enabled, `docker.gitea.com/gitea`. Pull secrets go in
+  `images.pullSecrets` (chart pods, sandbox and egress pods) and `runners.list[].sandbox.imagePullSecrets` (sandbox
+  and egress pods only).
 
 ### Namespace
 
-Server, runner, sandbox and egress pods all pass the `restricted` Pod Security Standard. `helm install
---create-namespace` does not label namespaces, and the runners need a second one, so create both up front:
+Server, runner, sandbox, egress and Gitea pods all pass the `restricted` Pod Security Standard. `helm install
+--create-namespace` does not label namespaces, and the runners (and Gitea, if enabled) need their own, so create
+them up front:
 
 ```sh
-for ns in orch orch-runners; do
+for ns in orch orch-runners orch-gitea; do
   kubectl create namespace $ns
   kubectl label namespace $ns \
     pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest
@@ -39,6 +43,9 @@ and must differ from the release namespace; the chart refuses to render otherwis
 Secrets, exec into pods and delete pods in its whole namespace, so sharing one would hand a runner pod the server's
 GitHub credentials and session secret. Runners share one service account, so runners that must not reach each
 other's tokens and pods belong in separate releases with separate namespaces.
+
+`gitea.namespace` (default `<release namespace>-gitea`, here `orch-gitea`) holds every Gitea object; skip it when
+Gitea stays disabled. It must exist and must differ from the runners' namespace ("Gitea (optional)", "Namespace").
 
 ## Images
 
@@ -215,7 +222,7 @@ workspace that is or contains one is refused at run start. `skillDirs` default t
 - Pods use `fsGroup` with `fsGroupChangePolicy: OnRootMismatch`, so a new, empty claim becomes writable for the
   non-root uid without a root init container. Storage drivers that ignore `fsGroup` (hostPath, some NFS
   provisioners) need a claim whose root is already owned by uid/gid 1000. Sandbox pods never set `fsGroup`.
-- Both PVC kinds carry `helm.sh/resource-policy: keep`.
+- All PVCs (server, runners, Gitea's `gitea-data`) carry `helm.sh/resource-policy: keep`.
 
 ## Network policies
 
@@ -227,6 +234,8 @@ workspace that is or contains one is refused at run start. `skillDirs` default t
 - **Sandbox baseline**: a deny-all policy for every `orch.role=sandbox` pod; policies are additive, so it only
   matters if a per-run policy is missing.
 - **Server** (`server.networkPolicy.enabled`): ingress on 7800 from the chart's runner pods and `ingressFrom`.
+- **Gitea** (`gitea.networkPolicy.enabled`): ingress on 3000 from the chart's runner pods (runners' namespace and
+  runner pod labels together, so sandbox and egress pods do not match) and `gitea.networkPolicy.ingressFrom`.
 
 ## Upgrading
 
@@ -244,6 +253,411 @@ workspace that is or contains one is refused at run start. `skillDirs` default t
 
 ```sh
 helm uninstall orch -n orch
-# PVCs are kept. Leftover sandbox objects of the runners, if any:
+# PVCs are kept, and so are Gitea's Secret and every namespace. Leftover sandbox objects of the runners, if any:
 kubectl delete pod,service,secret,networkpolicy -n orch-runners -l app.kubernetes.io/managed-by=orch-runner
 ```
+
+## Gitea (optional)
+
+`gitea.enabled: true` adds a shared Gitea for flow artifacts and for repos without upstream write access (purpose and
+workflows: [`deploy/gitea/README.md`](../../gitea/README.md)). It is the same pinned image
+(`docker.gitea.com/gitea:1.24.5-rootless`) and the same `GITEA__*` settings and registration lockdown as the compose
+project, except SSH, which is off: git runs over HTTP(S) only. Run one instance either way, not both. Everything
+below assumes the release `orch` in namespace `orch`, Gitea in `orch-gitea`, and the site values in
+`my-values.yaml`. Shorthand:
+
+```sh
+chart=deploy/helm/agent-orchestrator
+kg="kubectl -n orch-gitea exec deploy/gitea -- gitea --config /etc/gitea/app.ini"
+```
+
+### Why it is part of this chart
+
+Gitea lives in `templates/gitea/` rather than in a subchart:
+
+- It shares `images.registry`, `images.pullSecrets`, `podSecurity` and the `ingress.className` fallback with the
+  chart's own pods. A subchart only sees those through `global.*`, which would mean moving them for every user.
+- Its namespace guard compares against `runners.namespace`, a parent-only value a subchart cannot read.
+- Helm prints only the parent chart's `NOTES.txt`, so a subchart's install hints would never show.
+
+Object names are fixed (`gitea`, `gitea-http`, `gitea-data`, `gitea-env`, `gitea-volume-shell`): Gitea has its own
+namespace, and the fixed claim name lets this release adopt the volume of an older install ("Migration").
+
+### Namespace
+
+- `gitea.namespace` defaults to `<release namespace>-gitea`. The chart does not create it: create and label it as in
+  "Namespace" above.
+- **Never the runners' namespace.** The runners' Role reads Secrets, execs into pods and deletes pods in its whole
+  namespace, so a runner pod would reach `gitea-secrets` and the data volume. The render fails when the two are
+  equal, also with an empty `runners.list`, since a later upgrade can add runners.
+- **The release namespace is allowed.** The chart has no Role for the server (the runners' Role is its only RBAC),
+  and neither the server pod nor the Gitea pod mounts a service account token, so neither can read the other's
+  Secret or exec into the other's pod. Network access is limited by each pod's own NetworkPolicy: the server admits
+  runner pods and the ingress controller on 7800, Gitea admits runner pods and the ingress controller on 3000.
+  What remains is people: anyone with namespace-wide RBAC there sees both the server's Secret (GitHub credentials,
+  session secret) and `gitea-secrets`. Keep the default `<release namespace>-gitea` unless both audiences are the
+  same.
+
+### Configuration
+
+Defaults and comments: `gitea` in [`values.yaml`](values.yaml); a complete example:
+[`ci/gitea-values.yaml`](ci/gitea-values.yaml).
+
+|Value|Effect|
+|---|---|
+|`gitea.namespace`|Namespace of all Gitea objects (above)|
+|`gitea.server.domain`|Public host: `GITEA__server__DOMAIN`, Ingress host and TLS host|
+|`gitea.server.rootUrl`|External URL (`ROOT_URL`); trailing slash, host must equal `gitea.server.domain`|
+|`gitea.ingress.enabled`, `.className`, `.annotations`, `.tls.enabled`, `.tls.secretName`|Ingress; an empty `className` falls back to `ingress.className`|
+|`gitea.persistence.size`, `.storageClass`|Data volume `gitea-data`; the class cannot change once the claim exists|
+|`gitea.resources`|Requests `100m`/`256Mi`, limits `1` CPU/`1Gi` by default|
+|`gitea.image.tag`|Pinned Gitea version, `-rootless` variant ("Upgrades")|
+|`gitea.secrets.existingSecret`|Name of the Secret created out of band ("Install"); default `gitea-secrets`; the only key under `gitea.secrets`|
+|`gitea.extraSettings`|Further non-secret `GITEA__<section>__<KEY>: "<value>"` settings|
+|`gitea.networkPolicy.enabled`, `.ingressFrom`|Gitea's NetworkPolicy ("Network policies")|
+
+- **Shared settings.** `images.registry` prefixes `gitea.image.repository` too (a mirror serves it as
+  `<registry>docker.gitea.com/gitea`), `images.pullSecrets` applies to the Gitea pods, and they run as
+  `podSecurity.runAsUser`/`runAsGroup` (1000 by default, the rootless image's user).
+- **One replica only.** SQLite on a ReadWriteOnce volume: `replicas: 1` and `strategy: Recreate`, so an update has a
+  short downtime. There is no replica, autoscaling or database setting.
+- **Request body size.** Git pushes and LFS uploads are large single requests; the compose Caddy allows 2GB. For
+  ingress-nginx set `nginx.ingress.kubernetes.io/proxy-body-size: 2g` in `gitea.ingress.annotations`; Traefik has no
+  limit by default.
+- **Pod hardening.** Non-root, read-only root filesystem, all capabilities dropped, RuntimeDefault seccomp, no
+  service account token. Writable paths are the data volume (`/var/lib/gitea`), `/etc/gitea` (`app.ini`, rebuilt
+  from the image template and environment on every start) and `/tmp`, both `emptyDir`.
+- **Secrets come only from `gitea.secrets.existingSecret`.** The chart renders no Secret for Gitea, and the ConfigMap
+  `gitea-env` holds only the managed settings and `extraSettings`. So the render fails for any other key under
+  `gitea.secrets`, and for `extraSettings` that set a managed key (domain and URLs, ports, SSH, `INSTALL_LOCK`,
+  registration and OpenID lockdown, Actions, mailer, LFS path, DB type), a secret the chart wires (`SECRET_KEY`,
+  `INTERNAL_TOKEN`, `JWT_SECRET`, `LFS_JWT_SECRET`, also as `_URI`/`__FILE`), or anything whose setting name ends in
+  `PASSWD`, `PASSWORD`, `SECRET`, `TOKEN` or `_KEY` (with or without `_URI`/`__FILE`). Connection strings with
+  embedded passwords cannot be detected: keep them out too. A changed setting rolls the pod (`checksum/config`).
+- The render also fails for an empty or `latest` `gitea.image.tag`, a `rootUrl` without trailing slash or with
+  another host, an empty `existingSecret`, and the SSH-era values of the standalone chart 0.1.0
+  (`gitea.service.ssh`, `gitea.server.sshDomain`, a `gitea.service.http.type` other than `ClusterIP`).
+
+### Install
+
+1. Create the namespace ("Namespace" above).
+2. Create the Secret `gitea-secrets`. This keeps the values off disk and out of argv (bash, for `<(…)`):
+
+   ```sh
+   img=docker.gitea.com/gitea:1.24.5-rootless
+   gen() { docker run --rm --network none --entrypoint gitea "$img" generate secret "$1"; }
+   kubectl -n orch-gitea create secret generic gitea-secrets \
+     --from-file=secret_key=<(gen SECRET_KEY) \
+     --from-file=internal_token=<(gen INTERNAL_TOKEN) \
+     --from-file=jwt_secret=<(gen JWT_SECRET) \
+     --from-file=lfs_jwt_secret=<(gen LFS_JWT_SECRET)
+   ```
+
+   - Only the name and the four keys matter, so Sealed Secrets or External Secrets work too. Never commit a filled
+     Secret manifest.
+   - `secret_key` encrypts 2FA secrets and stored credentials in the DB: never regenerate it on an existing instance.
+   - `SECRET_KEY` and `INTERNAL_TOKEN` reach Gitea as `*_URI=file:/run/secrets/gitea/…`, which Gitea reads itself;
+     `JWT_SECRET` and `LFS_JWT_SECRET` through environment-to-ini's `__FILE` suffix, written into `app.ini` (an
+     `emptyDir`) on every start.
+   - Without the Secret the pod stays in `CreateContainerConfigError`.
+3. TLS: a Secret `gitea-tls` in `orch-gitea`, or a cert-manager issuer in `gitea.ingress.annotations`.
+4. Add the `gitea` block to `my-values.yaml` (start from [`ci/gitea-values.yaml`](ci/gitea-values.yaml)), review the
+   rendered objects, then upgrade and wait:
+
+   ```sh
+   helm template orch $chart -n orch -f my-values.yaml | less
+   helm upgrade --install orch $chart -n orch -f my-values.yaml
+   kubectl -n orch-gitea rollout status deploy/gitea --timeout=10m
+   curl -fsS https://git.example.com/api/healthz
+   ```
+
+5. Check that the secrets come from the Secret and survive a restart: the hash must be the same before and after.
+
+   ```sh
+   h() { kubectl -n orch-gitea exec deploy/gitea -- sh -c \
+     "grep -E '^(SECRET_KEY_URI|INTERNAL_TOKEN_URI|JWT_SECRET|LFS_JWT_SECRET) *= *[^ ]' /etc/gitea/app.ini | sha256sum"; }
+   h; kubectl -n orch-gitea rollout restart deploy/gitea && kubectl -n orch-gitea rollout status deploy/gitea; h
+   ```
+
+   `INSTALL_LOCK=true` skips the web installer, so nobody can claim the instance from the browser.
+
+### Initial admin
+
+```sh
+$kg admin user create --admin --username <admin> --email <email> --random-password --must-change-password
+```
+
+The generated password is printed once. Log in at `gitea.server.rootUrl`, change it, then enable 2FA (Settings →
+Security → Two-Factor Authentication). Registration is disabled; create further users the same way without
+`--admin`, or from Site Administration → User Accounts.
+
+### Agent credentials
+
+Same model as compose ([`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials)): runs
+never see a Gitea credential; tokens live with the runner, outside every sandbox.
+
+1. Bot user: `$kg admin user create --username orch-bot --email orch-bot@<domain> --random-password`
+2. As admin in the web UI: organization `orch`, a team (e.g. `runners`) with **Write** permission on **selected
+   repositories only**, `orch-bot` in it, and only the repos the runners need.
+3. One token per runner:
+
+   ```sh
+   $kg admin user generate-access-token --username orch-bot --token-name runner-<name> \
+     --scopes write:repository --raw
+   ```
+
+4. Store it in the git credential store of the runner user:
+   - Bare-host runner: step 4 of [`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials).
+   - Runner of this chart: its `$HOME` is `/data/home` on its PVC, which no sandbox mounts (keep `/data/home` and
+     `/data` out of `config.allowedRoots`). From a shell in the runner pod
+     (`kubectl exec -it -n orch-runners orch-agent-orchestrator-runner-<name>-0 -- bash`), with the in-cluster URL:
+
+     ```sh
+     url=http://gitea-http.orch-gitea.svc.cluster.local:3000
+     git config --global "credential.$url.helper" store
+     umask 077
+     read -rs token && printf 'http://orch-bot:%s@%s\n' "$token" "${url#http://}" >> ~/.git-credentials
+     chmod 600 ~/.git-credentials
+     ```
+
+     That URL is plain HTTP inside the cluster network (limited by Gitea's NetworkPolicy to runner pods); use the
+     public `rootUrl` instead if the cluster network is not trusted.
+
+### Git access (HTTP only)
+
+- Clone and push over `https://<gitea.server.domain>/<owner>/<repo>.git` through the Ingress, or, from the chart's
+  runner pods, `http://gitea-http.<gitea namespace>.svc.cluster.local:3000/<owner>/<repo>.git` (`helm install`
+  prints both).
+- SSH is off: `GITEA__server__START_SSH_SERVER=false` keeps the built-in SSH server from starting, and
+  `GITEA__server__DISABLE_SSH=true` hides SSH clone URLs. Both are managed settings, so `extraSettings` cannot turn
+  SSH back on.
+- The only Service, `gitea-http`, is `ClusterIP` and not configurable: no LoadBalancer or NodePort, no dedicated IP.
+
+### Runner network reachability
+
+- Runners of this chart reach the Service directly; Gitea's NetworkPolicy admits their pods only, never sandbox or
+  egress pods in the same namespace.
+- Bare-host runners reach Gitea only at `gitea.server.rootUrl`, through the Ingress. If the instance is not meant to
+  be public, limit the Ingress to runner hosts and admins (e.g. ingress-nginx
+  `nginx.ingress.kubernetes.io/whitelist-source-range`).
+- Sandboxes never reach Gitea: clone and push happen in the runner, as with compose
+  ([`deploy/gitea/README.md#runner-network-reachability`](../../gitea/README.md#runner-network-reachability)).
+
+### Backups and restore
+
+The PVC `gitea-data` holds repos, the SQLite DB and LFS objects; the Secret `gitea-secrets` holds `secret_key`,
+without which the DB cannot decrypt 2FA secrets and stored credentials. Back both up together and treat backups as
+secrets (a mode 0700 directory outside the repository checkout, files at 0600). `app.ini` is not backed up; it is
+rebuilt from the chart's settings on every start.
+
+The helper pod `gitea-volume-shell` mounts the volume for tar. It is rendered from the chart but never part of the
+release, and carries its namespace, so `kubectl apply` needs no `-n`:
+
+- Never set `gitea.volumeShell.enabled` in `helm upgrade`: the pod would run next to Gitea on the ReadWriteOnce
+  volume, which several pods on the same node can mount.
+- Do not run `helm upgrade` while Gitea is scaled to 0: it sets `replicas` back to 1 and starts Gitea next to the
+  helper pod.
+
+Cold backup (consistent for SQLite):
+
+```sh
+ns=orch-gitea
+shell() { helm template orch $chart -n orch -f my-values.yaml --set gitea.namespace=$ns \
+  --show-only templates/gitea/volume-shell.yaml --set gitea.volumeShell.enabled=true; }
+backup="$HOME/backups/gitea/$(date +%F)"
+install -d -m 0700 "$backup"
+kubectl -n $ns scale deploy/gitea --replicas=0
+kubectl -n $ns wait --for=delete pod -l app.kubernetes.io/name=gitea --timeout=5m
+shell | kubectl apply -f -
+kubectl -n $ns wait --for=condition=Ready pod/gitea-volume-shell --timeout=5m
+(
+  umask 077
+  kubectl -n $ns exec gitea-volume-shell -- tar czf - -C /var/lib/gitea . > "$backup/gitea-data.tgz"
+  for k in secret_key internal_token jwt_secret lfs_jwt_secret; do
+    kubectl -n $ns get secret gitea-secrets -o "jsonpath={.data.$k}" | base64 -d > "$backup/$k"
+  done
+)
+kubectl -n $ns delete pod gitea-volume-shell --wait
+kubectl -n $ns scale deploy/gitea --replicas=1
+```
+
+- With a CSI driver that supports snapshots, a `VolumeSnapshot` of `gitea-data` taken while scaled to 0 replaces the
+  tar step (still save the Secret).
+- Online alternative, `gitea dump` (repos, DB, `app.ini`; not the Secret, so the block saves its keys too). The dump
+  is removed from the volume only after both copies succeeded:
+
+  ```sh
+  backup="$HOME/backups/gitea/dump-$(date +%F)"
+  install -d -m 0700 "$backup" && (
+    set -o pipefail
+    umask 077
+    for k in secret_key internal_token jwt_secret lfs_jwt_secret; do
+      kubectl -n orch-gitea get secret gitea-secrets -o "jsonpath={.data.$k}" | base64 -d > "$backup/$k" || exit 1
+    done
+    $kg dump --file /var/lib/gitea/gitea-dump.zip &&
+      kubectl -n orch-gitea exec deploy/gitea -- cat /var/lib/gitea/gitea-dump.zip > "$backup/gitea-dump.zip"
+  ) && kubectl -n orch-gitea exec deploy/gitea -- rm /var/lib/gitea/gitea-dump.zip
+  ```
+
+Restore a cold backup (empties the volume first; `ns` and `shell` as above):
+
+```sh
+backup="$HOME/backups/gitea/<date>"
+kubectl -n $ns scale deploy/gitea --replicas=0
+kubectl -n $ns wait --for=delete pod -l app.kubernetes.io/name=gitea --timeout=5m
+kubectl -n $ns delete secret gitea-secrets --ignore-not-found
+kubectl -n $ns create secret generic gitea-secrets \
+  --from-file=secret_key="$backup/secret_key" --from-file=internal_token="$backup/internal_token" \
+  --from-file=jwt_secret="$backup/jwt_secret" --from-file=lfs_jwt_secret="$backup/lfs_jwt_secret"
+shell | kubectl apply -f -
+kubectl -n $ns wait --for=condition=Ready pod/gitea-volume-shell --timeout=5m
+kubectl -n $ns exec gitea-volume-shell -- find /var/lib/gitea -mindepth 1 -delete
+kubectl -n $ns exec -i gitea-volume-shell -- tar xzpf - -C /var/lib/gitea < "$backup/gitea-data.tgz"
+kubectl -n $ns delete pod gitea-volume-shell --wait
+kubectl -n $ns scale deploy/gitea --replicas=1
+```
+
+On a new cluster, install first ("Install", with the Secret from the backup instead of generated values), then
+restore. Start it with the **same or a newer** image tag than the backup was taken with.
+
+### Upgrades
+
+1. Read the release notes of every version between the pinned and the target tag for breaking changes
+   (https://github.com/go-gitea/gitea/releases).
+2. Take a cold backup (above).
+3. Bump the tag (keep the `-rootless` suffix): per site with `gitea.image.tag` in `my-values.yaml`, or the default in
+   [`values.yaml`](values.yaml) together with [`deploy/gitea/compose.yml`](../../gitea/compose.yml). Then:
+
+   ```sh
+   helm upgrade orch $chart -n orch -f my-values.yaml
+   kubectl -n orch-gitea rollout status deploy/gitea --timeout=15m
+   kubectl -n orch-gitea logs -f deploy/gitea
+   ```
+
+   DB migrations run before the server answers; the startup probe allows about 10 minutes.
+
+Gitea cannot downgrade. `helm rollback` alone only restores the old image against the already migrated DB; to roll
+back, restore the backup and start it with the old tag.
+
+### Uninstall
+
+`gitea.enabled: false` followed by `helm upgrade`, or `helm uninstall orch -n orch`, removes the Deployment,
+Service, Ingress, ConfigMap and NetworkPolicy. The PVC `gitea-data` stays (`helm.sh/resource-policy: keep`), and so
+do the Secret `gitea-secrets` and the namespace, which the chart never manages; enabling Gitea again in the same
+release and namespace picks up the same data. To wipe the instance, delete them by hand:
+
+```sh
+kubectl -n orch-gitea delete pvc gitea-data
+kubectl -n orch-gitea delete secret gitea-secrets
+```
+
+### Migration
+
+This chart, from version 0.2.0, replaces the standalone `gitea` chart (`deploy/gitea/helm/gitea`, chart versions
+0.1.0 and 0.2.0, installed as its own Helm release) and the earlier Kustomize manifests (`deploy/gitea/kubernetes/`).
+Both used the namespace `gitea`; the steps assume the documented release name `gitea`, so the claim is `gitea-data`.
+These steps never delete the old PVC, the Secret
+`gitea-secrets` or the namespace: remove them yourself, if at all, once the new instance is verified and the backup
+is stored.
+
+There are two paths. Both keep `gitea-data`'s content and `gitea-secrets`:
+
+- **A: keep the namespace.** Set `gitea.namespace: gitea`; this release adopts the existing PVC and uses the existing
+  Secret and TLS Secret. Needs the claim to be named `gitea-data`.
+- **B: move to a new namespace** (default `orch-gitea`) by backup and restore. Works for any claim name.
+
+1. **Site values.** Move the old settings into the `gitea` block of `my-values.yaml`:
+
+   |Old (standalone chart)|Old (Kustomize overlay)|New|
+   |---|---|---|
+   |`server.domain`, `server.rootUrl`|`gitea.env`: `GITEA__server__DOMAIN`, `ROOT_URL`|`gitea.server.domain`, `gitea.server.rootUrl`|
+   |`image.tag`|`kustomization.yaml`: `images:` `newTag`|`gitea.image.tag`|
+   |`image.repository`|`kustomization.yaml`: `images:` `newName`|`gitea.image.repository` (Gitea only)|
+   |`imagePullSecrets`|—|`images.pullSecrets` (shared with the chart's other pods)|
+   |`secrets.existingSecret`|(always `gitea-secrets`)|`gitea.secrets.existingSecret`|
+   |`extraSettings`|`gitea.env`: any other `GITEA__*` entry|`gitea.extraSettings` (the render rejects managed and secret keys)|
+   |`persistence.*`|`pvc-patch.yaml`|`gitea.persistence.*`|
+   |`resources`|a resources patch|`gitea.resources`|
+   |`ingress.*`|`ingress-patch.yaml`|`gitea.ingress.*` (an empty `className` now falls back to `ingress.className`)|
+   |`service.http.port`, `.annotations`|—|`gitea.service.http.*`|
+   |`service.ssh`, `server.sshDomain` (0.1.0)|`GITEA__server__SSH_DOMAIN`, `SSH_PORT`, `service-ssh-patch.yaml`|nothing: SSH is removed|
+   |`volumeShell`|—|never set|
+
+   - Set `gitea.image.tag` to the tag the instance runs now (`kubectl -n gitea get deploy/gitea
+     -o jsonpath='{.spec.template.spec.containers[0].image}'`), or a newer one after reading "Upgrades". Gitea cannot
+     run on a DB a newer version has already migrated.
+   - `images.registry` is optional and shared: a prefix for every image of this chart (server, runner, egress and
+     Gitea), not a Gitea setting. With it set, `gitea.image.repository` is written without that prefix (e.g.
+     `images.registry: registry.example.com/` and `gitea.image.repository: mirror/gitea`); with it empty, put the
+     full mirror path into `gitea.image.repository`.
+   - Set `gitea.persistence.size` to at least the claim's current size, and `storageClass` to `""` or the claim's
+     current class (`kubectl -n gitea get pvc gitea-data`): a claim cannot shrink or change class.
+   - Path A: `gitea.namespace: gitea`. Check that it renders and that `image:` and every `GITEA__*` value match the
+     running Deployment and its ConfigMap: `helm template orch $chart -n orch -f my-values.yaml | less`.
+
+2. **Cold backup** of the old instance, whichever path. The helper pod of this chart works on the old claim (same
+   name); render it into the old namespace:
+
+   ```sh
+   ns=gitea
+   shell() { helm template orch $chart -n orch -f my-values.yaml --set gitea.namespace=$ns \
+     --show-only templates/gitea/volume-shell.yaml --set gitea.volumeShell.enabled=true; }
+   ```
+
+   then run the "Cold backup" block from `backup=…` on. For a claim with another name, add
+   `| sed 's/claimName: gitea-data/claimName: <claim>/'` to `shell` and take path B. Leave the old Deployment scaled
+   to 0 afterwards (skip the block's last line).
+
+3. **Remove the old objects, except the PVC, the Secrets and the namespace.** The old Deployment's selector is
+   immutable and its Ingress claims the same host, so neither can stay.
+   - Kustomize install: **never run `kubectl delete -k`** on the old overlay (it deletes the PVC and the namespace).
+     Delete by name:
+
+     ```sh
+     kubectl -n gitea delete deploy/gitea svc/gitea-http svc/gitea-ssh ingress/gitea --ignore-not-found
+     kubectl -n gitea get configmap -o name | grep '^configmap/gitea-env-' | xargs -r kubectl -n gitea delete
+     ```
+
+   - Separate Helm release `gitea`: first check that its stored manifest keeps the PVC:
+
+     ```sh
+     helm get manifest gitea -n gitea | awk '/^kind: PersistentVolumeClaim/{p=1} /^---/{p=0} p' \
+       | grep -q 'helm.sh/resource-policy: keep' && echo keep || echo NO-KEEP
+     ```
+
+     - `keep`: `helm uninstall gitea -n gitea`. It deletes the Deployment, the Services, the Ingress and the
+       ConfigMap and leaves the PVC.
+     - `NO-KEEP`: **do not run `helm uninstall`**, it would delete the PVC. Delete the objects by name, then the
+       release's records (`gitea-secrets` was created by hand and carries none of these labels, so the selector
+       cannot match it; check with the `get` first):
+
+       ```sh
+       kubectl -n gitea delete deploy/gitea svc/gitea-http svc/gitea-ssh ingress/gitea configmap/gitea-env --ignore-not-found
+       kubectl -n gitea get secret -l owner=helm,name=gitea
+       kubectl -n gitea delete secret -l owner=helm,name=gitea
+       ```
+
+   - **SSH access is removed, not moved** (Kustomize and chart 0.1.0): deleting `svc/gitea-ssh` releases its
+     LoadBalancer address. Remove the SSH host's DNS record and firewall rules, and switch remotes on runner hosts
+     and admin machines to HTTPS (`git remote set-url gitea https://git.example.com/<owner>/<repo>.git`). Users' SSH
+     keys stay in the DB, unused.
+
+4. **Path A.** Let this release adopt the PVC, then upgrade with `gitea.namespace: gitea`:
+
+   ```sh
+   kubectl -n gitea label pvc gitea-data app.kubernetes.io/managed-by=Helm --overwrite
+   kubectl -n gitea annotate pvc gitea-data meta.helm.sh/release-name=orch meta.helm.sh/release-namespace=orch --overwrite
+   kubectl label namespace gitea pod-security.kubernetes.io/enforce-version=latest --overwrite
+   helm upgrade orch $chart -n orch -f my-values.yaml
+   kubectl -n gitea rollout status deploy/gitea --timeout=10m
+   ```
+
+   The old namespace's `warn` label is harmless; `enforce=restricted` must already be set (it was in the old docs).
+
+5. **Path B.** Create `orch-gitea` ("Namespace") and its TLS Secret if cert-manager does not issue it, then
+   `gitea-secrets` from the backup of step 2 (the `kubectl create secret` line of "Restore a cold backup", with
+   `ns=orch-gitea`). Then "Install" step 4 with the default `gitea.namespace`, followed by "Restore a cold backup"
+   with `ns=orch-gitea` (`shell` reads `$ns` when called) and that backup.
+
+6. Check `curl -fsS https://git.example.com/api/healthz`, a login and a clone. Bare-host runners keep using the
+   public URL; runners of this chart can switch to the in-cluster one ("Agent credentials").

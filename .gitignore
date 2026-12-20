@@ -6,4 +6,3 @@ data
 orch.server.json
 orch.runner.json
 .env
-deploy/gitea/helm/**/gitea-secrets.yaml

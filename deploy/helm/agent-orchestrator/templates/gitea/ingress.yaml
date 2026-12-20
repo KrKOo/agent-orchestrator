@@ -1,0 +1,37 @@
+{{- if and .Values.gitea.enabled .Values.gitea.ingress.enabled }}
+{{- $g := .Values.gitea }}
+# Web UI and git over HTTPS. No controller-specific annotations by default; the request body size for pushes and
+# LFS uploads is set per site (README, Gitea configuration).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gitea
+  namespace: {{ include "orch.giteaNamespace" . }}
+  labels:
+    {{- include "orch.giteaLabels" . | nindent 4 }}
+  {{- with $g.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $g.ingress.className | default .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if $g.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ $g.server.domain | quote }}
+      secretName: {{ required "gitea.ingress.tls.secretName is required when gitea.ingress.tls.enabled" $g.ingress.tls.secretName | quote }}
+  {{- end }}
+  rules:
+    - host: {{ $g.server.domain | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gitea-http
+                port:
+                  name: http
+{{- end }}

@@ -129,7 +129,8 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
 
-A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Helm chart in `deploy/gitea/helm/gitea/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (`gitea.*` in the Helm chart `deploy/helm/agent-orchestrator/`, off by default): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
+
 **Password login.** Without a GitHub App, protect the UI and API with one username and password
 ([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
 
@@ -149,8 +150,6 @@ A shared Gitea for flow artifacts and for repos without upstream write access ru
   proxy setup): after a failure every login attempt, right password included, gets `429` with `Retry-After` for
   250 ms, doubling with each consecutive failure up to 15 s. A successful login resets it. The counter is in memory
   and restarts with the server. While someone keeps guessing, you may have to wait up to 15 s to log in yourself.
-
-A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Kustomize manifests in `deploy/gitea/kubernetes/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
 Delete a runner from its card on the Runners page (`DELETE /api/runners/:id`): its token is revoked, a connected runner is
 disconnected, and the runs it holds are cancelled on the runner and marked `failed` (`runner_deleted`; queued retries pinned

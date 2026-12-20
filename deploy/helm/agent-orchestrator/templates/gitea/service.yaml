@@ -1,0 +1,24 @@
+{{- if .Values.gitea.enabled }}
+# ClusterIP only, deliberately not configurable: the Ingress and in-cluster runners are the only clients, and the
+# chart never allocates an external IP (no LoadBalancer or NodePort Service).
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea-http
+  namespace: {{ include "orch.giteaNamespace" . }}
+  labels:
+    {{- include "orch.giteaLabels" . | nindent 4 }}
+  {{- with .Values.gitea.service.http.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "orch.giteaSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.gitea.service.http.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}
