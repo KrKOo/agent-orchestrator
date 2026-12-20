@@ -1,0 +1,125 @@
+{{- include "gitea.validate" . -}}
+{{- $secretDir := "/run/secrets/gitea" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gitea.fullname" . }}
+  labels:
+    {{- include "gitea.labels" . | nindent 4 }}
+spec:
+  # Exactly one pod, ever: SQLite and a ReadWriteOnce volume cannot be shared. Recreate stops the old pod before
+  # the new one starts; a rolling update would run two pods against the same DB and volume. For the same reason
+  # there is no HPA, and no PodDisruptionBudget (on one replica it would only block node drains).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "gitea.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gitea.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/part-of: orch
+      annotations:
+        # The ConfigMap keeps its name across changes, so a settings change rolls the pod through this hash.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      # Service links would inject GITEA_HTTP_*-style variables next to the GITEA__* settings.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gitea
+          # Pinned (values.yaml image.tag); Gitea migrates the DB on start and cannot downgrade.
+          image: {{ include "gitea.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: {{ include "gitea.fullname" . }}-env
+          env:
+            # Secrets are read from the mounted Secret, never stored in app.ini's volume or the ConfigMap.
+            # Without SECRET_KEY Gitea falls back to a well-known built-in value.
+            - name: GITEA__security__SECRET_KEY_URI
+              value: file:{{ $secretDir }}/secret_key
+            - name: GITEA__security__INTERNAL_TOKEN_URI
+              value: file:{{ $secretDir }}/internal_token
+            # __FILE: environment-to-ini reads the value from the file and writes it into app.ini (an emptyDir),
+            # on every start.
+            - name: GITEA__oauth2__JWT_SECRET__FILE
+              value: {{ $secretDir }}/jwt_secret
+            - name: GITEA__server__LFS_JWT_SECRET__FILE
+              value: {{ $secretDir }}/lfs_jwt_secret
+          volumeMounts:
+            # Repos, SQLite DB, LFS objects.
+            - name: data
+              mountPath: /var/lib/gitea
+            # app.ini is rebuilt from the image template plus environment on every start; nothing here persists.
+            - name: config
+              mountPath: /etc/gitea
+            # The setup script and Gitea need /tmp/gitea writable (root filesystem is read-only).
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: {{ $secretDir }}
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          # Generous startup budget (10 min): DB migrations run before the server answers after an upgrade.
+          startupProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # TCP only: a slow DB check should take the pod out of the Service, not restart it.
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "gitea.fullname" . }}-data
+        - name: config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: secrets
+          secret:
+            # Created out of band (README, "Install"); the pod stays in CreateContainerConfigError without it.
+            secretName: {{ .Values.secrets.existingSecret | quote }}
+            defaultMode: 288 # 0440: readable by fsGroup 1000 only

@@ -6,7 +6,7 @@ Runs multi-step AI-agent **flows** (prompt → skill → command → slash comma
 - `packages/server` — Hono API, SQLite (drizzle), scheduler, runner/browser WebSockets, GitHub (PAT or App: login, webhooks, Checks, reviews).
 - `packages/runner` — connects out to the server, supervises `omp auth-broker`/`auth-gateway`, runs jobs: workspace (git worktree or PR checkout), Docker sandbox + squid egress proxy, `omp acp` over ACP, MCP output server, subagent transcript tail.
 - `packages/web` — React UI (flow editor, run view, runners).
-- `docker/` — sandbox (`orch/sandbox-omp`) and egress (`orch/egress`) images. `deploy/` — server image, compose + Caddy, runner systemd unit, example configs.
+- `docker/` — sandbox (`orch/sandbox-omp`) and egress (`orch/egress`) images. `deploy/` — server image, compose + Caddy, runner systemd unit, example configs, `gitea/` (shared Gitea).
 
 ## Local setup (M1)
 
@@ -32,7 +32,7 @@ bun run dev     # server :7800 (serves packages/web/dist), runner, vite :5173
 bun test
 ```
 
-Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`).
+Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}` | `{mode:"password", username, password, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`).
 
 ### Sandbox guarantees
 
@@ -128,6 +128,29 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 ## Public control plane (M2)
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
+
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Helm chart in `deploy/gitea/helm/gitea/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
+**Password login.** Without a GitHub App, protect the UI and API with one username and password
+([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
+
+```json
+"auth": { "mode": "password", "username": "admin", "password": "<≥12 chars>", "sessionSecret": "<≥32 chars>" }
+```
+
+- The web UI shows a sign-in form at `/login` (`POST /auth/login` with `{username, password}`); sessions are the same
+  30-day `orch_session` cookie as GitHub login, and the user is owner `password` for runs and runner tokens
+  (`runner-token create --owner <username>` after the first login).
+- The config file now holds a plaintext password: keep it owner-readable only and never commit it.
+- Changing `username` or `sessionSecret` ends existing sessions; changing only `password` does not, so rotate
+  `sessionSecret` with it.
+- Works with `github: null`, `pat` or `app`. Switching from GitHub mode with a GitHub login equal to `username`
+  replaces that user's row on first password login; their runs keep the old owner id.
+- Failed logins are throttled in the server, globally rather than per client (one account, and client IPs depend on
+  proxy setup): after a failure every login attempt, right password included, gets `429` with `Retry-After` for
+  250 ms, doubling with each consecutive failure up to 15 s. A successful login resets it. The counter is in memory
+  and restarts with the server. While someone keeps guessing, you may have to wait up to 15 s to log in yourself.
+
+A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (Kustomize manifests in `deploy/gitea/kubernetes/`): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
 Delete a runner from its card on the Runners page (`DELETE /api/runners/:id`): its token is revoked, a connected runner is
 disconnected, and the runs it holds are cancelled on the runner and marked `failed` (`runner_deleted`; queued retries pinned
@@ -242,6 +265,113 @@ force-pushed or merged). Finally the manager opens one PR from the integration b
 restarted on the next one with a summary of the task, its child runs and the chat so far. If it fails, the task shows
 "needs input" and your next message restarts it. Manager runs count against the runner's `maxManagers` (default 1), not
 `maxConcurrentJobs`, so a one-slot runner can still run the manager's children.
+
+## Matrix control (Element)
+
+Tasks can also be driven from Matrix rooms (Element or any other client). The server runs a bot that relays a task's
+manager replies into its rooms and turns messages there into chat messages of the task.
+
+**Setup.** Register a Matrix account for the bot, get its access token (Element: Settings → Help & About → Access token,
+or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.json`:
+
+```json
+{
+  "matrix": {
+    "homeserverUrl": "https://matrix.example.org",
+    "accessToken": "syt_…",
+    "userId": "@orch-bot:example.org",
+    "allowedUsers": ["@me:example.org"],
+    "notifyRuns": false,
+    "taskSettings": {
+      "repos": [{ "github": "acme/app", "localPath": "/srv/repos/app" }],
+      "managerModels": { "model": "anthropic/claude-sonnet-4-5" }
+    }
+  }
+}
+```
+
+`userId` is optional (resolved via `/account/whoami`). Restart the server, then invite the bot to a room; it joins
+invites from `allowedUsers` only. The bot has **no end-to-end encryption**: use unencrypted rooms, it cannot read
+encrypted ones. On its very first start the bot skips existing room history and only joins pending invites. After a
+restart or outage it catches up on the messages it missed, up to 1,000 per room; if a room had more, the bot says so
+there, and the oldest ones are not handled.
+
+**Room model.** A room follows at most one task (a task may have several rooms). In a bound room, plain text goes to the
+task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
+Status changes (needs input, done, active again) arrive as notices, except those made from the room itself. Plain text in
+an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
+the room to it; without `taskSettings` the bot answers with a hint.
+
+**History.** `!history` posts the newest page of the room's task's chat: user and manager messages (questions with their
+choices) and run events as one-line summaries, without their details or any child-run output. A page holds at most 20
+entries and about 10,000 characters; a message over 1,500 characters is cut, with a note that the web UI has the full
+text. Below the entries comes `Older: !history <seq>`, which shows the page before message `#<seq>`, or `Start of
+history.`; the newest page then names the open question, if any (`Open question #<seq> — !pick <n|choice>`). Pages are
+cut by message number, so a page stays the same as new messages arrive. Timestamps are UTC. `!use` posts the latest
+page right after binding. Reading history never posts to the task or wakes its manager.
+
+| Command | Effect |
+|---|---|
+| `!help` | Command summary |
+| `!tasks` (`!managers`) | Lists non-archived tasks: number, short id, title, status, manager run status, running/total child runs; `*` marks this room's task |
+| `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
+| `!new <title>` | Creates a task with `taskSettings` and binds the room |
+| `!status [n\|id]` | Task status, manager run, integration branch and final PR per repo, child runs by status |
+| `!runs [n\|id]` | Child runs with status and PR links |
+| `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
+| `!history [seq]` | The newest page of this room's task's chat; with `seq`, the page before message `#seq` |
+| `!done`, `!archive`, `!reopen [n\|id]` | Sets the task status |
+| `!stop [n\|id]` | Stops the task's manager run |
+| `!requests [n\|id]` | Open permission requests and intervention gates of the task's live child runs, one line each with the request id and the commands that answer it |
+| `!allow <run>[#request] [option]` | Allows the run's open permission request. Without an option id: its only `allow_once` option, else its only `allow*` option; otherwise the bot lists the options. A named option must be one of the request's `allow*` options (rejecting is `!deny`) |
+| `!deny <run>[#request]` | Denies the run's open permission request (its first `reject*` option, else no option) |
+| `!answer <run>[#request] <text>` | Sends text to the session of the run's open gate (its preselected session, else the first) |
+| `!continue <run>[#request] [choice]` | Continues past the run's open gate; a gate with choices needs one (number, id or label), without it the bot lists them |
+| `!repeat <run>[#request]` | Repeats the ask loop of the run's open gate |
+| `!retry <run> [step]` | Retries a failed or cancelled run, from `step` or the first unfinished step |
+| `!cancel <run>` | Cancels the run |
+| `!approve <run>` | Approves a run awaiting approval |
+
+Without an argument a command acts on the room's task. `<n>` is a number from the room's last `!tasks` listing (kept in
+memory, so gone after a server restart); anything else matches task ids by prefix, archived tasks included.
+
+`<run>` is `[task/]run`: without the task part, a child run of the room's task; `2/GHJKMNPQ` or `01M9TK/GHJKMNPQ` names a
+run of another task (the part before `/` as in `!status`). The run part is the 8 characters `!runs` shows (the end of
+the id), the full id, or any unique start or end of it, case-insensitive. Only the task's worker runs match: its manager
+run and other tasks' runs are refused. The task's status is not checked, as in the web UI.
+
+`#request` names the request a command answers: the 8 characters `!requests` shows in its commands (the end of the
+request id) or the full id, case-insensitive. A named request that is no longer open (the manager or the web UI answered
+it, or it timed out) is refused, so a command never answers a request opened after the one the user read. Without it,
+`!allow`/`!deny` need the run to have exactly one open permission request (with several the bot lists them), and
+`!answer`/`!continue`/`!repeat` answer the run's open gate. Confirmations of `!allow`/`!deny` name the tool call.
+
+- `notifyRuns` (default off): also relay child run events (finished, waiting on an intervention, …) as one-line notices.
+  A request event (`intervention`, `permission`, `awaiting_user`) whose request is still open shows it like `!requests`,
+  e.g. `[permission] GHJKMNPQ permission <request id> — <tool call> — options: allow_once (Allow), reject_once (Reject) →
+  !allow GHJKMNPQ#<request> allow_once · !deny GHJKMNPQ#<request>`. Permission requests of runs the user handles raise no
+  task event, so they show up only in `!requests`.
+- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). Without it, Matrix can only
+  attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
+
+**Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
+single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR
+output, so only invite people who may read that into bound rooms. Everything the bot sends carries an empty
+`m.mentions`, so `@room` or a user id inside relayed text notifies nobody. The access token is never logged and is
+redacted from homeserver error messages.
+
+**Rate limits and failures.** On a 429 the bot waits at least the requested `retry_after` before its next sync or send.
+A send that fails with a 429, a 5xx, a network error or a timeout is retried with backoff (same transaction id, so the
+homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped. Later messages to that room
+wait for the retries, so they keep their order. Joining an invited room is retried the same way (up to 10 tries over a
+few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and skipped. Every request to the
+homeserver has a timeout.
+
+**Restarts.** The sync position is stored only after a batch of events is handled, so a crash mid-batch delivers the
+batch again rather than losing it. Every handled event is recorded, a task change in the same database transaction as
+its record, so a redelivered message never creates a second task or reaches the manager twice. A message whose handling
+fails unexpectedly is not recorded: the batch is retried, and after three failed tries the bot gives up on that message
+and says so in the room.
 
 ## Loops
 

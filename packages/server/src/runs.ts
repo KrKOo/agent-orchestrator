@@ -7,14 +7,12 @@ import {
   type RunStatus,
   workspaceHeldByRunner,
 } from "@orch/protocol";
-import { and, eq, gte, isNull, lt, max, type ExtractTablesWithRelations } from "drizzle-orm";
-import type { SQLiteBunTransaction } from "drizzle-orm/bun-sqlite/session";
-import { schema, type Db } from "./db";
+import { and, eq, gte, isNull, lt, max } from "drizzle-orm";
+import { schema, type Db, type Tx } from "./db";
 import type { Hub } from "./hub";
 
 const { runs, runSteps, runEvents, findings } = schema;
 
-type Tx = SQLiteBunTransaction<typeof schema, ExtractTablesWithRelations<typeof schema>>;
 type RunRecord = typeof schema.runs.$inferSelect;
 
 export const isTerminal = (s: RunStatus): boolean => TERMINAL_STATUSES.includes(s);

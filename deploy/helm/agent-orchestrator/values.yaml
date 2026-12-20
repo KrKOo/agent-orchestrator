@@ -26,13 +26,15 @@ server:
   config: {}
   # Rendered into a Secret when existingSecret is empty; empty values are left out.
   secrets:
-    sessionSecret: ""        # auth.mode "github": at least 32 characters
+    sessionSecret: ""        # auth.mode "github" or "password": at least 32 characters
+    authPassword: ""         # auth.mode "password": at least 12 characters
     githubToken: ""          # github.kind "pat"
     githubClientSecret: ""   # github.kind "app"
     githubWebhookSecret: ""  # github.kind "app"
     githubAppPrivateKey: ""  # github.kind "app": PEM
-  # Existing Secret with the keys session-secret, github-token, github-client-secret, github-webhook-secret,
-  # github-app.pem (only those the config needs).
+    matrixAccessToken: ""    # a matrix block in config
+  # Existing Secret with the keys session-secret, auth-password, github-token, github-client-secret,
+  # github-webhook-secret, github-app.pem, matrix-access-token (only those the config needs).
   existingSecret: ""
   persistence:
     size: 5Gi

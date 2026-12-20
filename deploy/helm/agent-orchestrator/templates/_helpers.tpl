@@ -72,8 +72,9 @@ http://localhost:7800
 {{- $cfg := deepCopy .Values.server.config -}}
 {{- $auth := $cfg.auth | default dict -}}
 {{- $github := $cfg.github | default dict -}}
-{{- if or (hasKey $auth "sessionSecret") (hasKey $github "token") (hasKey $github "clientSecret") (hasKey $github "webhookSecret") -}}
-{{- fail "server.config must not hold secrets (sessionSecret, token, clientSecret, webhookSecret): use server.secrets or server.existingSecret" -}}
+{{- $matrix := $cfg.matrix | default dict -}}
+{{- if or (hasKey $auth "sessionSecret") (hasKey $auth "password") (hasKey $github "token") (hasKey $github "clientSecret") (hasKey $github "webhookSecret") (hasKey $matrix "accessToken") -}}
+{{- fail "server.config must not hold secrets (sessionSecret, password, token, clientSecret, webhookSecret, matrix.accessToken): use server.secrets or server.existingSecret" -}}
 {{- end -}}
 {{- $_ := set $cfg "bind" "0.0.0.0:7800" -}}
 {{- $_ := set $cfg "dataDir" "/data" -}}

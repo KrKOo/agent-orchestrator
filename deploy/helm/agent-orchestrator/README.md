@@ -92,6 +92,9 @@ The server reads these from `ORCH_SESSION_SECRET`, `ORCH_GITHUB_TOKEN`, `ORCH_GI
 `ORCH_GITHUB_WEBHOOK_SECRET`; secrets in `server.config` are rejected at render time. `server.secrets` creates the
 Secret from values instead (they then live in the Helm release).
 
+`auth.mode: password` takes its `password` from `auth-password` (`ORCH_AUTH_PASSWORD`) and its `sessionSecret` from
+`session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`).
+
 See [`ci/example-values.yaml`](ci/example-values.yaml) for a complete production-shaped values file.
 
 ## Ingress

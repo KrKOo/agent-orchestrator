@@ -9,7 +9,7 @@ import { createDb, schema } from "./db";
 
 const USAGE = `Usage:
   bun packages/server/src/main.ts [serve]
-  bun packages/server/src/main.ts runner-token create --name <name> [--labels a,b] [--owner <github login>]
+  bun packages/server/src/main.ts runner-token create --name <name> [--labels a,b] [--owner <login>]
 
 Config: ORCH_SERVER_CONFIG (default ./orch.server.json)`;
 
@@ -24,11 +24,13 @@ function serve(config: ServerConfig): void {
   const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, websocket });
   deps.scheduler.start();
   deps.scheduler.kick();
+  void deps.matrix?.start();
   console.log(
     `[server] listening on http://${config.host}:${server.port} (public ${config.publicUrl}, data ${config.dataDir}, auth ${config.auth.mode})`,
   );
   const shutdown = (): void => {
     deps.scheduler.stop();
+    deps.matrix?.stop();
     void server.stop(true);
     deps.db.$client.close();
     process.exit(0);

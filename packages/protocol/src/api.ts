@@ -177,9 +177,13 @@ export interface ApiError {
 
 /** `GET /api/me`. With `authMode: "none"` there is no user. */
 export interface MeResponse {
-  authMode: "none" | "github";
+  authMode: "none" | "github" | "password";
   user: { id: string; login: string } | null;
 }
+
+/** `POST /auth/login` (password auth mode); answered with `MeResponse` on success, 401 otherwise. */
+export const LoginBody = z.object({ username: z.string(), password: z.string() });
+export type LoginBody = z.infer<typeof LoginBody>;
 
 /** Per-browser theme override; the server reads it when serving `/theme.css`. Absent = server default. */
 export const THEME_COOKIE = "orch_theme";

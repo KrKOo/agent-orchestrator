@@ -174,3 +174,24 @@ export const taskMessages = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.taskId, t.seq] })],
 );
+
+/**
+ * Matrix room bound to a task; a task may have several rooms. Indexed by task because every manager
+ * reply goes to all rooms of its task.
+ */
+export const matrixRooms = sqliteTable(
+  "matrix_rooms",
+  {
+    roomId: text("room_id").primaryKey(),
+    taskId: text("task_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("matrix_rooms_task_idx").on(t.taskId)],
+);
+
+/** Matrix bridge key/value state; `sync_since` = last `/sync` `next_batch`. */
+export const matrixState = sqliteTable("matrix_state", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});

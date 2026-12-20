@@ -80,6 +80,10 @@ export const ompAdapter: HarnessAdapter = {
       ...[...roles.entries()].map(([role, model]) => `  ${role}: ${yaml(model)}`),
       "tools:",
       `  approvalMode: ${run.definition.approval === "ask" ? "always-ask" : "yolo"}`,
+      // Verified on omp 18.22.2: with xdev on (its default) MCP tools are not function tools but `xd://` routes the
+      // agent invokes by writing JSON to a path. Agents told to "call submit_output" or a manager tool looked for a
+      // tool by that name, found none and gave up; off, the orchestrator tools are native `mcp__orchestrator_*` tools.
+      "  xdev: false",
       "async:",
       "  enabled: false",
     ].join("\n");

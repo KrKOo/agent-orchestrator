@@ -13,14 +13,14 @@ import {
   type PullRequestInput,
   type RunOverrides,
 } from "@orch/protocol";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { initialPullRunStatus, insertRun, pullRequestInput } from "./createRun";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
 import { GitHubError, parseIssueUrl, parsePullUrl } from "./github/api";
 import { isTerminal } from "./runs";
 
-const { runSteps } = schema;
+const { runs, runSteps } = schema;
 
 /** Operation result for REST/manager tools: an HTTP-shaped error, or `ok` plus op-specific data. */
 export type OpError = { ok: false; status: 400 | 403 | 404 | 409 | 502; body: { error: string } | { errors: string[] } };
@@ -188,6 +188,24 @@ export function cancelRun(deps: Pick<AppDeps, "runs">, runId: string): Op {
     default:
       return { ok: true };
   }
+}
+
+/** Moves a run waiting for approval (`awaiting_approval`) to the queue; `by` names the approver for the log. */
+export function approveRun(deps: Pick<AppDeps, "db" | "runs" | "scheduler">, runId: string, by: string): Op {
+  const approved = deps.db
+    .update(runs)
+    .set({ status: "queued" })
+    .where(and(eq(runs.id, runId), eq(runs.status, "awaiting_approval")))
+    .returning({ id: runs.id })
+    .all();
+  if (approved.length === 0) {
+    const run = deps.runs.get(runId);
+    if (!run) return { ok: false, status: 404, body: { error: "Run not found" } };
+    return { ok: false, status: 409, body: { error: `Run is ${run.status}, not awaiting approval` } };
+  }
+  console.log(`[runs] run ${runId} approved by ${by}`);
+  deps.scheduler.kick();
+  return { ok: true };
 }
 
 export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op {

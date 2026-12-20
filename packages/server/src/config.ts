@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { TaskSettings } from "@orch/protocol";
 import { z } from "zod";
 
 const AuthConfig = z.discriminatedUnion("mode", [
@@ -9,6 +10,15 @@ const AuthConfig = z.discriminatedUnion("mode", [
     /** GitHub logins allowed to sign in (compared case-insensitively). */
     allowedLogins: z.array(z.string().min(1)).min(1, "list at least one login"),
     /** HMAC-SHA256 key for the `orch_session` cookie. */
+    sessionSecret: z.string().min(32, "sessionSecret must be at least 32 characters"),
+  }),
+  z.object({
+    mode: z.literal("password"),
+    /** The single login; renaming it ends existing sessions. */
+    username: z.string().min(1),
+    /** Plaintext in the config file: protect the file like the other secrets. */
+    password: z.string().min(12, "password must be at least 12 characters"),
+    /** HMAC-SHA256 key for the `orch_session` cookie; rotate it to end existing sessions. */
     sessionSecret: z.string().min(32, "sessionSecret must be at least 32 characters"),
   }),
 ]);
@@ -48,6 +58,20 @@ const UiConfig = z.object({
   themesDir: z.string().min(1).nullable().default(null),
 });
 
+/** Matrix bot that controls tasks from chat rooms. Config errors name paths only, so the token never shows up in them. */
+const MatrixConfig = z.object({
+  homeserverUrl: z.url().transform(trimSlash),
+  /** Bot access token; never logged. */
+  accessToken: z.string().min(1),
+  /** Resolved via `/account/whoami` when omitted. */
+  userId: z.string().min(1).optional(),
+  /** Only these Matrix users may control the bot. */
+  allowedUsers: z.array(z.string().min(1)).min(1),
+  /** Settings of tasks created from Matrix. */
+  taskSettings: TaskSettings.optional(),
+  notifyRuns: z.boolean().default(false),
+});
+
 export const ServerConfigFile = z.object({
   bind: z
     .string()
@@ -58,11 +82,13 @@ export const ServerConfigFile = z.object({
   auth: AuthConfig.default({ mode: "none" }),
   github: GitHubConfig.nullable().default(null),
   ui: UiConfig.default({ theme: null, themesDir: null }),
+  matrix: MatrixConfig.nullable().default(null),
 });
 
 export type AuthConfig = z.infer<typeof AuthConfig>;
 export type GitHubConfig = z.infer<typeof GitHubConfig>;
 export type UiConfig = z.infer<typeof UiConfig>;
+export type MatrixConfig = z.infer<typeof MatrixConfig>;
 
 export const DEFAULT_MAX_CONCURRENT_PER_REPO = 2;
 
@@ -78,6 +104,7 @@ export interface ServerConfig {
   github: GitHubConfig | null;
   /** `themesDir` is absolute. */
   ui: UiConfig;
+  matrix: MatrixConfig | null;
 }
 
 export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
@@ -99,6 +126,7 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
     auth: cfg.auth,
     github: cfg.github?.kind === "app" ? { ...cfg.github, privateKeyPath: resolve(baseDir, cfg.github.privateKeyPath) } : cfg.github,
     ui: { theme: cfg.ui.theme, themesDir: cfg.ui.themesDir === null ? null : resolve(baseDir, cfg.ui.themesDir) },
+    matrix: cfg.matrix,
   };
 }
 
@@ -106,12 +134,14 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
 const SecretTargets = z.looseObject({
   auth: z.looseObject({ mode: z.unknown() }).optional(),
   github: z.looseObject({ kind: z.unknown() }).nullable().optional(),
+  matrix: z.looseObject({}).nullable().optional(),
 });
 
 /**
  * Overlays secrets from the environment onto the raw config file, so a deployment can keep them out of the file
  * (e.g. Kubernetes Secrets next to a ConfigMap). Each variable fills only the branch the file selects (auth mode,
- * GitHub credential kind) and wins over the file; empty values are ignored. Zod validates the merged result.
+ * GitHub credential kind, a `matrix` block) and wins over the file; empty values are ignored. Zod validates the merged
+ * result.
  */
 export function applySecretEnv(raw: unknown, env: Record<string, string | undefined>): unknown {
   const parsed = SecretTargets.safeParse(raw);
@@ -119,16 +149,25 @@ export function applySecretEnv(raw: unknown, env: Record<string, string | undefi
   if (!parsed.success) return raw;
   const out = { ...parsed.data };
   const fill = <T extends object>(obj: T, key: string, name: string): T => (env[name] ? { ...obj, [key]: env[name] } : obj);
-  if (out.auth?.mode === "github") out.auth = fill(out.auth, "sessionSecret", "ORCH_SESSION_SECRET");
+  if (out.auth?.mode === "github" || out.auth?.mode === "password") out.auth = fill(out.auth, "sessionSecret", "ORCH_SESSION_SECRET");
+  if (out.auth?.mode === "password") out.auth = fill(out.auth, "password", "ORCH_AUTH_PASSWORD");
   if (out.github?.kind === "pat") out.github = fill(out.github, "token", "ORCH_GITHUB_TOKEN");
   if (out.github?.kind === "app") {
     out.github = fill(fill(out.github, "clientSecret", "ORCH_GITHUB_CLIENT_SECRET"), "webhookSecret", "ORCH_GITHUB_WEBHOOK_SECRET");
   }
+  if (out.matrix) out.matrix = fill(out.matrix, "accessToken", "ORCH_MATRIX_ACCESS_TOKEN");
   return out;
 }
 
 /** Every variable `applySecretEnv` reads. */
-export const SECRET_ENV_NAMES = ["ORCH_SESSION_SECRET", "ORCH_GITHUB_TOKEN", "ORCH_GITHUB_CLIENT_SECRET", "ORCH_GITHUB_WEBHOOK_SECRET"] as const;
+export const SECRET_ENV_NAMES = [
+  "ORCH_SESSION_SECRET",
+  "ORCH_AUTH_PASSWORD",
+  "ORCH_GITHUB_TOKEN",
+  "ORCH_GITHUB_CLIENT_SECRET",
+  "ORCH_GITHUB_WEBHOOK_SECRET",
+  "ORCH_MATRIX_ACCESS_TOKEN",
+] as const;
 
 /**
  * Reads `ORCH_SERVER_CONFIG` (default `./orch.server.json`); a missing file means all defaults. Secrets may come
