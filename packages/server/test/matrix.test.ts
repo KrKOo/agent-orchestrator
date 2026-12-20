@@ -186,6 +186,18 @@ describe("MatrixService", () => {
     deps.tasks.update(id, { status: "done" });
     await svc.flush();
     expect(sent.at(-1)!.body).toContain("is done");
+
+    // A change made from one room is muted there only: another room bound to the task still hears of it.
+    const other = "!other:ex.org";
+    svc.bind(other, id);
+    await svc.flush();
+    const before = sent.length;
+    await say("!reopen");
+    // The notice is queued during the write, before the reply: rooms have separate send queues.
+    expect(sent.slice(before).map((s) => [s.roomId, s.body])).toEqual([
+      [other, 'Task "Test task" is active again.'],
+      [ROOM, 'Task "Test task" is reopened.'],
+    ]);
   });
 
   test("!status and !runs show child runs and their PRs", async () => {

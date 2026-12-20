@@ -75,17 +75,17 @@ describe("Matrix run controls", () => {
     emit("intervention.request", GATE, "gate");
     const out = (await say("!requests"))[0]!;
     expect(out).toContain(
-      `${SHORT} permission perm1 — Edit file {"path":"a.ts"} — options: allow_once (Allow), allow_always (Always), reject_once (Reject) → !allow ${SHORT} allow_once · !deny ${SHORT}`,
+      `${SHORT} permission perm1 — Edit file {"path":"a.ts"} — options: allow_once (Allow), allow_always (Always), reject_once (Reject) → !allow ${SHORT}#perm1 allow_once · !deny ${SHORT}#perm1`,
     );
     expect(out).toContain(
-      `${SHORT} intervention gate1 [step gate] — "Which DB?" — choices: pg (Postgres), lite (SQLite) → !continue ${SHORT} <choice> · !answer ${SHORT} <text>`,
+      `${SHORT} intervention gate1 [step gate] — "Which DB?" — choices: pg (Postgres), lite (SQLite) → !continue ${SHORT}#gate1 <choice> · !answer ${SHORT}#gate1 <text>`,
     );
 
     // From a room bound elsewhere, the task selector reaches it and the commands carry the task part.
     const ref = `01JTASKA/${SHORT}`;
     const other = (await say("!requests 01jtask", ALICE, OTHER_ROOM))[0]!;
-    expect(other).toContain(`→ !allow ${ref} allow_once · !deny ${ref}`);
-    expect(await say(`!deny ${ref}`, ALICE, OTHER_ROOM)).toEqual([`Denied Reject (reject_once) on ${ref}.`]);
+    expect(other).toContain(`→ !allow ${ref}#perm1 allow_once · !deny ${ref}#perm1`);
+    expect(await say(`!deny ${ref}#PERM1`, ALICE, OTHER_ROOM)).toEqual([`Denied Reject (reject_once) on ${ref}#perm1: Edit file {"path":"a.ts"}`]);
   });
 
   test("the task part of a reference grows until no other task shares it", async () => {
@@ -95,8 +95,8 @@ describe("Matrix run controls", () => {
     emit("acp.permission_request", PERM, "impl");
     const ref = `01JTASKAA/${SHORT}`;
     const listing = (await say(`!requests ${TASK}`, ALICE, OTHER_ROOM))[0]!;
-    expect(listing).toContain(`→ !allow ${ref} allow_once · !deny ${ref}`);
-    expect(await say(`!allow ${ref}`, ALICE, OTHER_ROOM)).toEqual([`Allowed Allow (allow_once) on ${ref}.`]);
+    expect(listing).toContain(`→ !allow ${ref}#perm1 allow_once · !deny ${ref}#perm1`);
+    expect(await say(`!allow ${ref}`, ALICE, OTHER_ROOM)).toEqual([`Allowed Allow (allow_once) on ${ref}#perm1: Edit file {"path":"a.ts"}`]);
   });
 
   test("!answer chats with the gate's session through the REST schema", async () => {
@@ -162,26 +162,55 @@ describe("Matrix run controls", () => {
       },
       "impl",
     );
+    // Two open: a bare `!allow` must not guess which one the user read.
+    const both = (await say(`!allow ${SHORT}`))[0]!;
+    expect(both).toStartWith(`${SHORT} has 2 open permission requests; name one:`);
+    expect(both).toContain(`!allow ${SHORT}#perm2 <option>`);
     // A reject option is not something to allow: no answer goes out (the frame list below would show one).
-    expect(await say(`!allow ${SHORT} reject_once`)).toEqual([
-      `${SHORT}'s request has no allow option "reject_once": !allow ${SHORT} <option>. Allow options: allow_once (Allow), allow_always (Always)`,
+    expect(await say(`!allow ${SHORT}#perm1 reject_once`)).toEqual([
+      `${SHORT}#perm1 has no allow option "reject_once": !allow ${SHORT}#perm1 <option>. Allow options: allow_once (Allow), allow_always (Always)`,
     ]);
     expect(link.of("permission.respond")).toHaveLength(0);
-    expect(await say(`!allow ${SHORT}`)).toEqual([`Allowed Allow (allow_once) on ${SHORT}. (1 more open)`]);
+    expect(await say(`!allow ${SHORT}#perm1`)).toEqual([`Allowed Allow (allow_once) on ${SHORT}#perm1: Edit file {"path":"a.ts"}`]);
     emit("acp.permission_resolved", { requestId: "perm1", optionId: "allow_once" }, "impl");
 
     expect((await say(`!allow ${SHORT}`))[0]).toBe(
-      `Name the option to allow: !allow ${SHORT} <option>. Allow options: a1 (Always here), a2 (Always everywhere)`,
+      `Name the option to allow: !allow ${SHORT}#perm2 <option>. Allow options: a1 (Always here), a2 (Always everywhere)`,
     );
     expect((await say(`!allow ${SHORT} nope`))[0]).toContain(`has no allow option "nope"`);
-    expect(await say(`!allow ${SHORT} a2`)).toEqual([`Allowed Always everywhere (a2) on ${SHORT}.`]);
+    expect(await say(`!allow ${SHORT} a2`)).toEqual([`Allowed Always everywhere (a2) on ${SHORT}#perm2: Run shell`]);
     // No reject option: the denial carries no option.
-    expect(await say(`!deny ${SHORT}`)).toEqual([`Denied on ${SHORT}.`]);
+    expect(await say(`!deny ${SHORT}`)).toEqual([`Denied on ${SHORT}#perm2: Run shell`]);
     expect(link.of("permission.respond").map((m) => [m.requestId, m.optionId])).toEqual([
       ["perm1", "allow_once"],
       ["perm2", "a2"],
       ["perm2", null],
     ]);
+  });
+
+  test("a command naming a request no longer open answers nothing, even if another one is open now", async () => {
+    const { say, emit, link } = world({ handler: "manager" });
+    emit("acp.permission_request", PERM, "impl");
+    emit("intervention.request", GATE, "gate");
+    // The manager answers both while the user reads them; the run then asks again.
+    emit("acp.permission_resolved", { requestId: "perm1", optionId: "allow_once" }, "impl");
+    emit("intervention.resolved", { requestId: "gate1", action: "continue", choice: "pg" }, "gate");
+    emit("acp.permission_request", { ...PERM, requestId: "perm2", toolCall: { title: "Run shell" } }, "impl");
+    emit("intervention.request", { ...GATE, requestId: "gate2" }, "gate");
+
+    const stale = "is not an open";
+    expect((await say(`!allow ${SHORT}#perm1 allow_once`))[0]).toContain(`${SHORT}#perm1 ${stale} permission request`);
+    expect((await say(`!deny ${SHORT}#perm1`))[0]).toContain(stale);
+    expect((await say(`!continue ${SHORT}#gate1 pg`))[0]).toContain(`${SHORT}#gate1 ${stale} intervention`);
+    expect((await say(`!answer ${SHORT}#gate1 use pg`))[0]).toContain(stale);
+    expect(link.of("permission.respond")).toHaveLength(0);
+    expect(link.of("intervention.respond")).toHaveLength(0);
+
+    expect(await say(`!continue ${SHORT}#gate2 pg`)).toEqual([`Continued ${SHORT} with "Postgres".`]);
+    expect(link.of("intervention.respond")).toEqual([
+      { t: "intervention.respond", runId: RUN, requestId: "gate2", action: "continue", choice: "pg" },
+    ]);
+    expect(await say(`!retry ${SHORT}#perm2`)).toEqual([`No child run of task "Login" matches "${SHORT}#perm2".`]);
   });
 
   test("!retry and !cancel reach only the task's own worker runs", async () => {
@@ -230,7 +259,7 @@ describe("Matrix run controls", () => {
     await svc.flush();
     const notices = sent.slice(before).filter((s) => s.body.startsWith("[permission]"));
     expect(notices.map((s) => s.body)).toEqual([
-      `[permission] ${SHORT} permission perm1 — Edit file {"path":"a.ts"} — options: allow_once (Allow), allow_always (Always), reject_once (Reject) → !allow ${SHORT} allow_once · !deny ${SHORT}`,
+      `[permission] ${SHORT} permission perm1 — Edit file {"path":"a.ts"} — options: allow_once (Allow), allow_always (Always), reject_once (Reject) → !allow ${SHORT}#perm1 allow_once · !deny ${SHORT}#perm1`,
     ]);
   });
 
@@ -242,6 +271,6 @@ describe("Matrix run controls", () => {
     emit("run.status", { status: "awaiting_input" });
     await svc.flush();
     const notices = sent.slice(before).filter((s) => s.body.startsWith("[awaiting_user]"));
-    expect(notices.map((s) => s.body)).toEqual([`[awaiting_user] ${SHORT} intervention gate2 [step plain] — "Ok?" → !continue ${SHORT}`]);
+    expect(notices.map((s) => s.body)).toEqual([`[awaiting_user] ${SHORT} intervention gate2 [step plain] — "Ok?" → !continue ${SHORT}#gate2`]);
   });
 });
