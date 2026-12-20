@@ -163,7 +163,7 @@ Accounts → orch-bot), or rotate it by generating a new one first.
 
 3. Run a flow with a `local_path` workspace on `/srv/work/artifacts` (`isolation: worktree`) that ends with a
    `git_commit` step and **no** `git_push` (it is GitHub-only). The commit lands on the run's branch
-   `orch/<first 10 chars of the run id, lowercased>`, shown in the run view.
+   `orch/<run id, lowercased>` (`<id>` below), shown in the run view.
 4. Push and review:
 
    ```sh
