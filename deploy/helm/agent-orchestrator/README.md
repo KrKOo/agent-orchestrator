@@ -100,7 +100,14 @@ The server reads these from `ORCH_SESSION_SECRET`, `ORCH_GITHUB_TOKEN`, `ORCH_GI
 Secret from values instead (they then live in the Helm release).
 
 `auth.mode: password` takes its `password` from `auth-password` (`ORCH_AUTH_PASSWORD`) and its `sessionSecret` from
-`session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`).
+`session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`),
+a `gitea` block its `token` from `gitea-token` (`ORCH_GITEA_TOKEN`).
+
+`server.config.gitea` (`url`, `org`) names the one Gitea organization the server accepts workspaces from. It only
+prepares the server: runners do not support Gitea workspaces yet, so a run on one fails. It is independent of the
+top-level `gitea.*` values, which deploy an instance: set it by hand for that instance too. One `url` is meant for the
+server, the runners and the user's browser, so it must be the browser-facing address and reachable from the server and
+runner pods. The token reaches everything its Gitea user can, so use a dedicated user limited to that organization.
 
 See [`ci/example-values.yaml`](ci/example-values.yaml) for a complete production-shaped values file.
 

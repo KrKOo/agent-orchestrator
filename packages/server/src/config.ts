@@ -72,6 +72,30 @@ const MatrixConfig = z.object({
   notifyRuns: z.boolean().default(false),
 });
 
+/**
+ * The one Gitea instance runs may use, limited to one organization. The same `url` serves the server (API), the
+ * runners (clone and push) and the user's browser (pull request links), so it must resolve and be reachable from all
+ * three. Config errors name paths only, so the token never shows up in them.
+ */
+const GiteaConfig = z.object({
+  /** Base URL, a path prefix included; http(s) only. */
+  url: z.url({ protocol: /^https?$/, error: "must be an http(s) URL" }).transform((value, ctx) => {
+    const u = new URL(value);
+    if (u.username || u.password || u.search || u.hash) {
+      ctx.addIssue({ code: "custom", message: "must not contain credentials, a query or a fragment" });
+      return z.NEVER;
+    }
+    return trimSlash(u.origin + u.pathname);
+  }),
+  /** Workspace repositories must belong to this organization. */
+  org: z
+    .string()
+    .regex(/^[^/\s]+$/, "org must be a single name")
+    .refine((o) => o !== "." && o !== "..", "invalid organization"),
+  /** Access token of a dedicated Gitea user; never logged. */
+  token: z.string().min(1),
+});
+
 export const ServerConfigFile = z.object({
   bind: z
     .string()
@@ -83,12 +107,14 @@ export const ServerConfigFile = z.object({
   github: GitHubConfig.nullable().default(null),
   ui: UiConfig.default({ theme: null, themesDir: null }),
   matrix: MatrixConfig.nullable().default(null),
+  gitea: GiteaConfig.nullable().default(null),
 });
 
 export type AuthConfig = z.infer<typeof AuthConfig>;
 export type GitHubConfig = z.infer<typeof GitHubConfig>;
 export type UiConfig = z.infer<typeof UiConfig>;
 export type MatrixConfig = z.infer<typeof MatrixConfig>;
+export type GiteaConfig = z.infer<typeof GiteaConfig>;
 
 export const DEFAULT_MAX_CONCURRENT_PER_REPO = 2;
 
@@ -105,6 +131,8 @@ export interface ServerConfig {
   /** `themesDir` is absolute. */
   ui: UiConfig;
   matrix: MatrixConfig | null;
+  /** `url` has no trailing slash. */
+  gitea: GiteaConfig | null;
 }
 
 export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
@@ -127,6 +155,7 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
     github: cfg.github?.kind === "app" ? { ...cfg.github, privateKeyPath: resolve(baseDir, cfg.github.privateKeyPath) } : cfg.github,
     ui: { theme: cfg.ui.theme, themesDir: cfg.ui.themesDir === null ? null : resolve(baseDir, cfg.ui.themesDir) },
     matrix: cfg.matrix,
+    gitea: cfg.gitea,
   };
 }
 
@@ -135,13 +164,14 @@ const SecretTargets = z.looseObject({
   auth: z.looseObject({ mode: z.unknown() }).optional(),
   github: z.looseObject({ kind: z.unknown() }).nullable().optional(),
   matrix: z.looseObject({}).nullable().optional(),
+  gitea: z.looseObject({}).nullable().optional(),
 });
 
 /**
  * Overlays secrets from the environment onto the raw config file, so a deployment can keep them out of the file
  * (e.g. Kubernetes Secrets next to a ConfigMap). Each variable fills only the branch the file selects (auth mode,
- * GitHub credential kind, a `matrix` block) and wins over the file; empty values are ignored. Zod validates the merged
- * result.
+ * GitHub credential kind, a `matrix` or `gitea` block) and wins over the file; empty values are ignored. Zod validates
+ * the merged result.
  */
 export function applySecretEnv(raw: unknown, env: Record<string, string | undefined>): unknown {
   const parsed = SecretTargets.safeParse(raw);
@@ -156,6 +186,7 @@ export function applySecretEnv(raw: unknown, env: Record<string, string | undefi
     out.github = fill(fill(out.github, "clientSecret", "ORCH_GITHUB_CLIENT_SECRET"), "webhookSecret", "ORCH_GITHUB_WEBHOOK_SECRET");
   }
   if (out.matrix) out.matrix = fill(out.matrix, "accessToken", "ORCH_MATRIX_ACCESS_TOKEN");
+  if (out.gitea) out.gitea = fill(out.gitea, "token", "ORCH_GITEA_TOKEN");
   return out;
 }
 
@@ -167,6 +198,7 @@ export const SECRET_ENV_NAMES = [
   "ORCH_GITHUB_CLIENT_SECRET",
   "ORCH_GITHUB_WEBHOOK_SECRET",
   "ORCH_MATRIX_ACCESS_TOKEN",
+  "ORCH_GITEA_TOKEN",
 ] as const;
 
 /**

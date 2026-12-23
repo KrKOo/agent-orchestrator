@@ -377,7 +377,7 @@ describe.skipIf(!helm)("helm chart", () => {
   test("no ConfigMap carries a secret, and the chart renders no Secret for Gitea", () => {
     const sentinels: Record<string, string> = {};
     const args = ["-f", GITEA, "--set", "runners.list[0].name=a", "--set", "runners.list[0].id=R1"];
-    for (const key of ["sessionSecret", "authPassword", "githubToken", "githubClientSecret", "githubWebhookSecret", "githubAppPrivateKey", "matrixAccessToken"]) {
+    for (const key of ["sessionSecret", "authPassword", "githubToken", "githubClientSecret", "githubWebhookSecret", "githubAppPrivateKey", "matrixAccessToken", "giteaToken"]) {
       sentinels[key] = `sentinel-${key}-7f3a9c`;
       args.push("--set", `server.secrets.${key}=${sentinels[key]}`);
     }
@@ -417,6 +417,7 @@ describe.skipIf(!helm)("helm chart", () => {
       [["--set", "gitea.enabled=true", "--set", "gitea.image.tag=latest"], "gitea.image.tag must pin a version"],
       [["--set", "gitea.enabled=true", "--set", "gitea.server.rootUrl=https://other.example.com/"], "must equal gitea.server.domain"],
       [["--set", "gitea.enabled=true", "--set", "gitea.service.ssh.port=22"], "gitea.service.ssh: SSH is disabled"],
+      [["--set", "server.config.gitea.token=t"], "server.config must not hold secrets"],
     ] as const) {
       const { code, out } = run(["template", "rel", CHART, "-n", "orch", ...args]);
       expect(code).not.toBe(0);

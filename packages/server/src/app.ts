@@ -14,6 +14,7 @@ import { requireSession, sessionUser } from "./auth/session";
 import { DEFAULT_MAX_CONCURRENT_PER_REPO, type ServerConfig } from "./config";
 import { createDb, type Db } from "./db";
 import type { AppDeps } from "./deps";
+import { GiteaApi } from "./gitea/api";
 import { GitHubApi } from "./github/api";
 import { CheckReporter } from "./github/checks";
 import { credentialsFromConfig, type GitHubCredentials } from "./github/credentials";
@@ -41,6 +42,8 @@ export interface DepsOptions {
   builtinThemesDir?: string;
   /** Homeserver `fetch` of the Matrix bridge; tests inject a fake. */
   matrixFetch?: typeof fetch;
+  /** `fetch` of the Gitea API client; tests inject a fake. */
+  giteaFetch?: typeof fetch;
 }
 
 /**
@@ -68,6 +71,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.credentials = opts.credentials ?? credentialsFromConfig(gh);
   deps.github = opts.github ?? (gh ? new GitHubApi(fetch, gh.apiBaseUrl, gh.webBaseUrl) : new GitHubApi());
   deps.webhooks = gh?.kind === "app" ? new Webhooks({ secret: gh.webhookSecret }) : null;
+  deps.gitea = config.gitea ? new GiteaApi(config.gitea.url, config.gitea.token, opts.giteaFetch) : null;
   deps.webDist = opts.webDist ?? DEFAULT_WEB_DIST;
   deps.themes = new ThemeStore(opts.builtinThemesDir ?? DEFAULT_THEMES_DIR, config.ui.themesDir);
   deps.tasks = tasks;

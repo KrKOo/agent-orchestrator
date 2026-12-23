@@ -32,7 +32,7 @@ export const DEFAULT_LOCAL_WORKSPACE: LocalPathWorkspace = {
   access: "rw",
 };
 
-export const DEFAULT_GITHUB_REPO_WORKSPACE: GitHubRepoWorkspace = { kind: "github_repo", repo: "", access: "rw" };
+export const DEFAULT_GITHUB_REPO_WORKSPACE: GitHubRepoWorkspace = { kind: "github_repo", host: "github", repo: "", access: "rw" };
 
 /** Switches a non-PR flow's workspace kind, dropping the workspace bindings the new kind has no field for. */
 function withWorkspaceKind(def: FlowDefinition, kind: "local_path" | "github_repo"): FlowDefinition {

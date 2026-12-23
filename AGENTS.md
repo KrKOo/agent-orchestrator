@@ -8,7 +8,7 @@ Glossary:
 - **flow**: versioned pipeline definition (zod `FlowDefinition`).
 - **run**: one execution of a flow; it has one `run_steps` row per step.
 - **runner**: worker host that executes runs.
-- **workspace**: where a run works: a git worktree or direct mount of a host path (`local_path`), a PR checkout (`github_checkout`), or a GitHub repo prepared in the runner data dir (`github_repo`).
+- **workspace**: where a run works: a git worktree or direct mount of a host path (`local_path`), a PR checkout (`github_checkout`), or a GitHub repo prepared in the runner data dir (`github_repo`). The protocol and server also accept `host: "gitea"` on `github_repo`; the runner does not support it yet, so such a run fails.
 - **intervention**: step that pauses the run (`awaiting_input`) for human chat; optionally offers choices; the pick is `structured.choice`.
 - **loop**: step (`kind: "loop"`) that jumps back to an earlier step `to`, repeating the body up to `maxIterations` (stop: fixed count, a body value, or ask).
 - **condition**: step (`kind: "condition"`, "If…") that compares a template path (`ref`) and runs its then-block (through `thenEnd`) or its optional else-block (through `elseEnd`); the other branch is `skipped`.
@@ -42,12 +42,12 @@ flowchart LR
   5. `RunService.ingest` (`runs.ts`) persists into `run_events` and projects into `runs`/`run_steps`/`findings`.
   6. `Hub` (`hub.ts`) fans out to browser subscribers.
   - `runs.definition` is the run's own copy of the flow; `PUT /api/runs/:id/models` rewrites its `harness` models even while the run is live. For a live run the holding runner switches first (`job.setModels`); its `run.models` event is projected into `runs.definition` too, so the stored models follow the runner even when the API call timed out.
-- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 10`):
+- **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 11`):
   - Handshake: `hello` → `welcome {lastAckedSeq}` → runner replays its outbox → `replayed`. The server assigns no jobs before `replayed` (`hub.setReplayed`). On `welcome` the runner reconciles (`JobManager.reconcileHeld`): runs listed that it has no job for (it restarted) are reported as `job.rejected` `runner_restarted`, so they end with a `run.status` event instead of staying live; local jobs the server no longer lists (it ended them) are silenced and aborted, freeing their slot.
   - Events are at-least-once, deduped by `(runId, seq)`, and acked via `job.ack`.
   - The runner re-sends `hello` when capabilities change (skills/commands rescan, gateway models).
 - **RPC**:
-  - runner→server: `github.token`, `github.createPullRequest`, `github.createComment`, `manager.tool`. Authorization lives in `server/src/ws/runner.ts:handleRunnerRpc` (`manager.tool`: `manager-tools.ts`). Comment targets are resolved server-side, never taken from the runner.
+  - runner→server: `github.token`, `github.createPullRequest`, `github.createComment`, `gitea.token`, `gitea.createPullRequest`, `manager.tool`. Authorization lives in `server/src/ws/runner.ts:handleRunnerRpc` (`manager.tool`: `manager-tools.ts`). Comment targets are resolved server-side, never taken from the runner. `gitea.*` is only for owner runs outside tasks on their own `github_repo` workspace with `host: "gitea"`; the Gitea token itself is not repo-scoped, so it must stay out of sandboxes. The server implements `gitea.*`, but no runner calls it yet.
   - server→runner: `fs.list` and `job.setModels` (`Hub.rpc`, typed by `ServerRpcMethods`). `DELETE /api/runners/:id` sends `job.cancel` for held runs, deletes the row (revoking the token) and closes the link with 4401 (`Hub.disconnectRunner`).
 - **Tasks** (`protocol/src/task.ts`, `server/src/tasks.ts`, `manager.ts`, `manager-tools.ts`, `runner/src/manager-loop.ts`):
   - `task_messages` is both the chat log and the manager's inbox: `user`/`event` rows with `seq > tasks.inboxAckedSeq` are unconsumed. `TaskService.deliverInbox` sends all of them as `manager.inbox` to the runner holding the live manager run (or starts one); a new manager gets them right behind its `job.assign` (`Scheduler.managerAssigned`), and they are re-sent on the manager's `running` and on runner `replayed` until the runner reports `manager.consumed` (runner dedupes by seq).
@@ -73,7 +73,7 @@ flowchart LR
 | Path | Purpose |
 |---|---|
 | `packages/protocol/src` | Pure zod schemas shared by everything: `flow.ts` (Step union, Workspace/Sandbox/Trigger), `events.ts` (`RunEvent`, `RUN_STATUSES`), `wire.ts`, `api.ts` (REST DTOs), `task.ts` (tasks, manager tools, run overrides), `template.ts` |
-| `packages/server/src` | `api/` REST routes, `ws/` runner + browser sockets, `github/` (webhook, credentials, checks, report, sanitize), `auth/` (HMAC cookie session, OAuth), `db/` (drizzle schema + migrator) |
+| `packages/server/src` | `api/` REST routes, `ws/` runner + browser sockets, `github/` (webhook, credentials, checks, report, sanitize), `gitea/` (API client, workspace check), `auth/` (HMAC cookie session, OAuth), `db/` (drizzle schema + migrator) |
 | `packages/server/drizzle/` | Generated SQL migrations `0000_init.sql`…; applied automatically at startup |
 | `packages/runner/src` | `connection.ts` (WS + backoff + RPC), `outbox.ts` (durable seq'd events), `job.ts`, `acp-session.ts`, `harness/omp.ts`, `sandbox/`, `gateway.ts` (supervises `omp auth-broker`/`auth-gateway`), `mcp-output.ts`, `workspace.ts`, `git.ts`, `fs-rpc.ts`, `library.ts` (skills/commands scan) |
 | `packages/web/src` | `main.tsx` (router + QueryClient), `routes/` (Flows, FlowEditor, Runs, RunView, Runners), `components/`, `api.ts`, `ws.ts`, `runState.ts` |
@@ -139,7 +139,7 @@ There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tes
 - Entry points: `packages/server/src/main.ts` (`serve` | `runner-token create`), `packages/runner/src/main.ts`, `packages/web/src/main.tsx`.
 - Wiring: `packages/server/src/app.ts`. WS routes are registered **before** REST so `/api/runs/:id/stream` isn't shadowed; the `*` fallback serves `packages/web/dist`.
 - Config parsing:
-  - `packages/server/src/config.ts`: `ORCH_SERVER_CONFIG`, default `./orch.server.json`; a missing file means all defaults; relative paths resolve against the config file's directory; `auth.mode:"github"` requires `github.kind:"app"`. `ORCH_SESSION_SECRET`, `ORCH_AUTH_PASSWORD`, `ORCH_GITHUB_TOKEN`, `ORCH_GITHUB_CLIENT_SECRET`, `ORCH_GITHUB_WEBHOOK_SECRET`, `ORCH_MATRIX_ACCESS_TOKEN` override the file's secrets in the branch it selects (`applySecretEnv`, before zod).
+  - `packages/server/src/config.ts`: `ORCH_SERVER_CONFIG`, default `./orch.server.json`; a missing file means all defaults; relative paths resolve against the config file's directory; `auth.mode:"github"` requires `github.kind:"app"`. `ORCH_SESSION_SECRET`, `ORCH_AUTH_PASSWORD`, `ORCH_GITHUB_TOKEN`, `ORCH_GITHUB_CLIENT_SECRET`, `ORCH_GITHUB_WEBHOOK_SECRET`, `ORCH_MATRIX_ACCESS_TOKEN`, `ORCH_GITEA_TOKEN` override the file's secrets in the branch it selects (`applySecretEnv`, before zod).
   - `packages/runner/src/config.ts`: `ORCH_RUNNER_CONFIG`, default `~/.agent-orchestrator/runner.json`. `ORCH_RUNNER_TOKEN` overrides `token` (scrubbed from omp's env in `gateway.ts`). `sandbox.kubernetes` defaults come from the pod (`resolveKubernetesConfig`: service-account namespace, `POD_IP`, `NODE_NAME`).
 - Example configs: `deploy/orch.server.example.json`, `deploy/runner.example.json`, `deploy/runner.laptop.example.json`, `deploy/runner.kubernetes.example.json`. Local `orch.server.json` / `orch.runner.json` are gitignored and may hold secrets; never commit or print them.
 - `packages/web/vite.config.ts`: dev proxy for `/api` and `/auth` (rewrites Origin to the server's), plus regex key `^/runner/ws$` so the `/runners` SPA route isn't proxied.

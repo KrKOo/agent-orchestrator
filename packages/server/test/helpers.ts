@@ -20,6 +20,8 @@ export function testDeps(
     builtinThemesDir?: string;
     /** Homeserver `fetch` of the Matrix bridge (needs a `matrix` entry in `config`). */
     matrixFetch?: typeof fetch;
+    /** `fetch` of the Gitea API client (needs a `gitea` entry in `config`). */
+    giteaFetch?: typeof fetch;
   } = {},
 ): AppDeps {
   const config = parseServerConfig({ dataDir: "/nonexistent", ...opts.config }, "/");
@@ -30,6 +32,7 @@ export function testDeps(
     ...(opts.credentials ? { credentials: opts.credentials } : {}),
     ...(opts.fetch ? { github: new GitHubApi(opts.fetch, TEST_API, TEST_WEB) } : {}),
     ...(opts.matrixFetch ? { matrixFetch: opts.matrixFetch } : {}),
+    ...(opts.giteaFetch ? { giteaFetch: opts.giteaFetch } : {}),
   });
 }
 

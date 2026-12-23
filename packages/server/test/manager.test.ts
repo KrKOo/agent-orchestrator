@@ -589,12 +589,12 @@ describe("manager.tool authorization", () => {
     expect(listed.map((f) => f.flowId)).toEqual([inside]);
   });
 
-  test("github_repo flows are hidden from the manager and refused for child runs", async () => {
-    const deps = testDeps();
+  test.each(["github", "gitea"])("github_repo flows on %s are hidden from the manager and refused for child runs", async (host) => {
+    const deps = testDeps({ config: { gitea: { url: "https://git.test", org: "acme", token: "t" } } });
     const { managerRunId } = await createTask(deps, client(deps));
     const now = Date.now();
     const definition = flowDef({
-      workspace: { kind: "github_repo", repo: "acme/app" },
+      workspace: { kind: "github_repo", host, repo: "acme/app" },
       steps: [{ id: "p", name: "P", kind: "prompt", prompt: "work" }],
     });
     const flowId = `gh-repo-${now}`;
