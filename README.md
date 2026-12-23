@@ -298,6 +298,17 @@ Status changes (needs input, done, active again) arrive as notices, except those
 an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
 the room to it; without `taskSettings` the bot answers with a hint.
 
+Manager replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
+breaks, headings, emphasis, `~~strikethrough~~` (a single `~` stays literal), inline and fenced code, quotes, ordered,
+nested and task lists, tables, rules and links. Raw HTML is shown as text, images become links, and only `http(s)` and
+`mailto` links are kept. Table cells beyond the header's columns are joined into the last one. A long reply is split into
+several messages. A fence cut by a split is closed and reopened in the same quotes and list items, unless it is nested
+deeper than a few levels or made of more than 64 backticks or tildes. A list item continued in a later message repeats
+its markers (and those of the items around it) where the text would otherwise become code, leave the item or swallow the
+items below it. A table cut by a split loses its header in the later message. A reference link whose definition lands in
+another message stays literal, and a definition no link uses (`[TODO]: rebase`) is shown as text. Command replies and
+notices are plain text.
+
 **History.** `!history` posts the newest page of the room's task's chat: user and manager messages (questions with their
 choices) and run events as one-line summaries, without their details or any child-run output. A page holds at most 20
 entries and about 10,000 characters; a message over 1,500 characters is cut, with a note that the web UI has the full
