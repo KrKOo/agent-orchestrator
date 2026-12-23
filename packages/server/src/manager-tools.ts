@@ -445,7 +445,7 @@ function assertTaskPr(deps: ManagerToolDeps, task: TaskRecord, repo: string, num
   if (task.integration[repo]?.finalPr?.number === number) return;
   const workers = deps.tasks.db.select().from(runs).where(and(eq(runs.taskId, task.id), eq(runs.role, "worker"))).all();
   for (const w of workers) {
-    for (const url of childPrUrls(deps.tasks.db, w)) {
+    for (const url of childPrUrls(deps.tasks.db, w, ["github_pr"])) {
       const ref = parsePullUrl(url);
       if (ref !== null && sameRepo(ref.repo, repo) && ref.number === number) return;
     }

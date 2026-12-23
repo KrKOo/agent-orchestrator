@@ -33,6 +33,7 @@ export const KIND_LABEL: Record<Step["kind"], string> = {
   git_commit: "Git commit",
   git_push: "Git push",
   github_pr: "GitHub PR",
+  gitea_pr: "Gitea PR",
   intervention: "Intervention",
   github_comment: "GitHub comment",
   loop: "Repeat from…",
@@ -645,9 +646,9 @@ export function StepPanel({
 
       {step.kind === "git_commit" && refSelect("Commit message from", step.messageFrom, "messageFrom")}
       {step.kind === "git_push" && (
-        <p className="muted small">Pushes the run branch to the GitHub origin remote using server-held credentials.</p>
+        <p className="muted small">Pushes the run branch to the workspace's GitHub or Gitea repository using server-held credentials.</p>
       )}
-      {step.kind === "github_pr" && (
+      {(step.kind === "github_pr" || step.kind === "gitea_pr") && (
         <>
           {refSelect("Title from (first line)", step.titleFrom, "titleFrom")}
           {refSelect("Body from", step.bodyFrom, "bodyFrom")}

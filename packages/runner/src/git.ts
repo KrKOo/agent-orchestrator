@@ -1,5 +1,5 @@
 import { constants, existsSync } from "node:fs";
-import { mkdir, open, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isSafeBranch } from "@orch/protocol";
@@ -353,6 +353,45 @@ function tokenEnv(token: string, base: Record<string, string> = {}): Record<stri
   };
 }
 
+export interface RemoteGitOptions extends GitOptions {
+  /**
+   * The remote is the server's Gitea. Redirects are refused: after a redirect to another host, git sends the
+   * `http.extraheader` token there with its next request, and unlike GitHub (which redirects renamed repositories)
+   * nothing here needs them. The host's git config is ignored, also that of a repository around the data dir: a
+   * URL-specific `http.<url>.followRedirects` in it would win over this setting, and `url.<other>.insteadOf` would
+   * send the token elsewhere.
+   */
+  gitea?: boolean;
+}
+
+/**
+ * Runs a host git command that talks to a remote, authenticated with `token` (see `tokenEnv`). Every such call goes
+ * through here: git prints what the remote says, and a remote or proxy that echoes the request would otherwise put the
+ * token into step errors and logs.
+ */
+async function remoteGit(dir: string, args: string[], token: string, { gitea, ...opts }: RemoteGitOptions): Promise<string> {
+  let env = tokenEnv(token, gitea ? { ...CLEAN_CONFIG_ENV, ...opts.env } : opts.env);
+  if (gitea) {
+    const n = Number(env.GIT_CONFIG_COUNT);
+    env = {
+      ...env,
+      GIT_CONFIG_COUNT: String(n + 1),
+      [`GIT_CONFIG_KEY_${n}`]: "http.followRedirects",
+      [`GIT_CONFIG_VALUE_${n}`]: "false",
+      // `dir` may be no repository (the run dir): without this, git would look for one in its parents.
+      GIT_CEILING_DIRECTORIES: dirname(await realpath(dir)),
+    };
+  }
+  try {
+    return await gitOk(dir, ["-c", "credential.helper=", ...args], { ...opts, isolated: gitea || opts.isolated, env });
+  } catch (err) {
+    const text = err instanceof Error ? err.message : String(err);
+    const redacted = text.replaceAll(token, "***").replaceAll(basicAuth(token), "***");
+    // Not `cause`: it would carry the token along.
+    throw redacted === text ? err : new Error(redacted);
+  }
+}
+
 /** Host-only file the runner streams a sandbox's `git bundle` into (`<runDir>`, never mounted). */
 export const PUSH_BUNDLE_FILE = "push.bundle";
 /** Host-only bare repo a bundle is fetched into and pushed from (`<runDir>`, never mounted). */
@@ -368,6 +407,8 @@ export interface PushBundleOptions {
   token: string;
   /** Git origin; the repo is `<baseUrl>/<owner>/<name>.git`. */
   baseUrl: string;
+  /** See `RemoteGitOptions.gitea`. */
+  gitea?: boolean;
   /** Objects dir of `repo`'s host-only cache. */
   cacheObjects: string;
   /** Remote branches the run started from, at the shas it fetched them (the bundle's possible prerequisites). */
@@ -415,7 +456,7 @@ export async function pushBundle(o: PushBundleOptions): Promise<string> {
   });
   const env = { ...CLEAN_CONFIG_ENV, GIT_DIR: quarantine };
   const local = { signal, isolated: true, env };
-  const remote = { signal, isolated: true, env: { ...env, ...tokenEnv(token, CLEAN_CONFIG_ENV) } };
+  const remote: RemoteGitOptions = { ...local, gitea: o.gitea };
   try {
     // Safe to borrow from: only host git writes the cache, it holds this same repository, and sandboxes mount it
     // read-only. Never the run repo's objects, which the sandbox writes: the bundle stays the only untrusted input.
@@ -435,25 +476,23 @@ export async function pushBundle(o: PushBundleOptions): Promise<string> {
     for (const [i, f] of o.fetched.entries()) {
       try {
         const refspec = `+refs/heads/${f.branch}:refs/orch/tip/${i}`;
-        await gitOk(quarantine, ["-c", "credential.helper=", "fetch", "--quiet", "--no-tags", url, refspec], remote);
+        await remoteGit(quarantine, ["fetch", "--quiet", "--no-tags", url, refspec], token, remote);
       } catch (err) {
         if (signal?.aborted) throw err;
         const text = err instanceof Error ? err.message : String(err);
-        const redacted = text.replaceAll(token, "***").replaceAll(basicAuth(token), "***");
-        o.log(`Could not fetch ${f.branch} before the push; the push may send more history than needed: ${redacted}`);
+        o.log(`Could not fetch ${f.branch} before the push; the push may send more history than needed: ${text}`);
       }
     }
-    await gitOk(
+    await remoteGit(
       quarantine,
       [
-        "-c",
-        "credential.helper=",
         "push",
         // Never plain `--force`: an empty expectation requires the branch not to exist.
         ...(leaseSha !== undefined ? [`--force-with-lease=refs/heads/${branch}:${leaseSha ?? ""}`] : []),
         url,
         `${sha}:refs/heads/${branch}`,
       ],
+      token,
       remote,
     );
     return sha;
@@ -476,11 +515,9 @@ export async function pushBranch(
   baseUrl: string = "https://github.com",
   env?: Record<string, string>,
 ): Promise<void> {
-  await gitOk(
+  await remoteGit(
     worktree,
     [
-      "-c",
-      "credential.helper=",
       "push",
       // `--force-with-lease=<ref>:<expect>`: expect the remote ref to still be at `leaseSha`
       // (an empty expect means the remote ref must not exist). Plain `--force` would clobber it.
@@ -488,16 +525,14 @@ export async function pushBranch(
       `${baseUrl}/${repo.owner}/${repo.name}.git`,
       `HEAD:refs/heads/${branch}`,
     ],
-    { signal, env: { ...env, ...tokenEnv(token) } },
+    token,
+    { signal, env },
   );
 }
 
 /** Shallow-fetches `shas` from `url` into the repo at `dir`, authenticated with `token` (see `tokenEnv`). */
 export async function fetchShas(dir: string, url: string, shas: string[], token: string, depth: number, signal?: AbortSignal): Promise<void> {
-  await gitOk(dir, ["-c", "credential.helper=", "fetch", "--quiet", "--no-tags", `--depth=${depth}`, url, ...shas], {
-    signal,
-    env: tokenEnv(token),
-  });
+  await remoteGit(dir, ["fetch", "--quiet", "--no-tags", `--depth=${depth}`, url, ...shas], token, { signal });
 }
 
 /**
@@ -505,23 +540,17 @@ export async function fetchShas(dir: string, url: string, shas: string[], token:
  * authenticated with `token` (see `tokenEnv`). Deliberately not `+refs/heads/*`: the user's
  * remote-tracking refs (`refs/remotes/*`) stay untouched, and stale orchestrator refs are overwritten.
  */
-export async function fetchBranches(dir: string, url: string, branches: string[], token: string, signal?: AbortSignal): Promise<void> {
-  await gitOk(
-    dir,
-    ["-c", "credential.helper=", "fetch", "--quiet", "--no-tags", url, ...branches.map((b) => `+refs/heads/${b}:refs/orch/remote/${b}`)],
-    { signal, env: tokenEnv(token) },
-  );
+export async function fetchBranches(dir: string, url: string, branches: string[], token: string, opts: RemoteGitOptions = {}): Promise<void> {
+  const refspecs = branches.map((b) => `+refs/heads/${b}:refs/orch/remote/${b}`);
+  await remoteGit(dir, ["fetch", "--quiet", "--no-tags", url, ...refspecs], token, opts);
 }
 
 /**
  * The sha of `branch` on the remote at `url`, or null when it does not exist; read from the remote itself
  * (`ls-remote`), never from local refs, which a sandbox mounting the repo's git dir can rewrite.
  */
-export async function remoteBranchSha(dir: string, url: string, branch: string, token: string, signal?: AbortSignal): Promise<string | null> {
-  const out = await gitOk(dir, ["-c", "credential.helper=", "ls-remote", "--heads", url, `refs/heads/${branch}`], {
-    signal,
-    env: tokenEnv(token),
-  });
+export async function remoteBranchSha(dir: string, url: string, branch: string, token: string, opts: RemoteGitOptions = {}): Promise<string | null> {
+  const out = await remoteGit(dir, ["ls-remote", "--heads", url, `refs/heads/${branch}`], token, opts);
   // The pattern also matches longer refs ending in it (`refs/heads/x/refs/heads/<branch>`): compare the ref exactly.
   const ref = `refs/heads/${branch}`;
   const line = out.split("\n").find((l) => l.split("\t")[1] === ref);
@@ -532,8 +561,8 @@ export async function remoteBranchSha(dir: string, url: string, branch: string, 
  * The default branch of the remote at `url` (what its `HEAD` points at), read with `ls-remote --symref`. Throws
  * when the remote has no branch HEAD (empty repository) or names one we would not put into argv.
  */
-export async function remoteDefaultBranch(dir: string, url: string, token: string, signal?: AbortSignal): Promise<string> {
-  const out = await gitOk(dir, ["-c", "credential.helper=", "ls-remote", "--symref", url, "HEAD"], { signal, env: tokenEnv(token) });
+export async function remoteDefaultBranch(dir: string, url: string, token: string, opts: RemoteGitOptions = {}): Promise<string> {
+  const out = await remoteGit(dir, ["ls-remote", "--symref", url, "HEAD"], token, opts);
   const m = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(out);
   if (!m) throw new Error("The repository has no default branch (is it empty?)");
   if (!isSafeBranch(m[1]!)) throw new Error(`Unsupported default branch name: ${m[1]}`);

@@ -36,6 +36,7 @@ const KIND_ICON: Record<Step["kind"], LucideIcon> = {
   git_commit: GitCommitHorizontal,
   git_push: Upload,
   github_pr: GitPullRequestArrow,
+  gitea_pr: GitPullRequestArrow,
   intervention: Hand,
   github_comment: MessageSquareText,
   loop: Repeat,

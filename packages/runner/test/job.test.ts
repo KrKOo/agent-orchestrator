@@ -3161,4 +3161,84 @@ describe("runJob: github_repo workspaces", () => {
     expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${full}`)).toBe(committed);
     expect(Bun.spawnSync(["git", "rev-parse", "--verify", "--quiet", `refs/heads/${legacy}`], { cwd: gadget }).exitCode).not.toBe(0);
   });
+
+  describe('host "gitea"', () => {
+    const GITEA_URL = "https://gitea.test/git";
+    const giteaRun = (steps: FlowDefinitionInput["steps"], over: Partial<AssignedRun> = {}, trust: AssignedRun["trust"] = "owner") =>
+      assigned({ workspace: { kind: "github_repo", host: "gitea", repo: "acme/gadget" }, steps }, trust, over);
+    /** Only the Gitea RPCs answer; `url(access)` is the base URL the server reports. */
+    const giteaDeps = (url: (access: string) => string = () => GITEA_URL) => {
+      const h = harnessDeps(new FakeSandboxProvider());
+      const calls: { method: string; params: unknown }[] = [];
+      h.deps.giteaGitUrl = `file://${ghRoot}`;
+      h.deps.rpc = async <T>(method: string, params: unknown) => {
+        calls.push({ method, params });
+        if (method === "gitea.token") return { token: "gitea-secret", url: url((params as GitHubTokenParams).access) } as T;
+        if (method === "gitea.createPullRequest") return { url: `${GITEA_URL}/acme/gadget/pulls/3`, number: 3 } as T;
+        throw new Error(`unexpected rpc ${method}`);
+      };
+      return { ...h, calls };
+    };
+    const steps = (nonce: string): FlowDefinitionInput["steps"] => [
+      { kind: "shell", id: "nonce", name: "Nonce", command: `echo ${nonce} > nonce.txt` },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "git_push", id: "push", name: "Push" },
+      { kind: "gitea_pr", id: "pr", name: "PR", titleFrom: "msg", bodyFrom: "msg", base: "main", draft: true },
+    ];
+
+    test("git_push → gitea_pr goes through the Gitea RPCs only; a step-0 retry replaces the run's own branch", async () => {
+      const first = giteaDeps();
+      const run = giteaRun(steps("first"));
+      await runJob(run, first.deps, new AbortController().signal);
+      expect(first.sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+      const branch = `orch/${run.runId.toLowerCase()}`;
+      const remote = () => sh(gadget, "git", "rev-parse", `refs/heads/${branch}`);
+      const pushed = remote();
+      expect(ofType(first.events, "step.finished").at(-1)!.payload.output).toBe(`${GITEA_URL}/acme/gadget/pulls/3`);
+      expect(ofType(first.events, "run.pushed").map((e) => e.payload)).toEqual([{ branch, sha: pushed }]);
+      const token = { runId: run.runId, repo: "acme/gadget" };
+      expect(first.calls).toEqual([
+        { method: "gitea.token", params: { ...token, access: "read" } },
+        { method: "gitea.token", params: { ...token, access: "write" } },
+        {
+          method: "gitea.createPullRequest",
+          params: { ...token, head: branch, base: "main", title: "Hello, world", body: "Hello, world", draft: true },
+        },
+      ]);
+      expect(JSON.stringify(first.events)).not.toContain("gitea-secret");
+
+      const second = giteaDeps();
+      const retry = giteaRun(steps("second"), { runId: run.runId, resume: { fromStepIdx: 0, prior: [] }, pushedHead: { branch, sha: pushed } });
+      await runJob(retry, second.deps, new AbortController().signal);
+      expect(second.sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+      expect(remote()).not.toBe(pushed);
+
+      // Someone else moved the branch: the lease refuses, as on GitHub.
+      const foreign = sh(gadget, "git", "rev-parse", "refs/heads/main");
+      sh(gadget, "git", "update-ref", `refs/heads/${branch}`, foreign);
+      const third = giteaDeps();
+      await runJob({ ...retry, definition: giteaRun(steps("third")).definition }, third.deps, new AbortController().signal);
+      expect(third.sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed", error: expect.stringContaining("stale info") });
+      expect(remote()).toBe(foreign);
+    });
+
+    test("git_push refuses a Gitea URL other than the one the run cloned from", async () => {
+      const { deps, sent, events } = giteaDeps((access) => (access === "read" ? GITEA_URL : "https://other.test"));
+      const run = giteaRun([{ kind: "git_push", id: "push", name: "Push" }]);
+      await runJob(run, deps, new AbortController().signal);
+      expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed", error: expect.stringContaining("retry from the first step") });
+      expect(ofType(events, "run.pushed")).toEqual([]);
+      expect(sh(gadget, "git", "for-each-ref", `refs/heads/orch/${run.runId.toLowerCase()}`)).toBe("");
+    });
+
+    test("untrusted runs are rejected before any token is requested", async () => {
+      const { deps, sent, calls } = giteaDeps();
+      deps.config = { ...config, acceptUntrusted: true };
+      const run = giteaRun([{ kind: "prompt", id: "p", name: "P", prompt: "x" }], {}, "untrusted");
+      await runJob(run, deps, new AbortController().signal);
+      expect(sent).toEqual([{ t: "job.rejected", runId: run.runId, reason: "Untrusted runs cannot use a github_repo workspace" }]);
+      expect(calls).toEqual([]);
+    });
+  });
 });

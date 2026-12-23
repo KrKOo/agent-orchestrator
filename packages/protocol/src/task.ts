@@ -133,11 +133,11 @@ export const RunOverrides = z.object({
   baseBranch: BranchName.optional(),
   /** More remote branches fetched for the agent (e.g. the rebase target of resolve-conflicts). */
   fetchBranches: z.array(BranchName).max(4).optional(),
-  /** Remote branch `git_push` pushes to (and `github_pr` opens from) instead of the worktree branch. */
+  /** Remote branch `git_push` pushes to (and `github_pr`/`gitea_pr` open from) instead of the worktree branch. */
   pushBranch: BranchName.optional(),
   /** `git_push` uses `--force-with-lease` against the push target as this run fetched it; `orch/*` only. */
   forcePush: z.boolean().optional(),
-  /** Base branch of `github_pr` steps instead of the step's `base`. */
+  /** Base branch of `github_pr`/`gitea_pr` steps instead of the step's `base`. */
   prBase: BranchName.optional(),
 });
 export type RunOverrides = z.infer<typeof RunOverrides>;

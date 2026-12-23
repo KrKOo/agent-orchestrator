@@ -20,9 +20,10 @@ commands through `kubectl exec` (`$kg` in that section) instead of `$gc exec git
 equivalent: the chart is HTTP-only, git runs over HTTPS through the Ingress, or over the in-cluster Service from the
 chart's own runner pods.
 
-Flows cannot run on a Gitea repository yet. The server has a `gitea` config block and accepts repository workspaces
-with `host: "gitea"`, but the runner does not support them, so such a run fails. `git_push` and `github_pr` steps only
-target GitHub. Agents use Gitea indirectly; the runner host (or an operator on it) clones from and pushes to Gitea.
+Flows can run on a Gitea repository: with the server's `gitea` config block set, a `github_repo` workspace with
+`host: "gitea"` is cloned by the runner, `git_push` pushes to it and `gitea_pr` opens the pull request. The runner host
+needs direct http(s) access to the configured URL: it follows no redirects and ignores the host's git config, so a
+private CA must be in the system trust store. Sandboxes get no Gitea token.
 
 All commands run from the repository root. Shorthand used below:
 

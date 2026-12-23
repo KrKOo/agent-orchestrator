@@ -188,6 +188,58 @@ describe("ManagerService projections", () => {
     void managerRunId;
   });
 
+  test("a gitea_pr step's URL is reported, but never makes a GitHub PR the task's own", async () => {
+    // GitHub must not even be asked about merging: the only answer it gives is an open, mergeable orch/* PR.
+    const requests: string[] = [];
+    let taskBranch = "";
+    const deps = testDeps({
+      credentials: { configured: true, tokenFor: async () => "tok" } as AppDeps["credentials"],
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push(`${init?.method ?? "GET"} ${String(input)}`);
+        if (String(input).endsWith("/repos/acme/app/pulls/9")) {
+          return Response.json({
+            html_url: "https://github.com/acme/app/pull/9",
+            number: 9,
+            state: "open",
+            merged: false,
+            draft: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            head: { ref: "orch/0123456789", sha: "s", repo: { full_name: "acme/app" } },
+            base: { ref: taskBranch, sha: "b" },
+          });
+        }
+        if (String(input).endsWith("/repos/acme/app")) return Response.json({ default_branch: "main" });
+        return Response.json({ check_runs: [], statuses: [] });
+      }) as typeof fetch,
+    });
+    const { taskId, managerRunId } = await createTask(deps, client(deps));
+    taskBranch = integrationBranch(taskId);
+    const def = flowDef({
+      workspace: { kind: "github_repo", host: "gitea", repo: "acme/app", access: "rw" },
+      steps: [
+        { id: "impl", name: "Implement", kind: "prompt", prompt: "do it" },
+        { id: "push", name: "Push", kind: "git_push" },
+        { id: "pr", name: "PR", kind: "gitea_pr", titleFrom: "impl", bodyFrom: "impl" },
+      ],
+    });
+    const child = addChild(deps, taskId, null, { definition: def });
+    // Worst case: a Gitea whose PR URL reads as a GitHub one.
+    const url = "https://github.com/acme/app/pull/9";
+    deps.db
+      .update(schema.runSteps)
+      .set({ status: "succeeded", output: url })
+      .where(and(eq(schema.runSteps.runId, child), eq(schema.runSteps.stepId, "pr")))
+      .run();
+    deps.runs.ingest(child, [ev(child, 1, "run.status", { status: "succeeded" })]);
+
+    expect(deps.tasks.messages(taskId).find((m) => m.event === "run_finished" && m.runId === child)!.text).toContain(url);
+    await expect(dispatchManagerTool(deps, managerRunId, { name: "merge_pr", args: { repo: "acme/app", number: 9 } })).rejects.toThrow(
+      "was not opened by this task",
+    );
+    expect(requests.filter((r) => !r.startsWith("GET "))).toEqual([]);
+  });
+
   test("manager.reply and manager.consumed project into the task", async () => {
     const deps = testDeps();
     const call = client(deps);

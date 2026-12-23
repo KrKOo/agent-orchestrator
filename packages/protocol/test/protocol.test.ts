@@ -1398,6 +1398,13 @@ describe("github_repo workspaces", () => {
     const res = validateFlow(flow);
     return res.ok ? [] : res.errors;
   };
+  /** `repoFlow` on Gitea, opening its PR with `kind`. */
+  const onGitea = (kind: string) => ({
+    ...repoFlow,
+    workspace: { ...repoFlow.workspace, host: "gitea" },
+    steps: repoFlow.steps.map((s) => (s.id === "pr" ? { ...s, kind } : s)),
+  });
+  const giteaFlow = onGitea("gitea_pr");
 
   test("parses with and without baseRef; host defaults to github and access to rw", () => {
     const res = validateFlow(repoFlow);
@@ -1407,8 +1414,7 @@ describe("github_repo workspaces", () => {
   });
 
   test("host is gitea or github, kept through materializing, and cannot be bound", () => {
-    const gitea = { ...repoFlow, workspace: { ...repoFlow.workspace, host: "gitea" } };
-    const res = validateFlow(gitea);
+    const res = validateFlow(giteaFlow);
     if (!res.ok) throw new Error(res.errors.join("\n"));
     const run = materializeFlow(res.flow, {});
     expect(run.ok && run.flow.workspace).toMatchObject({ host: "gitea", repo: "acme/widget" });
@@ -1432,6 +1438,45 @@ describe("github_repo workspaces", () => {
       'steps.2 (push): git_push requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
       'steps.3 (pr): github_pr requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
     ]);
+  });
+
+  test("gitea_pr needs a Gitea workspace, github_pr rejects one", () => {
+    const giteaOnly = 'steps.3 (pr): gitea_pr requires a github_repo workspace with host "gitea"; use github_pr for GitHub repositories';
+    expect(errorsOf(giteaFlow)).toEqual([]);
+    expect(errorsOf(onGitea("github_pr"))).toEqual([
+      'steps.3 (pr): github_pr cannot open a pull request on a Gitea workspace (host "gitea"); use gitea_pr',
+    ]);
+    // `repoFlow` has no `host`, like flows stored before Gitea existed: that is GitHub.
+    for (const workspace of [
+      repoFlow.workspace,
+      { ...repoFlow.workspace, host: "github" },
+      { kind: "local_path", path: "/repo", isolation: "worktree" },
+    ]) {
+      expect(errorsOf({ ...giteaFlow, workspace })).toEqual([giteaOnly]);
+    }
+    expect(errorsOf({ ...giteaFlow, workspace: { ...giteaFlow.workspace, access: "ro" } })).toContain(
+      'steps.3 (pr): gitea_pr requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"',
+    );
+  });
+
+  test("gitea_pr follows the PR rules: an earlier push, no loop, bindable base and draft", () => {
+    expect(errorsOf({ ...giteaFlow, steps: giteaFlow.steps.filter((s) => s.id !== "push") })).toEqual([
+      "steps.2 (pr): gitea_pr requires an earlier git_push step",
+    ]);
+    const loop = { id: "again", name: "Again", kind: "loop", to: "msg", maxIterations: 2, stop: { when: "max" } };
+    expect(errorsOf({ ...giteaFlow, steps: [...giteaFlow.steps, loop] })).toEqual([
+      "steps.3 (pr): gitea_pr cannot run inside a loop (it would open one pull request per iteration)",
+    ]);
+
+    const inputs = [
+      { key: "base", label: "Base", type: "text", required: false },
+      { key: "draft", label: "Draft", type: "boolean", required: false },
+    ];
+    const steps = giteaFlow.steps.map((s) => (s.id === "pr" ? { ...s, bindings: { base: "base", draft: "draft" } } : s));
+    const flow = validateFlow({ ...giteaFlow, inputs, steps });
+    if (!flow.ok) throw new Error(flow.errors.join("\n"));
+    const run = materializeFlow(flow.flow, { base: "dev", draft: true });
+    expect(run.ok && run.flow.steps[3]).toMatchObject({ kind: "gitea_pr", base: "dev", draft: true });
   });
 
   test("a pull request input still requires the PR checkout", () => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -8,6 +9,8 @@ import {
   type GitHubRepoWorkspace,
   type GitHubTokenParams,
   type GitHubTokenResult,
+  type GiteaTokenParams,
+  type GiteaTokenResult,
   GitSha,
   type LocalPathWorkspace,
   PR_DIFF_PATH,
@@ -19,7 +22,7 @@ import {
 import { z } from "zod";
 import { ownedDirOverlap, type RunnerConfig } from "./config";
 import { isWithinRoot } from "./fs-rpc";
-import { fetchBranches, fetchShas, git, gitOk, originRepo, remoteBranchSha, remoteDefaultBranch } from "./git";
+import { fetchBranches, fetchShas, git, gitOk, originRepo, type RemoteGitOptions, remoteBranchSha, remoteDefaultBranch } from "./git";
 import type { Mount } from "./sandbox/types";
 
 /** Default origin for PR checkouts; tests point it at a local `file://` dir. */
@@ -29,9 +32,11 @@ const CHECKOUT_DEPTH = 200;
 
 export interface WorkspaceContext {
   runDir: string;
-  rpc<T>(method: "github.token", params: GitHubTokenParams): Promise<T>;
+  rpc<T>(method: "github.token" | "gitea.token", params: GitHubTokenParams | GiteaTokenParams): Promise<T>;
   /** Git origin PR repos are fetched from (`<gitUrl>/<owner>/<name>.git`). */
   gitUrl: string;
+  /** Tests only: git origin used instead of the server's Gitea URL, after that URL was validated (see `JobDeps`). */
+  giteaGitUrl?: string;
   /** Diagnostic line for the run's `sandbox.log`. */
   log(text: string): void;
   signal?: AbortSignal;
@@ -43,6 +48,11 @@ export interface PreparedWorkspace {
   mounts: Mount[];
   branch?: string;
   repo?: { owner: string; name: string };
+  /**
+   * Base URL of the Gitea `repo` lives on, as this run cloned it; absent for GitHub. `git_push` refuses another one:
+   * the cache it borrows history from and the push lease belong to this server.
+   */
+  giteaUrl?: string;
   /** Task child-run overrides in effect (worktree and run-repo runs only; absent on continuing resumes). */
   overrides?: RunOverrides;
   /** Env for host git reads of `hostPath` (git dir and work tree pinned, never discovered). */
@@ -275,11 +285,11 @@ export async function ownBranchPushLease(
   branch: string,
   token: string,
   pushedHead: PushedHead | undefined,
-  signal?: AbortSignal,
+  opts: RemoteGitOptions = {},
 ): Promise<string | null> {
   const known = [await pushedBranchSha(runDir, branch), pushedHead?.branch === branch ? pushedHead.sha : null].filter((s) => s !== null);
   if (known.length === 0) return null;
-  const remote = await remoteBranchSha(runDir, url, branch, token, signal);
+  const remote = await remoteBranchSha(runDir, url, branch, token, opts);
   if (remote === null) return null;
   // Neither matches: someone else moved the branch. A sha it does not have makes git refuse the push as stale.
   return known.includes(remote) ? remote : known[0]!;
@@ -298,13 +308,15 @@ async function fetchRemoteBranches(
   branches: string[],
   token: string,
   wctx: WorkspaceContext,
+  gitea = false,
 ): Promise<void> {
+  const opts: RemoteGitOptions = { signal: wctx.signal, gitea };
   if (overrides?.forcePush && overrides.pushBranch !== undefined) {
-    const sha = await remoteBranchSha(dir, url, overrides.pushBranch, token, wctx.signal);
+    const sha = await remoteBranchSha(dir, url, overrides.pushBranch, token, opts);
     await mkdir(wctx.runDir, { recursive: true });
     await writeFile(join(wctx.runDir, PUSH_LEASE_FILE), JSON.stringify({ sha }));
   }
-  await fetchBranches(dir, url, [...new Set(branches)], token, wctx.signal);
+  await fetchBranches(dir, url, [...new Set(branches)], token, opts);
 }
 
 /** The remote branches a task child run's overrides name (start point, extra fetches, push target). */
@@ -404,9 +416,10 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
 }
 
 /*
- * `github_repo` workspaces. Two pieces on the runner, both under `dataDir`:
+ * `github_repo` workspaces, on GitHub or (`host: "gitea"`) the server's Gitea. Two pieces on the runner, both under
+ * `dataDir`:
  *
- * - The repo cache `repos/<owner>/<name>.git`: a bare repo shared by every run of that repository, holding fetched
+ * - The repo cache (`repoCacheDir`): a bare repo shared by every run of that repository, holding fetched
  *   branches as `refs/orch/remote/<branch>` (no remote configured, no token on disk). Only host `git fetch` writes to
  *   it, under `withRepoLock`; every sandbox mounts it read-only. It is never gc'd or pruned (`gc.auto=0`,
  *   `maintenance.auto=false`): live run repos borrow its objects through alternates, and an object dropped from it
@@ -420,14 +433,49 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
  *   `.git/commondir` or a symlinked `index`/ref dir the agent planted into the cache or anywhere else on the host.
  */
 
-/** Bare repo cache of `repo` ("owner/name"), lowercased (GitHub names are case-insensitive). */
-export function repoCacheDir(config: RunnerConfig, repo: string): string {
+/** Not a possible GitHub owner (`REPO_RE`), so no GitHub cache can sit at or below it. */
+const GITEA_CACHE_DIR = "@gitea";
+
+/**
+ * Bare repo cache of `repo` ("owner/name"), lowercased (GitHub and Gitea names are case-insensitive):
+ * `repos/<owner>/<name>.git` for GitHub, `repos/@gitea/<hash of the base URL>/<owner>/<name>.git` for the Gitea at
+ * `giteaUrl`. Equal names on different servers are different repositories, and sharing a cache would mount one's
+ * objects into the other's sandboxes.
+ */
+export function repoCacheDir(config: RunnerConfig, repo: string, giteaUrl?: string): string {
   const [owner, name] = repo.split("/") as [string, string];
-  const root = join(config.dataDir, "repos");
+  const repos = join(config.dataDir, "repos");
+  const root =
+    giteaUrl === undefined ? repos : join(repos, GITEA_CACHE_DIR, createHash("sha256").update(giteaUrl).digest("hex").slice(0, 16));
   const dir = join(root, owner.toLowerCase(), `${name.toLowerCase()}.git`);
   // The schema already rejects `.`/`..` segments; the runner does not rely on that.
   if (dir === root || !isWithinRoot(dir, root)) throw new Error(`Invalid repository: ${repo}`);
   return dir;
+}
+
+/**
+ * The Gitea base URL the server sent, normalized (it keys the repo cache). The runner does not trust it: host git runs
+ * with it, so other protocols (`file:`, `ssh:`, `ext:`) and embedded credentials are refused. Errors leave the URL out,
+ * it may hold a password.
+ */
+export function giteaBaseUrl(raw: string): string {
+  const url = URL.parse(raw);
+  if (url === null || (url.protocol !== "http:" && url.protocol !== "https:")) throw new Error("The server's Gitea URL is not an http(s) URL");
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error("The server's Gitea URL must not contain credentials, a query or a fragment");
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+/** Host-only record (in the run dir) of the Gitea base URL a run cloned from; a continuing resume makes no RPC. */
+const GITEA_URL_FILE = "gitea-url";
+
+async function readGiteaUrl(runDir: string): Promise<string> {
+  try {
+    return giteaBaseUrl(await readFile(join(runDir, GITEA_URL_FILE), "utf8"));
+  } catch {
+    throw new Error("The previous attempt's Gitea URL is not on this runner; retry from the first step instead");
+  }
 }
 
 const repoLocks = new Map<string, Promise<void>>();
@@ -457,7 +505,8 @@ export function runRepoEnv(dir: string): Record<string, string> {
 async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, config: RunnerConfig, wctx: WorkspaceContext): Promise<PreparedWorkspace> {
   if (run.trust !== "owner") throw new Error("Untrusted runs cannot use a github_repo workspace");
   const { signal } = wctx;
-  const cache = repoCacheDir(config, ws.repo);
+  // `=== "gitea"`: older stored definitions have no `host`.
+  const gitea = ws.host === "gitea";
   const dir = join(config.dataDir, "worktrees", run.runId);
   const gitDir = join(dir, ".git");
   const gitEnv = runRepoEnv(dir);
@@ -466,6 +515,8 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
   const branch = orchBranch(run.runId);
   const contextMounts = await snapshotContextMounts(run, wctx);
   let overrides: RunOverrides | undefined;
+  let giteaUrl: string | undefined;
+  let cache: string;
   let branchMigration: { from: string; to: string } | undefined;
   let fetched: { branch: string; sha: string }[];
 
@@ -480,6 +531,8 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     if (!st?.isDirectory() || (rw && !existsSync(alternates))) {
       throw new Error(`The previous attempt's worktree (${dir}) is not on this runner; retry from the first step instead`);
     }
+    if (gitea) giteaUrl = await readGiteaUrl(wctx.runDir);
+    cache = repoCacheDir(config, ws.repo, giteaUrl);
     const head = await gitOk(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { signal, env: gitEnv });
     // Older runners named the branch `orch/<first 10>`. A same-ms run may own that name, so adopt it only when this
     // run's own repo has it checked out. The host cannot rename it: `.git` is sandbox-writable, so the job does the
@@ -492,21 +545,33 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     fetched = await readPushBase(wctx.runDir);
   } else {
     overrides = run.overrides && hasBranchOverrides(run.overrides) ? run.overrides : undefined;
-    const url = `${wctx.gitUrl}/${ws.repo}.git`;
-    const { token } = await wctx.rpc<GitHubTokenResult>("github.token", { runId: run.runId, repo: ws.repo, access: "read" });
+    const params: GitHubTokenParams = { runId: run.runId, repo: ws.repo, access: "read" };
+    let token: string;
+    let gitUrl = wctx.gitUrl;
+    if (gitea) {
+      const res = await wctx.rpc<GiteaTokenResult>("gitea.token", params);
+      token = res.token;
+      giteaUrl = giteaBaseUrl(res.url);
+      gitUrl = wctx.giteaGitUrl ?? giteaUrl;
+    } else {
+      ({ token } = await wctx.rpc<GitHubTokenResult>("github.token", params));
+    }
+    const url = `${gitUrl}/${ws.repo}.git`;
+    const repoCache = repoCacheDir(config, ws.repo, giteaUrl);
+    cache = repoCache;
     // Everything that reads or writes the cache's refs runs under the lock, so the shas are the ones this run fetched.
-    const { base, shas } = await withRepoLock(cache, async () => {
-      if (!existsSync(join(cache, "HEAD"))) {
-        await mkdir(cache, { recursive: true });
-        await gitOk(cache, ["init", "--bare", "--quiet"], { signal });
+    const { base, shas } = await withRepoLock(repoCache, async () => {
+      if (!existsSync(join(repoCache, "HEAD"))) {
+        await mkdir(repoCache, { recursive: true });
+        await gitOk(repoCache, ["init", "--bare", "--quiet"], { signal });
       }
-      await gitOk(cache, ["config", "gc.auto", "0"], { signal });
-      await gitOk(cache, ["config", "maintenance.auto", "false"], { signal });
-      const base = overrides?.baseBranch ?? ws.baseRef ?? (await remoteDefaultBranch(cache, url, token, signal));
+      await gitOk(repoCache, ["config", "gc.auto", "0"], { signal });
+      await gitOk(repoCache, ["config", "maintenance.auto", "false"], { signal });
+      const base = overrides?.baseBranch ?? ws.baseRef ?? (await remoteDefaultBranch(repoCache, url, token, { signal, gitea }));
       const branches = [...new Set([base, ...overrideBranches(overrides)])];
-      await fetchRemoteBranches(overrides, url, cache, branches, token, wctx);
+      await fetchRemoteBranches(overrides, url, repoCache, branches, token, wctx, gitea);
       const shas = new Map<string, string>();
-      for (const b of branches) shas.set(b, await gitOk(cache, ["rev-parse", "--verify", `${fetchedBranchRef(b)}^{commit}`], { signal }));
+      for (const b of branches) shas.set(b, await gitOk(repoCache, ["rev-parse", "--verify", `${fetchedBranchRef(b)}^{commit}`], { signal }));
       return { base, shas };
     });
 
@@ -520,6 +585,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     await writeFile(join(gitDir, "objects", "info", "alternates"), alternatesText);
     await mkdir(wctx.runDir, { recursive: true });
     await writeFile(alternates, alternatesText);
+    if (giteaUrl !== undefined) await writeFile(join(wctx.runDir, GITEA_URL_FILE), giteaUrl);
     fetched = [...shas].map(([branch, sha]) => ({ branch, sha }));
     await writeFile(join(wctx.runDir, PUSH_BASE_FILE), JSON.stringify(fetched));
     for (const [b, sha] of shas) await gitOk(dir, ["update-ref", fetchedBranchRef(b), sha], { signal, env: gitEnv });
@@ -544,6 +610,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     hostPath: dir,
     ...(rw ? { branch } : {}),
     repo: { owner, name },
+    ...(giteaUrl !== undefined ? { giteaUrl } : {}),
     ...(overrides !== undefined ? { overrides } : {}),
     gitEnv,
     commitInSandbox: true,
