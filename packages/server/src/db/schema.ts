@@ -2,6 +2,7 @@ import type {
   FlowDefinition,
   FlowOrigin,
   InterventionChoice,
+  PushedHead,
   RunGitHubInfo,
   RunnerCapabilities,
   RunOverrides,
@@ -67,6 +68,8 @@ export const runs = sqliteTable(
     interventionHandler: text("intervention_handler").$type<"user" | "manager">(),
     /** Task child runs: workspace/push overrides sent with `job.assign`. */
     overrides: text("overrides", { mode: "json" }).$type<RunOverrides>(),
+    /** Last commit the run pushed to its own branch (`run.pushed`); kept across retries, sent with `job.assign`. */
+    pushedHead: text("pushed_head", { mode: "json" }).$type<PushedHead>(),
   },
   (t) => [
     index("runs_status_idx").on(t.status, t.createdAt),

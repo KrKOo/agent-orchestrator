@@ -46,6 +46,7 @@ export class RunService {
 
   /**
    * Inserts runner events (duplicates by `(runId, seq)` ignored), projects and broadcasts the new ones.
+   * A `run.pushed` whose seq a server-made event took (`collidedPush`) is projected without being stored.
    * Returns the highest seq in the batch (persisted either now or earlier), for `job.ack`.
    */
   ingest(runId: string, events: RunEvent[]): number {
@@ -58,7 +59,10 @@ export class RunService {
           .onConflictDoNothing()
           .returning({ seq: runEvents.seq })
           .all();
-        if (inserted.length === 0) continue;
+        if (inserted.length === 0) {
+          if (this.collidedPush(tx, runId, ev)) this.project(tx, ev);
+          continue;
+        }
         this.project(tx, ev);
         out.push(ev);
       }
@@ -69,6 +73,23 @@ export class RunService {
       this.hub.publish(ev);
     }
     return events.reduce((m, e) => Math.max(m, e.seq), 0);
+  }
+
+  /**
+   * Whether `ev`, whose seq is already stored, is a `run.pushed` that was never recorded: a server-made event
+   * (`terminate`, e.g. `runner_lost`) takes `maxSeq + 1`, which can be the seq of a push still in the runner's outbox.
+   * Dropping it would leave a retry on another runner without the sha it needs to replace the branch. A stored push at
+   * this seq makes `ev` a plain duplicate; one at a later seq is newer and must not be undone by a re-sent batch.
+   */
+  private collidedPush(tx: Tx, runId: string, ev: RunEvent): boolean {
+    if (ev.type !== "run.pushed") return false;
+    const recorded = tx
+      .select({ seq: runEvents.seq })
+      .from(runEvents)
+      .where(and(eq(runEvents.runId, runId), eq(runEvents.type, "run.pushed"), gte(runEvents.seq, ev.seq)))
+      .limit(1)
+      .get();
+    return recorded === undefined;
   }
 
   /** Server-originated `run.status` for a terminal transition the runner will not report (reject, lost, offline cancel). */
@@ -276,6 +297,10 @@ export class RunService {
         tx.update(runs).set({ definition: { ...run.definition, harness } }).where(eq(runs.id, ev.runId)).run();
         return;
       }
+      case "run.pushed":
+        // Latest wins, on a finished run too: the push happened, and a retry needs the sha to replace that branch.
+        tx.update(runs).set({ pushedHead: ev.payload }).where(eq(runs.id, ev.runId)).run();
+        return;
       default:
         return;
     }

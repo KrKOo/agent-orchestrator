@@ -422,6 +422,15 @@ describe("validateFlow", () => {
     expect(event).toMatchObject({ type: "run.models", payload: { models: { model: "x/y" }, applied: "restart" } });
   });
 
+  test("run.pushed takes only a full commit sha and a safe branch name", () => {
+    const parse = (payload: unknown) => RunEvent.safeParse({ runId: "run", seq: 1, ts: 1, type: "run.pushed", payload }).success;
+    expect(parse({ branch: "orch/x", sha: "a".repeat(40) })).toBe(true);
+    expect(parse({ branch: "orch/x", sha: "a".repeat(64) })).toBe(true);
+    expect(parse({ branch: "orch/x", sha: "abc123" })).toBe(false);
+    expect(parse({ branch: "orch/x", sha: `${"a".repeat(40)}\n` })).toBe(false);
+    expect(parse({ branch: "--force", sha: "a".repeat(40) })).toBe(false);
+  });
+
   test("accepts an intervention step with an optional timeout and templated message", () => {
     const res = validateFlow({
       ...baseFlow,

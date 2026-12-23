@@ -71,6 +71,13 @@
       "when": 1797206400000,
       "tag": "0009_matrix",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798042363284,
+      "tag": "0010_flippant_warstar",
+      "breakpoints": true
     }
   ]
 }
