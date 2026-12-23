@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { RunEvent, RunStatus } from "./events";
-import { FlowDefinition, HarnessModels, InterventionAction } from "./flow";
+import { FlowDefinition, HarnessModels, InterventionAction, SHA_RE } from "./flow";
 import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./task";
 
 /**
@@ -14,8 +14,9 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 9: tasks: manager runs (`AssignedRun.manager`, `manager.inbox`, `manager.tool` RPC, `manager.*` events),
  *    per-run `overrides`, `maxManagers` capability.
  * 10: `github_repo` workspaces (an older runner cannot parse a `job.assign` carrying one).
+ * 11: `run.pushed`, `AssignedRun.pushedSha`.
  */
-export const WIRE_PROTOCOL = 10;
+export const WIRE_PROTOCOL = 11;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
@@ -84,6 +85,12 @@ export const AssignedRun = z.object({
   manager: z.object({ taskId: z.string(), context: ManagerContext }).optional(),
   /** Workspace and push overrides of task child runs (see `RunOverrides`). */
   overrides: RunOverrides.optional(),
+  /**
+   * The commit this run last pushed to its own branch, from its `run.pushed` events. The runner leases the next push
+   * of that branch against it or against its own record, whichever is the remote tip (`ownBranchPushLease`); absent
+   * when the server has no such push recorded.
+   */
+  pushedSha: z.string().regex(SHA_RE).optional(),
 });
 export type AssignedRun = z.infer<typeof AssignedRun>;
 

@@ -228,6 +228,7 @@ export class RunnerSession {
           return;
         }
         deps.manager.ackConsumed(msg.runId, events);
+        deps.runs.recordPushed(msg.runId, events);
         this.send({ t: "job.ack", runId: msg.runId, seq: deps.runs.ingest(msg.runId, events) });
         return;
       }

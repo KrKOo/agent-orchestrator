@@ -71,6 +71,13 @@
       "when": 1797206400000,
       "tag": "0009_matrix",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798064237043,
+      "tag": "0010_strong_bastion",
+      "breakpoints": true
     }
   ]
 }

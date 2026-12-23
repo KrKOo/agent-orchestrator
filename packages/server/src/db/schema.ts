@@ -67,6 +67,8 @@ export const runs = sqliteTable(
     interventionHandler: text("intervention_handler").$type<"user" | "manager">(),
     /** Task child runs: workspace/push overrides sent with `job.assign`. */
     overrides: text("overrides", { mode: "json" }).$type<RunOverrides>(),
+    /** Commit the run last pushed to its own branch (`run.pushed`); survives retries, as their push lease. */
+    pushedSha: text("pushed_sha"),
   },
   (t) => [
     index("runs_status_idx").on(t.status, t.createdAt),

@@ -118,6 +118,8 @@ export interface GitHubIssueInput {
 }
 
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** A full git object id (SHA-1 or SHA-256); anything reaching git argv as a sha is checked against it. */
+export const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 /**
  * A plain git branch name we are willing to put into git argv and refspecs: no `..`, `//`, leading `-`/`/`,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { WIRE_PROTOCOL, type RunEvent } from "@orch/protocol";
+import { orchBranch, RunEvent, WIRE_PROTOCOL } from "@orch/protocol";
 import { eq } from "drizzle-orm";
 import { schema } from "../src/db";
 import { authenticateRunner, RunnerSession } from "../src/ws/runner";
@@ -226,6 +226,57 @@ describe("RunnerSession", () => {
     expect(link.of("job.ack")).toEqual([{ t: "job.ack", runId, seq: 1 }]);
     expect(eventsAfter(deps, runId, 0)).toEqual([]);
     expect(deps.runs.get(runId)!.status).toBe("running");
+  });
+
+  test("run.pushed stores the sha of the run's own branch, also once the run is terminal", async () => {
+    const { deps, session } = setup();
+    const runId = addRun(deps, { status: "running", runnerId: "r1" });
+    const push = (seq: number, branch: string, sha: string) =>
+      session.handle(JSON.stringify({ t: "job.events", runId, events: [ev(runId, seq, "run.pushed", { branch, sha })] }));
+    const [a, b, c] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+
+    await push(1, orchBranch(runId), a);
+    expect(deps.runs.get(runId)!.pushedSha).toBe(a);
+    await push(2, "orch/someone-else", b);
+    expect(deps.runs.get(runId)!.pushedSha).toBe(a);
+    await session.handle(JSON.stringify({ t: "job.finished", runId, status: "failed" }));
+    await push(3, orchBranch(runId), c);
+    expect(deps.runs.get(runId)).toMatchObject({ status: "failed", pushedSha: c });
+  });
+
+  test("run.pushed is stored when the server's own terminal event took its seq", async () => {
+    const { deps, link, session } = setup();
+    const runId = addRun(deps, { status: "running", runnerId: "r1" });
+    const branch = orchBranch(runId);
+    const [a, b, c] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+    await session.handle(JSON.stringify({ t: "job.events", runId, events: [ev(runId, 1, "run.pushed", { branch, sha: a })] }));
+
+    // The runner pushed again (seq 2) while disconnected; the server ended the run at that seq before the replay.
+    deps.runs.terminate(runId, "failed", "runner_lost");
+    const replay = [
+      ev(runId, 2, "run.pushed", { branch, sha: b }),
+      ev(runId, 3, "run.pushed", { branch: "orch/someone-else", sha: c }),
+    ];
+    await session.handle(JSON.stringify({ t: "job.events", runId, events: replay }));
+
+    expect(eventsAfter(deps, runId, 1).map((e) => [e.seq, e.type])).toEqual([[2, "run.status"], [3, "run.pushed"]]);
+    expect(deps.runs.get(runId)).toMatchObject({ status: "failed", error: "runner_lost", pushedSha: b });
+    expect(link.of("job.ack").at(-1)).toMatchObject({ runId, seq: 3 });
+  });
+
+  test("run.pushed with a malformed sha, or from a runner not holding the run, is not stored", async () => {
+    const { deps, link, session } = setup();
+    const held = addRun(deps, { status: "running", runnerId: "r1" });
+    const malformed = ev(held, 1, "run.pushed", { branch: orchBranch(held), sha: "--force" });
+    expect(RunEvent.safeParse(malformed).success).toBe(false);
+    await session.handle(JSON.stringify({ t: "job.events", runId: held, events: [malformed] }));
+    expect(link.of("job.ack")).toEqual([]);
+    expect(deps.runs.get(held)!.pushedSha).toBeNull();
+
+    const other = addRun(deps, { status: "running", runnerId: "r2" });
+    const event = ev(other, 1, "run.pushed", { branch: orchBranch(other), sha: "a".repeat(40) });
+    await session.handle(JSON.stringify({ t: "job.events", runId: other, events: [event] }));
+    expect(deps.runs.get(other)!.pushedSha).toBeNull();
   });
 
   test("workspace from run.status(running) persists and survives later non-terminal statuses", async () => {

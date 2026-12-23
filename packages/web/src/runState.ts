@@ -503,6 +503,9 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
       return { ...s, name: s.name ?? ev.payload.name };
     case "run.models":
       return withStep(s, ev.stepId, (st) => ({ ...st, items: [...st.items, { kind: "models", ...ev.payload }] }));
+    case "run.pushed":
+      // Bookkeeping for the server (`runs.pushedSha`); the push step already shows its branch.
+      return s;
     case "step.finished":
       return withStep(s, ev.stepId, (st) => ({
         ...st,

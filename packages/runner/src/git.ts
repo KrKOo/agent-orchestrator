@@ -1,8 +1,8 @@
 import { constants, existsSync } from "node:fs";
-import { mkdir, open, rm } from "node:fs/promises";
+import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { isSafeBranch } from "@orch/protocol";
+import { isSafeBranch, SHA_RE } from "@orch/protocol";
 
 export interface GitResult {
   code: number;
@@ -257,7 +257,7 @@ export async function snapshotTree(store: SnapshotStore, workTree: string, signa
 
 /** Whether `sha` names a tree in `store` (a retry on another runner has none of its snapshots). */
 export async function treeExists(store: SnapshotStore, sha: string, signal?: AbortSignal): Promise<boolean> {
-  if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) || !existsSync(store.gitDir)) return false;
+  if (!SHA_RE.test(sha) || !existsSync(store.gitDir)) return false;
   return (await git(store.gitDir, ["cat-file", "-e", `${sha}^{tree}`], storeOpts(store, signal))).code === 0;
 }
 
@@ -357,18 +357,29 @@ export const PUSH_BUNDLE_FILE = "push.bundle";
 const PUSH_QUARANTINE_DIR = "push-quarantine.git";
 
 /**
- * Pushes `branch` from a bundle exported inside the sandbox, without host git ever reading the run repo's
- * sandbox-writable git dir. The bundle is fetched into a fresh host-owned bare repo under `runDir` (not mounted
- * into the sandbox), the fetched commit is resolved there, and that explicit sha is pushed. The bundle is opaque
- * input: the sandbox chooses its content, but cannot make host git follow its `HEAD`, `commondir`, `refs` or
- * `objects` symlinks into another repository on the host.
+ * What a sandbox exported for a push: a bundle of the commits beyond the run's fetched base, or only HEAD's sha when
+ * the base already contains it (git refuses to create an empty bundle).
+ */
+export type PushExport = { kind: "bundle"; file: string } | { kind: "sha"; sha: string };
+
+/**
+ * Pushes `branch` from what the sandbox exported, without host git ever reading the run repo's sandbox-writable git
+ * dir. A bundle is fetched into a fresh host-owned bare repo under `runDir` (not mounted into the sandbox), the
+ * fetched commit is resolved there, and that explicit sha is pushed. The bundle is opaque input: the sandbox chooses
+ * its content, but cannot make host git follow its `HEAD`, `commondir`, `refs` or `objects` symlinks into another
+ * repository on the host.
+ *
+ * The quarantine borrows `cacheObjects` (the objects dir of this repository's cache, which only the host writes)
+ * through alternates: it holds the base commits a bundle leaves out, and it is all an exported sha can resolve to.
+ * The cache itself is never written.
  *
  * `leaseSha` has `pushBranch`'s `--force-with-lease` semantics; `null` requires the branch not to exist.
  * Returns the pushed commit sha.
  */
 export async function pushBundle(
   runDir: string,
-  bundleFile: string,
+  exported: PushExport,
+  cacheObjects: string,
   repo: { owner: string; name: string },
   branch: string,
   token: string,
@@ -376,15 +387,18 @@ export async function pushBundle(
   leaseSha?: string | null,
   baseUrl: string = "https://github.com",
 ): Promise<string> {
-  // The bundle is host-created with O_EXCL|O_NOFOLLOW in the host-only run dir. Re-check it is a regular file
-  // before handing its path to git, so a stale symlink or device cannot redirect the host read. `resolve` keeps
-  // the path valid from the quarantine cwd too.
-  const bundlePath = resolve(bundleFile);
-  const bundle = await open(bundlePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    if (!(await bundle.stat()).isFile()) throw new Error("Exported git bundle is not a regular file");
-  } finally {
-    await bundle.close();
+  if (exported.kind === "sha" && !SHA_RE.test(exported.sha)) throw new Error(`Exported HEAD is not a commit sha: ${exported.sha.slice(0, 100)}`);
+  // `resolve` keeps the path valid from the quarantine cwd too.
+  const bundlePath = exported.kind === "bundle" ? resolve(exported.file) : null;
+  if (bundlePath !== null) {
+    // The bundle is host-created with O_EXCL|O_NOFOLLOW in the host-only run dir. Re-check it is a regular file
+    // before handing its path to git, so a stale symlink or device cannot redirect the host read.
+    const bundle = await open(bundlePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      if (!(await bundle.stat()).isFile()) throw new Error("Exported git bundle is not a regular file");
+    } finally {
+      await bundle.close();
+    }
   }
 
   // Git resolves a relative GIT_DIR against its `-C` cwd, so the quarantine path is absolute.
@@ -399,14 +413,20 @@ export async function pushBundle(
   });
   const env = { ...CLEAN_CONFIG_ENV, GIT_DIR: quarantine };
   try {
-    await gitOk(quarantine, ["fetch", "--quiet", "--no-tags", bundlePath, "HEAD"], { signal, isolated: true, env });
-    const sha = await gitOk(quarantine, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], { signal, isolated: true, env });
-    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) throw new Error(`Exported git bundle has no commit: ${sha.slice(0, 100)}`);
+    await writeFile(join(quarantine, "objects", "info", "alternates"), `${resolve(cacheObjects)}\n`);
+    if (bundlePath !== null) await gitOk(quarantine, ["fetch", "--quiet", "--no-tags", bundlePath, "HEAD"], { signal, isolated: true, env });
+    const rev = exported.kind === "sha" ? exported.sha : "FETCH_HEAD";
+    const sha = await gitOk(quarantine, ["rev-parse", "--verify", `${rev}^{commit}`], { signal, isolated: true, env });
+    if (!SHA_RE.test(sha)) throw new Error(`Sandbox export has no commit: ${sha.slice(0, 100)}`);
     await gitOk(
       quarantine,
       [
         "-c",
         "credential.helper=",
+        // Once the remote's branches have moved past the cache, git knows none of the advertised tips and would send
+        // the whole history. Negotiating finds the base commit both sides have; if it fails, git warns and sends all.
+        "-c",
+        "push.negotiate=true",
         "push",
         // Never plain `--force`: an empty expectation requires the branch not to exist.
         ...(leaseSha !== undefined ? [`--force-with-lease=refs/heads/${branch}:${leaseSha ?? ""}`] : []),

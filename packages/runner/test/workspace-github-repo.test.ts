@@ -4,13 +4,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
+import { type AssignedRun, FlowDefinition, type GitHubTokenParams, orchBranch } from "@orch/protocol";
 import { ulid } from "ulid";
 import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
-import { PUSH_BUNDLE_FILE, pushBundle } from "../src/git";
+import { PUSH_BUNDLE_FILE, type PushExport, pushBundle } from "../src/git";
+import { bundleInSandbox } from "../src/job";
 import { mountToSubPath } from "../src/sandbox/kubernetes";
-import type { Mount } from "../src/sandbox/types";
-import { forcePushLease, orchBranch, prepareWorkspace, repoCacheDir, resolveWorkspacePath, type WorkspaceContext } from "../src/workspace";
+import { type Mount, type Sandbox, sinkToWritable } from "../src/sandbox/types";
+import { forcePushLease, type PreparedWorkspace, prepareWorkspace, repoCacheDir, resolveWorkspacePath, type WorkspaceContext } from "../src/workspace";
 
 let root: string;
 let config: RunnerConfig;
@@ -41,6 +42,32 @@ function filesUnder(dir: string): string[] {
   return readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter((e) => e.isFile())
     .map((e) => join(e.parentPath, e.name));
+}
+
+/** Runs the export script for real, on the host. */
+const hostSandbox: Pick<Sandbox, "exec"> = {
+  exec: (argv, cwd) => {
+    const proc = Bun.spawn(argv, { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
+  },
+};
+
+function exportHead(ws: PreparedWorkspace, ctx: WorkspaceContext) {
+  return bundleInSandbox(hostSandbox, ws.hostPath, join(ctx.runDir, PUSH_BUNDLE_FILE), ws.pushBase!, new AbortController().signal);
+}
+
+/** Commits a new file in the run repo, as the agent would; returns its sha. The commit adds 3 objects. */
+function agentCommit(ws: PreparedWorkspace, file: string): string {
+  writeFileSync(join(ws.hostPath, file), `${file}\n`);
+  sh(ws.hostPath, "git", "add", "-A");
+  sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+  return sh(ws.hostPath, "git", "rev-parse", "HEAD");
+}
+
+/** Object count from the header of the pack a bundle file carries. */
+function bundledObjects(file: string): number {
+  const data = readFileSync(file);
+  return data.readUInt32BE(data.indexOf("\n\nPACK") + 2 + 8);
 }
 
 /** A workspace context whose `rpc` records every call and hands out `read-token`. */
@@ -271,7 +298,7 @@ describe("github_repo workspace", () => {
     const bundle = Bun.spawnSync(["git", "bundle", "create", bundleFile, "HEAD"], { cwd: ws.hostPath, stdout: "pipe", stderr: "pipe" });
     expect(bundle.stderr.toString()).toBe("");
     expect(bundle.exitCode).toBe(0);
-    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+    const pushed = await pushBundle(ctx.runDir, { kind: "bundle", file: bundleFile }, join(cache, "objects"), ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
 
     expect(pushed).toBe(sha);
     expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(sha);
@@ -279,6 +306,110 @@ describe("github_repo workspace", () => {
     expect(filesUnder(join(cache, "objects")).sort()).toEqual(objectsBefore);
     expect(filesUnder(join(cache, "objects")).includes(join(cache, "objects", "pack", `${sha}.pack`))).toBe(false);
     expect(existsSync(join(ctx.runDir, "push-quarantine.git"))).toBe(false);
+  });
+
+  test("the exported bundle leaves out the fetched base's history", async () => {
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    expect(ws.pushBase).toEqual([mainSha]);
+    const sha = agentCommit(ws, "thin.txt");
+
+    const exported = await exportHead(ws, ctx);
+    const file = join(ctx.runDir, PUSH_BUNDLE_FILE);
+    expect(exported).toEqual({ kind: "bundle", file });
+    expect(sh(ws.hostPath, "git", "bundle", "verify", file)).toMatch(new RegExp(`requires this ref:\\s+${mainSha}`));
+    expect(bundledObjects(file)).toBe(3);
+
+    const cacheObjects = join(repoCacheDir(config, "acme/widget"), "objects");
+    expect(await pushBundle(ctx.runDir, exported, cacheObjects, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`)).toBe(sha);
+  });
+
+  test("a push sends only the new commit after the remote's base moved past the cache", async () => {
+    const remote = join(ghRoot, "acme", "moved.git");
+    sh(root, "git", "init", "-q", "--bare", "-b", "main", remote);
+    const src = join(root, "moved-work");
+    mkdirSync(src);
+    sh(src, "git", "init", "-q", "-b", "main");
+    const commit = (file: string) => {
+      writeFileSync(join(src, file), `${file}\n`);
+      sh(src, "git", "add", ".");
+      sh(src, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+    };
+    for (let i = 0; i < 20; i++) commit(`base-${i}.txt`); // 60 objects
+    sh(src, "git", "push", "-q", remote, "main");
+
+    const run = repoRun({ repo: "acme/moved" });
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    const sha = agentCommit(ws, "new.txt");
+    commit("moved.txt");
+    sh(src, "git", "push", "-q", remote, "main");
+
+    // Keep received packs: unpacking to loose objects drops the ones the remote already has, which would hide a push
+    // of the whole history.
+    sh(remote, "git", "config", "receive.unpackLimit", "1");
+    const inPack = () => Number(/^in-pack: (\d+)$/m.exec(sh(remote, "git", "count-objects", "-v"))![1]);
+    const before = inPack();
+    const cache = repoCacheDir(config, "acme/moved");
+    const cacheBefore = filesUnder(cache).sort();
+    const pushed = await pushBundle(ctx.runDir, await exportHead(ws, ctx), join(cache, "objects"), ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+
+    expect(pushed).toBe(sha);
+    expect(sh(remote, "git", "rev-parse", `refs/heads/${ws.branch}`)).toBe(sha);
+    // The commit's 3 objects, plus the odd delta base git adds to complete a thin pack.
+    expect(inPack() - before).toBeGreaterThanOrEqual(3);
+    expect(inPack() - before).toBeLessThan(10);
+    expect(filesUnder(cache).sort()).toEqual(cacheBefore);
+  });
+
+  test("HEAD at the base is pushed by sha; a sha outside the repository's cache is refused", async () => {
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    const cacheObjects = join(repoCacheDir(config, "acme/widget"), "objects");
+    const push = (exported: PushExport) =>
+      pushBundle(ctx.runDir, exported, cacheObjects, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+
+    const exported = await exportHead(ws, ctx);
+    expect(exported).toEqual({ kind: "sha", sha: mainSha });
+
+    // The sandbox chooses the sha: one that only its own repo holds must not resolve, nor may it reach git as a rev.
+    const ownSha = agentCommit(ws, "uncached.txt");
+    await expect(push({ kind: "sha", sha: ownSha })).rejects.toThrow();
+    await expect(push({ kind: "sha", sha: "--all" })).rejects.toThrow("not a commit sha");
+
+    expect(await push(exported)).toBe(mainSha);
+    expect(sh(join(ghRoot, "acme", "widget.git"), "git", "rev-parse", `refs/heads/${ws.branch}`)).toBe(mainSha);
+  });
+
+  test("a mid-run resume bundles against the recorded base, or everything when the record is unusable", async () => {
+    const run = repoRun();
+    const first = await prepareWorkspace(run, config, wctx(run.runId));
+    const sha = agentCommit(first, "resumed.txt");
+    // The sandbox can move the run repo's own refs; the base must not come from them.
+    sh(first.hostPath, "git", "update-ref", "refs/orch/remote/main", sha);
+
+    const resume = { ...run, resume: { fromStepIdx: 1, prior: [] } };
+    const ctx = wctx(run.runId);
+    const file = join(ctx.runDir, PUSH_BUNDLE_FILE);
+    const thin = await prepareWorkspace(resume, config, ctx);
+    expect(ctx.calls).toEqual([]);
+    expect(thin.pushBase).toEqual([mainSha]);
+    await exportHead(thin, ctx);
+    expect(bundledObjects(file)).toBe(3);
+
+    const record = join(ctx.runDir, "push-base.json");
+    writeFileSync(record, JSON.stringify({ shas: [mainSha, "--all"] }));
+    expect((await prepareWorkspace(resume, config, ctx)).pushBase).toEqual([]);
+
+    rmSync(record);
+    const full = await prepareWorkspace(resume, config, ctx);
+    expect(full.pushBase).toEqual([]);
+    const exported = await exportHead(full, ctx);
+    expect(bundledObjects(file)).toBe(6); // main's only commit too
+    const cacheObjects = join(repoCacheDir(config, "acme/widget"), "objects");
+    expect(await pushBundle(ctx.runDir, exported, cacheObjects, full.repo!, full.branch!, "write-token", undefined, null, `file://${ghRoot}`)).toBe(sha);
   });
 
   test("the push is not redirected to another repository's cache by sandbox-planted git metadata", async () => {
@@ -333,7 +464,8 @@ describe("github_repo workspace", () => {
 
     // The production path never runs host git on the run repo. The quarantine only reads the bundle the sandbox
     // exported, so the same planted metadata is irrelevant and A's own commit is pushed to A's run branch.
-    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+    const cacheObjects = join(repoCacheDir(config, "acme/widget"), "objects");
+    const pushed = await pushBundle(ctx.runDir, { kind: "bundle", file: bundleFile }, cacheObjects, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
     expect(pushed).toBe(aSha);
     expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(aSha);
     expect(aSha).not.toBe(bSha);

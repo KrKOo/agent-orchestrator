@@ -35,6 +35,14 @@ export function integrationBranch(taskId: string): string {
   return `${ORCH_BRANCH_PREFIX}task-${taskId.toLowerCase()}`;
 }
 
+/**
+ * The own branch of run `runId`. The whole lowercased ULID: its first 10 characters are only the creation
+ * millisecond, so two runs created in the same millisecond would otherwise share a branch.
+ */
+export function orchBranch(runId: string): string {
+  return `${ORCH_BRANCH_PREFIX}${runId.toLowerCase()}`;
+}
+
 export const TaskRepo = z.object({
   /** GitHub repository `owner/name`. */
   github: z.string().regex(REPO_RE, 'github must be "owner/name"'),

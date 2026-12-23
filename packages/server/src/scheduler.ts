@@ -268,6 +268,7 @@ export class Scheduler {
           ...(prior !== undefined ? { seqFrom: this.runService.maxSeq(run.id) + 1 } : {}),
           ...(run.role === "manager" && run.taskId !== null && context !== null ? { manager: { taskId: run.taskId, context } } : {}),
           ...(run.role === "worker" && run.overrides !== null ? { overrides: run.overrides } : {}),
+          ...(run.pushedSha !== null ? { pushedSha: run.pushedSha } : {}),
           // Agent naming happens on the runner (it owns the model gateway) before step 1; retried
           // runs re-include it only while the name is still missing — first `run.name` wins.
           ...(run.autoName && run.name === null ? { namePrompt: runNamePrompt(run.definition, run.inputs) } : {}),

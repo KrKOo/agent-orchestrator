@@ -154,6 +154,22 @@ describe("Scheduler.kick", () => {
     expect(deps.runs.get(run)).toMatchObject({ status: "assigned", resumeFrom: 1 });
   });
 
+  test("a retry from step 0 keeps the pushed sha and job.assign carries it", () => {
+    const deps = testDeps();
+    const link = connectRunner(deps, "r1", caps());
+    const pushedSha = "a".repeat(40);
+    const run = addRun(deps, { status: "failed" });
+    deps.db.update(schema.runs).set({ pushedSha }).where(eq(schema.runs.id, run)).run();
+    deps.runs.retry(run, 0);
+    const unpushed = addRun(deps);
+
+    deps.scheduler.kick();
+
+    const assigned = link.of("job.assign").map((m) => m.run);
+    expect(assigned.find((r) => r.runId === run)!.pushedSha).toBe(pushedSha);
+    expect(assigned.find((r) => r.runId === unpushed)).not.toHaveProperty("pushedSha");
+  });
+
   test("resume.prior includes skipped steps: a body bypassed by a loop stop counts as done", () => {
     const deps = testDeps();
     const link = connectRunner(deps, "r1", caps());

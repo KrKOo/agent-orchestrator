@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { HarnessModels, InterventionAction, InterventionChoice } from "./flow";
+import { HarnessModels, InterventionAction, InterventionChoice, SHA_RE } from "./flow";
 
 /** `awaiting_input`: an intervention step is paused for the user (the runner still holds the run). */
 export const RUN_STATUSES = ["queued", "awaiting_approval", "assigned", "running", "awaiting_input", "succeeded", "failed", "cancelled"] as const;
@@ -93,6 +93,16 @@ export const RunEvent = z.discriminatedUnion("type", [
     ...base,
     type: z.literal("run.models"),
     payload: z.object({ models: HarnessModels, applied: z.enum(["live", "restart"]) }),
+  }),
+  /**
+   * The run pushed `sha` to its own branch (`orchBranch`). The server keeps it as `runs.pushedSha` and hands it back
+   * as `AssignedRun.pushedSha`, so a retry from step 0 on any runner can lease its push against it. Never emitted for
+   * a push to an overridden target or a `forcePush`.
+   */
+  z.object({
+    ...base,
+    type: z.literal("run.pushed"),
+    payload: z.object({ branch: z.string(), sha: z.string().regex(SHA_RE) }),
   }),
   z.object({
     ...base,

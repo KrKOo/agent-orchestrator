@@ -1,6 +1,7 @@
 import {
   branchBlocks,
   conditionBranches,
+  orchBranch,
   RETRYABLE_STATUSES,
   TERMINAL_STATUSES,
   type RunEvent,
@@ -69,6 +70,21 @@ export class RunService {
       this.hub.publish(ev);
     }
     return events.reduce((m, e) => Math.max(m, e.seq), 0);
+  }
+
+  /**
+   * Called from `ws/runner.ts` with every `job.events` batch of a run the runner holds, before `ingest`: applies its
+   * `run.pushed` events whether or not ingest stores them. A `terminate` event (e.g. `runner_lost`) takes
+   * `maxSeq + 1`, which can be the seq of a push still in the runner's outbox; ingest would drop it as a duplicate on
+   * replay, and a retry on another runner would lease against a stale sha. The outbox replays in order, so the last
+   * push wins, and ingest projecting a stored one again is harmless.
+   */
+  recordPushed(runId: string, events: RunEvent[]): void {
+    const pushed = events.filter((ev) => ev.runId === runId && ev.type === "run.pushed").sort((a, b) => a.seq - b.seq);
+    if (pushed.length === 0) return;
+    this.db.transaction((tx) => {
+      for (const ev of pushed) this.project(tx, ev);
+    });
   }
 
   /** Server-originated `run.status` for a terminal transition the runner will not report (reject, lost, offline cancel). */
@@ -274,6 +290,12 @@ export class RunService {
         if (!run || isTerminal(run.status)) return;
         const harness = { id: run.definition.harness.id, ...ev.payload.models };
         tx.update(runs).set({ definition: { ...run.definition, harness } }).where(eq(runs.id, ev.runId)).run();
+        return;
+      }
+      case "run.pushed": {
+        // Terminal runs too: the push may be the last thing a run did, and its retry needs the sha for its lease.
+        if (ev.payload.branch !== orchBranch(ev.runId)) return;
+        tx.update(runs).set({ pushedSha: ev.payload.sha }).where(eq(runs.id, ev.runId)).run();
         return;
       }
       default:

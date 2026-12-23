@@ -32,6 +32,7 @@ import {
   type LoopStep,
   loopRanges,
   ORCH_BRANCH_PREFIX,
+  SHA_RE,
   hasBranchOverrides,
   renderTemplate,
   resolveRef,
@@ -55,7 +56,7 @@ import { AcpHarness } from "./acp-session";
 import type { RunnerConfig } from "./config";
 import type { RunnerRpcMethod } from "./connection";
 import type { Gateway } from "./gateway";
-import { commitAll, commitIdentity, diffTrees, PUSH_BUNDLE_FILE, pushBranch, pushBundle, snapshotStore, snapshotTree, treeExists } from "./git";
+import { commitAll, commitIdentity, diffTrees, PUSH_BUNDLE_FILE, type PushExport, pushBranch, pushBundle, snapshotStore, snapshotTree, treeExists } from "./git";
 import { harnessRoleModels, harnesses } from "./harness/omp";
 import { modelProvider } from "./harness/types";
 import type { Library } from "./library";
@@ -68,7 +69,7 @@ import { hostUrl } from "./sandbox/files";
 import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
-import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, resolveWorkspacePath } from "./workspace";
+import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, repoCacheDir, resolveWorkspacePath } from "./workspace";
 
 export interface JobDeps {
   config: RunnerConfig;
@@ -411,32 +412,47 @@ async function commitInSandbox(
     if (code === NOTHING_TO_COMMIT) throw new Error("No changes to commit");
     if (code !== 0) throw new Error(`git commit failed: ${stderr.trim() || `exit ${code}`}`);
     const sha = stdout.trim().split("\n").at(-1) ?? "";
-    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) throw new Error(`git commit printed no commit sha: ${sha.slice(0, 100)}`);
+    if (!SHA_RE.test(sha)) throw new Error(`git commit printed no commit sha: ${sha.slice(0, 100)}`);
     return sha;
   } finally {
     // No-op after a normal exit; on abort it stops the commit.
     proc.kill();
   }
 }
+
+/** Exit code of {@link SANDBOX_BUNDLE_SCRIPT} when the base already contains HEAD; stdout is then HEAD's sha. */
+const NOTHING_TO_BUNDLE = 3;
 /**
- * Exports HEAD's history from inside the sandbox as a bundle and streams it to `bundleFile`, which the host
- * creates exclusively in the host-only run dir. The sandbox legitimately reads its own git dir; the host treats
- * the bytes as opaque, so a `commondir`, symlinked `refs`/`objects` or `HEAD` planted there cannot redirect the
- * host's push to another repository's objects (`PreparedWorkspace.pushInSandbox`).
+ * Bundles HEAD without the history of the base shas in "$@" (all of it when there are none). Checks for new commits
+ * first, because git refuses to create an empty bundle.
  */
-async function bundleInSandbox(sandbox: Sandbox, hostPath: string, bundleFile: string, abort: AbortSignal): Promise<void> {
+const SANDBOX_BUNDLE_SCRIPT = `new=$(git rev-list -1 HEAD --not "$@") || exit 1
+if [ -z "$new" ]; then git rev-parse HEAD; exit ${NOTHING_TO_BUNDLE}; fi
+git -c core.hooksPath=/dev/null bundle create - HEAD --not "$@"`;
+
+/**
+ * Exports HEAD from inside the sandbox: its commits beyond `base` as a bundle streamed to `bundleFile`, which the
+ * host creates exclusively in the host-only run dir, or just its sha when `base` already contains it. The sandbox
+ * legitimately reads its own git dir; the host treats the bytes as opaque, so a `commondir`, symlinked
+ * `refs`/`objects` or `HEAD` planted there cannot redirect the host's push to another repository's objects
+ * (`PreparedWorkspace.pushInSandbox`).
+ */
+export async function bundleInSandbox(
+  sandbox: Pick<Sandbox, "exec">,
+  hostPath: string,
+  bundleFile: string,
+  base: string[],
+  abort: AbortSignal,
+): Promise<PushExport> {
   await rm(bundleFile, { force: true });
   const out = await open(
     bundleFile,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
     0o600,
   );
   let proc: SandboxProcess | undefined;
   try {
-    const running = sandbox.exec(
-      ["bash", "-c", "git -c core.hooksPath=/dev/null bundle create - HEAD", "orch-push-bundle"],
-      hostPath,
-    );
+    const running = sandbox.exec(["bash", "-c", SANDBOX_BUNDLE_SCRIPT, "orch-push-bundle", ...base], hostPath);
     proc = running;
     const stderr = new Response(running.stderr).text();
     const writeStdout = async () => {
@@ -450,7 +466,15 @@ async function bundleInSandbox(sandbox: Sandbox, hostPath: string, bundleFile: s
       }
     };
     const [, err, code] = await rejectWhenAborted(Promise.all([writeStdout(), stderr, running.exited]), abort);
+    if (code === NOTHING_TO_BUNDLE) {
+      // Bounded read: the sandbox decides how much it printed. A sha is at most 64 characters plus the newline.
+      const { buffer, bytesRead } = await out.read(Buffer.alloc(100), 0, 100, 0);
+      const sha = buffer.toString("utf8", 0, bytesRead).trim();
+      if (!SHA_RE.test(sha)) throw new Error(`git bundle printed no commit sha: ${sha}`);
+      return { kind: "sha", sha };
+    }
     if (code !== 0) throw new Error(`git bundle failed: ${err.trim() || `exit ${code}`}`);
+    return { kind: "bundle", file: bundleFile };
   } finally {
     await out.close();
     // No-op after a normal exit; on abort or a failed sandbox exec it stops the export.
@@ -487,8 +511,7 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
     if (def.sandbox.network.mode === "open") return "Untrusted runs cannot use open network";
     if (!run.github) return "Untrusted runs require a pull request";
     // Repo and shas become git argv and a URL path: reject anything but plain names and hex shas.
-    const sha = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-    if (!REPO_RE.test(run.github.repo) || !sha.test(run.github.headSha) || !sha.test(run.github.baseSha)) return "Invalid pull request metadata";
+    if (!REPO_RE.test(run.github.repo) || !SHA_RE.test(run.github.headSha) || !SHA_RE.test(run.github.baseSha)) return "Invalid pull request metadata";
   } else if (def.workspace.kind === "github_checkout") {
     return "github_checkout requires a pull request run";
   }
@@ -1235,19 +1258,24 @@ export async function runJob(
       if (ws.pushInSandbox) {
         // The run repo's git dir is sandbox-writable: export a bundle from inside, then let host git read only
         // that bundle in a host-owned quarantine repo. A normal run-branch push leases against the commit this
-        // run last pushed (host-only record), so a retry from step 0 replaces its own recreated branch but no
-        // one else's work; the first push requires the branch not to exist. An overridden push target keeps the
-        // normal fast-forward-only push unless `forcePush` explicitly asks for a lease.
+        // run last pushed (host-only record, or the server's `pushedSha`), so a retry from step 0, on any runner,
+        // replaces its own recreated branch but no one else's work; the first push requires the branch not to
+        // exist. An overridden push target keeps the normal fast-forward-only push unless `forcePush` explicitly
+        // asks for a lease.
         const ownBranch = target === ws.branch;
         const lease = run.overrides?.forcePush
           ? await forcePushLease(runDir)
           : ownBranch
-            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, token, abort)
+            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, run.pushedSha, token, abort)
             : undefined;
-        const bundleFile = join(runDir, PUSH_BUNDLE_FILE);
-        await bundleInSandbox(sandbox!, ws.hostPath, bundleFile, abort);
-        const sha = await pushBundle(runDir, bundleFile, ws.repo, target, token, abort, lease, baseUrl);
-        if (ownBranch && !run.overrides?.forcePush) await recordPushedBranch(runDir, target, sha);
+        const exported = await bundleInSandbox(sandbox!, ws.hostPath, join(runDir, PUSH_BUNDLE_FILE), ws.pushBase ?? [], abort);
+        const cacheObjects = join(repoCacheDir(deps.config, repo), "objects");
+        const sha = await pushBundle(runDir, exported, cacheObjects, ws.repo, target, token, abort, lease, baseUrl);
+        if (ownBranch && !run.overrides?.forcePush) {
+          await recordPushedBranch(runDir, target, sha);
+          // `pushBundle` validated the sha; the server drops a whole event frame that holds a malformed one.
+          emit({ type: "run.pushed", payload: { branch: target, sha } }, step.id);
+        }
       } else {
         const lease = run.overrides?.forcePush ? await forcePushLease(runDir) : undefined;
         await pushBranch(ws.hostPath, ws.repo, target, token, abort, lease, baseUrl, ws.gitEnv);
