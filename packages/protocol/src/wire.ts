@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RunEvent, RunStatus } from "./events";
+import { PushedHead, RunEvent, RunStatus } from "./events";
 import { FlowDefinition, HarnessModels, InterventionAction } from "./flow";
 import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./task";
 
@@ -16,8 +16,9 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 10: `github_repo` workspaces (an older runner cannot parse a `job.assign` carrying one).
  * 11: `github_repo` workspaces on Gitea (`host`; an older runner would clone the GitHub repository of that name),
  *     `gitea.token` and `gitea.createPullRequest` RPCs.
+ * 12: `run.pushed` events and `AssignedRun.pushedHead` (a step-0 retry on another runner can replace the run's branch).
  */
-export const WIRE_PROTOCOL = 11;
+export const WIRE_PROTOCOL = 12;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
@@ -86,6 +87,11 @@ export const AssignedRun = z.object({
   manager: z.object({ taskId: z.string(), context: ManagerContext }).optional(),
   /** Workspace and push overrides of task child runs (see `RunOverrides`). */
   overrides: RunOverrides.optional(),
+  /**
+   * Last `run.pushed` of the run: what it left on its own branch. A retry from step 0 may land on a runner without
+   * the previous attempt's run dir, and needs the sha as the lease for replacing that branch.
+   */
+  pushedHead: PushedHead.optional(),
 });
 export type AssignedRun = z.infer<typeof AssignedRun>;
 

@@ -3047,6 +3047,61 @@ describe("runJob: github_repo workspaces", () => {
     expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${preexistingBranch}`)).toBe(secondSha);
   });
 
+  test("the run reports its own-branch pushes, and that sha lets a step-0 retry on another runner replace the branch", async () => {
+    const steps = (nonce: string): FlowDefinitionInput["steps"] => [
+      { kind: "shell", id: "nonce", name: "Nonce", command: `echo ${nonce} > nonce.txt` },
+      { kind: "command", id: "msg", name: "Message", command: "commit-msg" },
+      { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "msg" },
+      { kind: "git_push", id: "push", name: "Push" },
+    ];
+    // Runner B has its own data dir: no run dir, repo cache or `push-head.json` of the first attempt.
+    const runnerB = { ...config, dataDir: join(root, "data-b") };
+    const attempt = async (nonce: string, cfg: typeof config, over: Partial<AssignedRun>) => {
+      const h = repoDeps();
+      h.deps.config = cfg;
+      await runJob(repoRun(steps(nonce), over), h.deps, new AbortController().signal);
+      return { end: h.sent.at(-1), pushed: ofType(h.events, "run.pushed").map((e) => e.payload) };
+    };
+    const { runId } = repoRun(steps("first"));
+    const branch = `orch/${runId.toLowerCase()}`;
+    const remote = () => sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${branch}`);
+    const resume = { fromStepIdx: 0, prior: [] };
+
+    const first = await attempt("first", config, { runId });
+    expect(first.end).toMatchObject({ t: "job.finished", status: "succeeded" });
+    expect(first.pushed).toEqual([{ branch, sha: remote() }]);
+
+    const second = await attempt("second", runnerB, { runId, resume, pushedHead: first.pushed[0]! });
+    expect(second.end).toMatchObject({ t: "job.finished", status: "succeeded" });
+    expect(second.pushed).toEqual([{ branch, sha: remote() }]);
+    expect(second.pushed).not.toEqual(first.pushed);
+
+    // Back on the first runner, whose own record is now older than the server's.
+    const third = await attempt("third", config, { runId, resume, pushedHead: second.pushed[0]! });
+    expect(third.end).toMatchObject({ t: "job.finished", status: "succeeded" });
+    expect(third.pushed).toEqual([{ branch, sha: remote() }]);
+
+    // Someone else moved the branch since the run's last push: refused, on either runner.
+    const foreign = sh(gadget, "git", "rev-parse", "refs/heads/main");
+    sh(gadget, "git", "update-ref", `refs/heads/${branch}`, foreign);
+    for (const cfg of [config, runnerB]) {
+      const refused = await attempt("fourth", cfg, { runId, resume, pushedHead: third.pushed[0]! });
+      expect(refused.end).toMatchObject({ t: "job.finished", status: "failed", error: expect.stringContaining("stale info") });
+      expect(refused.pushed).toEqual([]);
+      expect(remote()).toBe(foreign);
+    }
+  });
+
+  test("pushes to an overridden target are not reported as the run's own", async () => {
+    for (const overrides of [{ pushBranch: "orch/other" }, { pushBranch: "orch/forced", forcePush: true }]) {
+      sh(gadget, "git", "update-ref", `refs/heads/${overrides.pushBranch}`, "refs/heads/main");
+      const { deps, events, sent } = repoDeps();
+      await runJob(repoRun([{ kind: "git_push", id: "push", name: "Push" }], { overrides }), deps, new AbortController().signal);
+      expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+      expect(ofType(events, "run.pushed")).toEqual([]);
+    }
+  });
+
   test("an overridden non-force push target accepts a fast-forward", async () => {
     const { deps, sent } = repoDeps();
     const run = repoRun([

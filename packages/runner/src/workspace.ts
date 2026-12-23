@@ -3,16 +3,20 @@ import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import {
   type AssignedRun,
+  BranchName,
   CONTEXT_DIR,
   type GitHubRepoWorkspace,
   type GitHubTokenParams,
   type GitHubTokenResult,
+  GitSha,
   type LocalPathWorkspace,
   PR_DIFF_PATH,
+  PushedHead,
   fetchedBranchRef,
   hasBranchOverrides,
   type RunOverrides,
 } from "@orch/protocol";
+import { z } from "zod";
 import { ownedDirOverlap, type RunnerConfig } from "./config";
 import { isWithinRoot } from "./fs-rpc";
 import { fetchBranches, fetchShas, git, gitOk, originRepo, remoteBranchSha, remoteDefaultBranch } from "./git";
@@ -52,9 +56,11 @@ export interface PreparedWorkspace {
   /**
    * Host git must not read this repo's git dir either: `git_push` exports a bundle from inside the sandbox and
    * pushes it from a host-owned quarantine repo (`git.ts`), so a symlinked `HEAD`, `refs` or `objects` cannot make
-   * the host publish another repository's objects with this repo's token.
+   * the host publish another repository's objects with this repo's token. The bundle leaves out the history of
+   * `fetched` (the remote branches as this run fetched them; empty when unknown, for a full bundle), which the
+   * quarantine reads from `cacheObjects`, the host-written objects of the repo cache.
    */
-  pushInSandbox?: true;
+  pushInSandbox?: { cacheObjects: string; fetched: { branch: string; sha: string }[] };
   /**
    * A continuing `github_repo` resume whose run repo still has the pre-full-ULID branch checked out. Its `.git` is
    * sandbox-writable, so the host must not rename the branch; the runner does that inside the sandbox before the
@@ -226,11 +232,8 @@ const PUSH_HEAD_FILE = "push-head.json";
 /** The sha this run last pushed to `branch`, or null when it has not pushed it (the branch must not exist). */
 export async function pushedBranchSha(runDir: string, branch: string): Promise<string | null> {
   try {
-    const { branch: recorded, sha } = JSON.parse(await readFile(join(runDir, PUSH_HEAD_FILE), "utf8")) as {
-      branch?: unknown;
-      sha?: unknown;
-    };
-    return recorded === branch && typeof sha === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha) ? sha : null;
+    const pushed = PushedHead.parse(JSON.parse(await readFile(join(runDir, PUSH_HEAD_FILE), "utf8")));
+    return pushed.branch === branch ? pushed.sha : null;
   } catch {
     return null;
   }
@@ -243,21 +246,43 @@ export async function recordPushedBranch(runDir: string, branch: string, sha: st
 }
 
 /**
+ * Host-only record (`push-base.json`, in the run dir) of the remote branches a `github_repo` run fetched and their
+ * shas: `git_push` leaves their history out of the bundle. Not read back from the run repo's refs, which the
+ * sandbox can write.
+ */
+const PUSH_BASE_FILE = "push-base.json";
+const PushBase = z.array(z.object({ branch: BranchName, sha: GitSha }));
+
+/** The recorded push base; empty (the push exports the full history) when missing or invalid. */
+async function readPushBase(runDir: string): Promise<z.infer<typeof PushBase>> {
+  try {
+    return PushBase.parse(JSON.parse(await readFile(join(runDir, PUSH_BASE_FILE), "utf8")));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * The lease for a push of the run's own branch. Normally the commit this run last pushed, so a retry from step 0
- * replaces only its own recreated branch. When that remote branch has since been deleted (PR branch cleanup, a
- * manual delete), an empty expectation lets the push recreate it; it still refuses to overwrite a branch another
- * writer created in the meantime. No recorded push also means the branch must not exist.
+ * replaces only its own recreated branch: `push-head.json`, or `pushedHead` from the server when the previous attempt
+ * ran on another runner (either can be the newer one). When that remote branch has since been deleted (PR branch
+ * cleanup, a manual delete), an empty expectation lets the push recreate it; it still refuses to overwrite a branch
+ * another writer created in the meantime. No recorded push also means the branch must not exist.
  */
 export async function ownBranchPushLease(
   runDir: string,
   url: string,
   branch: string,
   token: string,
+  pushedHead: PushedHead | undefined,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  const recorded = await pushedBranchSha(runDir, branch);
-  if (recorded === null) return null;
-  return (await remoteBranchSha(runDir, url, branch, token, signal)) === null ? null : recorded;
+  const known = [await pushedBranchSha(runDir, branch), pushedHead?.branch === branch ? pushedHead.sha : null].filter((s) => s !== null);
+  if (known.length === 0) return null;
+  const remote = await remoteBranchSha(runDir, url, branch, token, signal);
+  if (remote === null) return null;
+  // Neither matches: someone else moved the branch. A sha it does not have makes git refuse the push as stale.
+  return known.includes(remote) ? remote : known[0]!;
 }
 
 /**
@@ -390,9 +415,9 @@ async function prepareLocalPath(run: AssignedRun, ws: LocalPathWorkspace, config
  *   `.git/objects/info/alternates` names the cache's objects. The sandbox writes its own objects and refs there; the
  *   cache stays untouched. The host writes it only while no sandbox runs (built fresh before the run, never on a
  *   continuing resume). `git_commit` runs inside the sandbox (`PreparedWorkspace.commitInSandbox`); `git_push` exports
- *   a bundle from inside and pushes it from the host-only quarantine repo (`PreparedWorkspace.pushInSandbox`): host
- *   git reads or writes would follow a `.git/commondir` or a symlinked `index`/ref dir the agent planted into the
- *   cache or anywhere else on the host.
+ *   a bundle of the run's own commits from inside and pushes it from the host-only quarantine repo, which borrows the
+ *   cache's objects for the rest (`PreparedWorkspace.pushInSandbox`): host git reads or writes would follow a
+ *   `.git/commondir` or a symlinked `index`/ref dir the agent planted into the cache or anywhere else on the host.
  */
 
 /** Bare repo cache of `repo` ("owner/name"), lowercased (GitHub names are case-insensitive). */
@@ -442,6 +467,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
   const contextMounts = await snapshotContextMounts(run, wctx);
   let overrides: RunOverrides | undefined;
   let branchMigration: { from: string; to: string } | undefined;
+  let fetched: { branch: string; sha: string }[];
 
   // The mount source of the run repo's `objects/info/alternates`. Never the in-tree file: `.git/objects` is
   // sandbox-writable, so a previous attempt could have swapped it for a symlink that a resume's bind mount (Docker) or
@@ -463,6 +489,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     if (rw && head !== branch && head !== legacy) {
       console.warn(`[workspace] resuming ${run.runId} in ${dir} on ${head}, not ${branch}`);
     }
+    fetched = await readPushBase(wctx.runDir);
   } else {
     overrides = run.overrides && hasBranchOverrides(run.overrides) ? run.overrides : undefined;
     const url = `${wctx.gitUrl}/${ws.repo}.git`;
@@ -493,6 +520,8 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     await writeFile(join(gitDir, "objects", "info", "alternates"), alternatesText);
     await mkdir(wctx.runDir, { recursive: true });
     await writeFile(alternates, alternatesText);
+    fetched = [...shas].map(([branch, sha]) => ({ branch, sha }));
+    await writeFile(join(wctx.runDir, PUSH_BASE_FILE), JSON.stringify(fetched));
     for (const [b, sha] of shas) await gitOk(dir, ["update-ref", fetchedBranchRef(b), sha], { signal, env: gitEnv });
     const baseSha = shas.get(base)!;
     if (rw) await gitOk(dir, ["checkout", "--quiet", "-b", branch, baseSha], { signal, env: gitEnv });
@@ -519,7 +548,7 @@ async function prepareGitHubRepo(run: AssignedRun, ws: GitHubRepoWorkspace, conf
     gitEnv,
     commitInSandbox: true,
     // Only rw has a branch to push; its `.git` is sandbox-writable, so the push leaves through a bundle.
-    ...(rw ? { pushInSandbox: true as const } : {}),
+    ...(rw ? { pushInSandbox: { cacheObjects: join(cache, "objects"), fetched } } : {}),
     ...(branchMigration ? { branchMigration } : {}),
     mounts,
   };

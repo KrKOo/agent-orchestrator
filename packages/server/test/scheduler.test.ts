@@ -236,6 +236,59 @@ describe("Scheduler.kick", () => {
     expect(prev.of("job.assign").map((m) => m.run.runId)).toEqual([run]);
   });
 
+  test("the last run.pushed is kept, also from a finished run, and goes with a step-0 retry to another runner", () => {
+    const deps = testDeps();
+    const def = flowDef({ workspace: { kind: "github_repo", repo: "acme/app" } });
+    const run = addRun(deps, { definition: def, status: "running", runnerId: "r1" });
+    const pushed = (seq: number, sha: string) =>
+      deps.runs.ingest(run, [{ runId: run, seq, ts: seq, type: "run.pushed", payload: { branch: "orch/x", sha } }]);
+    pushed(1, "a".repeat(40));
+    deps.runs.ingest(run, [{ runId: run, seq: 2, ts: 2, type: "run.status", payload: { status: "failed", error: "boom" } }]);
+    // Replayed by a runner that reconnected after the run was closed.
+    pushed(3, "b".repeat(40));
+    // An at-least-once duplicate of the older push changes nothing.
+    pushed(1, "a".repeat(40));
+
+    const other = connectRunner(deps, "r2", caps());
+    expect(deps.runs.retry(run, 0)).toEqual({ ok: true });
+    deps.scheduler.kick();
+    expect(deps.runs.get(run)).toMatchObject({ status: "assigned", runnerId: "r2" });
+    expect(other.of("job.assign").map((m) => m.run.pushedHead)).toEqual([{ branch: "orch/x", sha: "b".repeat(40) }]);
+  });
+
+  test("a run.pushed whose seq the server's own terminal event took still reaches a step-0 retry on another runner", () => {
+    const deps = testDeps();
+    const def = flowDef({ workspace: { kind: "github_repo", repo: "acme/app" } });
+    const run = addRun(deps, { definition: def, status: "running", runnerId: "r1" });
+    const pushed = (seq: number, sha: string) =>
+      deps.runs.ingest(run, [{ runId: run, seq, ts: seq, type: "run.pushed", payload: { branch: "orch/x", sha } }]);
+    pushed(1, "a".repeat(40));
+    // The runner is offline with its next push (seq 2) unacked; the server closes the run and takes that seq.
+    deps.runs.terminate(run, "failed", "runner_lost");
+    expect(deps.runs.maxSeq(run)).toBe(2);
+    expect(pushed(2, "b".repeat(40))).toBe(2);
+    expect(deps.runs.get(run)).toMatchObject({ status: "failed", error: "runner_lost", pushedHead: { sha: "b".repeat(40) } });
+    // A true duplicate of the older push does not undo it.
+    pushed(1, "a".repeat(40));
+
+    const other = connectRunner(deps, "r2", caps());
+    expect(deps.runs.retry(run, 0)).toEqual({ ok: true });
+    deps.scheduler.kick();
+    expect(other.of("job.assign").map((m) => m.run.pushedHead)).toEqual([{ branch: "orch/x", sha: "b".repeat(40) }]);
+  });
+
+  test("a re-sent run.pushed that lost its seq to a server event does not undo a newer stored push", () => {
+    const deps = testDeps();
+    const run = addRun(deps, { status: "running", runnerId: "r1" });
+    const pushed = (seq: number, sha: string) =>
+      deps.runs.ingest(run, [{ runId: run, seq, ts: seq, type: "run.pushed", payload: { branch: "orch/x", sha } }]);
+    deps.runs.terminate(run, "failed", "runner_lost");
+    pushed(1, "a".repeat(40));
+    pushed(2, "b".repeat(40));
+    pushed(1, "a".repeat(40)); // the ack was lost
+    expect(deps.runs.get(run)!.pushedHead).toEqual({ branch: "orch/x", sha: "b".repeat(40) });
+  });
+
   test("a queued run pinned to a runner unknown or offline for more than 10 minutes fails resume_runner_lost", () => {
     const deps = testDeps();
     const start = Date.now();

@@ -588,6 +588,8 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
     // Manager-run turns are projected into the task chat (server-side), not into a run view.
     case "manager.reply":
     case "manager.consumed":
+    // Server bookkeeping for retries; the push step already shows its branch.
+    case "run.pushed":
       return s;
   }
 }
