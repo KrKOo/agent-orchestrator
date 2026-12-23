@@ -103,11 +103,12 @@ Secret from values instead (they then live in the Helm release).
 `session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`),
 a `gitea` block its `token` from `gitea-token` (`ORCH_GITEA_TOKEN`).
 
-`server.config.gitea` (`url`, `org`) names the one Gitea organization the server accepts workspaces from. It only
-prepares the server: runners do not support Gitea workspaces yet, so a run on one fails. It is independent of the
-top-level `gitea.*` values, which deploy an instance: set it by hand for that instance too. One `url` is meant for the
-server, the runners and the user's browser, so it must be the browser-facing address and reachable from the server and
-runner pods. The token reaches everything its Gitea user can, so use a dedicated user limited to that organization.
+`server.config.gitea` (`url`, `org`) names the one Gitea organization the server accepts workspaces from. It is
+independent of the top-level `gitea.*` values, which deploy an instance: set it by hand for that instance too. One `url`
+is meant for the server, the runners and the user's browser, so it must be the browser-facing address and reachable from
+the server and runner pods. Runners clone from and push to it: it must answer them without redirects (e.g. http to
+https), and a private CA must be in the runner image's system trust store, because the host's git config is ignored
+there. The token reaches everything its Gitea user can, so use a dedicated user limited to that organization.
 
 See [`ci/example-values.yaml`](ci/example-values.yaml) for a complete production-shaped values file.
 

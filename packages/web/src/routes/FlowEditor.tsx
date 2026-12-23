@@ -107,6 +107,7 @@ function newStep(kind: StepKind, id: string, def: FlowDefinition, at: number): S
     case "git_push":
       return { ...base, kind };
     case "github_pr":
+    case "gitea_pr":
       return { ...base, kind, titleFrom: lastAgent, bodyFrom: lastAgent, draft: false };
     case "intervention":
       return { id, name: KIND_LABEL[kind], kind, message: "" };
@@ -325,6 +326,7 @@ function stepSubtitle(step: Step, def: FlowDefinition): string {
     case "git_push":
       return "push run branch";
     case "github_pr":
+    case "gitea_pr":
       return `title ${step.titleFrom || "?"} · body ${step.bodyFrom || "?"}`;
     case "intervention":
       return step.choices ? `choices: ${step.choices.map((c) => c.label || c.id).join(" / ")}` : step.message?.split("\n")[0] || "wait for user";
@@ -947,8 +949,9 @@ const KIND_HELP: Record<StepKind, string> = {
   shell: "Run a bash command in the sandbox; its stdout feeds later steps",
   git_snapshot: "Record the workspace and diff it against the previous pass or the run start (for incremental reviews)",
   git_commit: "Commit the worktree with a generated message",
-  git_push: "Push the run branch to GitHub",
+  git_push: "Push the run branch to GitHub or Gitea",
   github_pr: "Open a pull request from the run branch",
+  gitea_pr: "Open a pull request on Gitea from the run branch",
   intervention: "Pause and chat with the run's agent sessions, then continue",
   github_comment: "Post a comment on an issue or pull request input",
   loop: "Jump back to an earlier step: repeat a fixed count, until a value is truthy/falsy, or ask each time",

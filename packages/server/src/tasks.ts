@@ -168,11 +168,12 @@ function inboxBatches(items: TaskMessage[]): TaskMessage[][] {
 }
 
 /**
- * The PR URLs a child run's `github_pr` steps produced (each step's output is its PR URL), in step order. A flow
- * may open several PRs, so every step counts, not just the first.
+ * The PR URLs a child run's PR steps produced (each step's output is its PR URL), in step order. A flow may open
+ * several PRs, so every step counts, not just the first. Callers that act on the PRs through GitHub pass
+ * `["github_pr"]`: a Gitea PR URL can look exactly like a GitHub one.
  */
-export function childPrUrls(db: Db, run: RunRecord): string[] {
-  const ids = run.definition.steps.filter((s) => s.kind === "github_pr").map((s) => s.id);
+export function childPrUrls(db: Db, run: RunRecord, kinds: readonly ("github_pr" | "gitea_pr")[] = ["github_pr", "gitea_pr"]): string[] {
+  const ids = run.definition.steps.filter((s) => kinds.some((kind) => kind === s.kind)).map((s) => s.id);
   if (ids.length === 0) return [];
   const outputs = new Map(
     db

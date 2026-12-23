@@ -14,6 +14,7 @@ import { type Mount, type Sandbox, sinkToWritable } from "../src/sandbox/types";
 import {
   forcePushLease,
   orchBranch,
+  ownBranchPushLease,
   type PreparedWorkspace,
   prepareWorkspace,
   repoCacheDir,
@@ -63,6 +64,22 @@ function wctx(runId: string): WorkspaceContext & { calls: GitHubTokenParams[] } 
       return { token: "read-token" } as T;
     },
     gitUrl: `file://${ghRoot}`,
+    log: () => {},
+  };
+}
+
+/** The Gitea counterpart: `gitea.token` reports `url`, while git runs against the same local remote. */
+function giteaCtx(runId: string, url = "https://gitea.test"): WorkspaceContext & { methods: string[] } {
+  const methods: string[] = [];
+  return {
+    methods,
+    runDir: join(config.dataDir, "runs", runId),
+    rpc: async <T>(method: string) => {
+      methods.push(method);
+      return { token: "gitea-read", url } as T;
+    },
+    gitUrl: "https://github.invalid",
+    giteaGitUrl: `file://${ghRoot}`,
     log: () => {},
   };
 }
@@ -535,6 +552,172 @@ describe("github_repo workspace", () => {
       expect(requests).toBe(1);
       expect(logs).toEqual([]);
       expect(existsSync(join(ctx.runDir, "push-quarantine.git"))).toBe(false);
+    });
+
+    /** A server that redirects everything to `target`, and one that records whether anything followed. */
+    function redirecting() {
+      const seen: (string | null)[] = [];
+      const followed: string[] = [];
+      const target = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          followed.push(req.url);
+          return new Response("nothing here", { status: 404 });
+        },
+      });
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          seen.push(req.headers.get("authorization"));
+          const { pathname, search } = new URL(req.url);
+          return Response.redirect(`http://127.0.0.1:${target.port}${pathname}${search}`, 302);
+        },
+      });
+      return {
+        url: `http://127.0.0.1:${server.port}`,
+        targetUrl: `http://127.0.0.1:${target.port}`,
+        seen,
+        followed,
+        [Symbol.asyncDispose]: async () => {
+          await Promise.all([server.stop(true), target.stop(true)]);
+        },
+      };
+    }
+    const messageOf = (p: Promise<unknown>): Promise<string> => p.then(() => "", (err: unknown) => (err as Error).message);
+
+    test("Gitea git follows no redirect, even when the host's git config asks for it", async () => {
+      await using r = redirecting();
+      const gitconfig = join(root, "redirect.gitconfig");
+      writeFileSync(gitconfig, `[http "${r.url}"]\n\tfollowRedirects = true\n`);
+      const saved = process.env.GIT_CONFIG_GLOBAL;
+      process.env.GIT_CONFIG_GLOBAL = gitconfig;
+      try {
+        const run = repoRun({ host: "gitea" });
+        const failed = await messageOf(prepareWorkspace(run, config, { ...giteaCtx(run.runId, r.url), giteaGitUrl: undefined }));
+        expect(failed).not.toBe("");
+        expect(r.seen).toEqual([`basic ${Buffer.from("x-access-token:gitea-read").toString("base64")}`]);
+        expect(r.followed).toEqual([]);
+
+        const pushRunRun = repoRun({ host: "gitea" });
+        const ctx = giteaCtx(pushRunRun.runId);
+        const ws = await prepareWorkspace(pushRunRun, config, ctx);
+        agentCommit(ws, "redirect.txt");
+        const logs: string[] = [];
+        const pushFailed = await messageOf(pushRun(ws, ctx.runDir, { gitea: true, baseUrl: r.url, log: (text) => logs.push(text) }));
+        expect(pushFailed).not.toBe("");
+        expect(r.seen).toContain(`basic ${basic}`);
+        expect(r.followed).toEqual([]);
+        for (const text of [failed, pushFailed, ...logs]) {
+          for (const secret of ["gitea-read", "write-token", basic]) expect(text).not.toContain(secret);
+        }
+
+        // GitHub redirects renamed repositories, so there they are still followed. Also shows the server above redirects.
+        const gh = repoRun({ repo: "acme/renamed" });
+        await messageOf(prepareWorkspace(gh, config, { ...wctx(gh.runId), gitUrl: r.url }));
+        expect(r.followed).not.toEqual([]);
+      } finally {
+        if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = saved;
+      }
+    });
+
+    test("Gitea git ignores the config of a repository around the data dir", async () => {
+      await using r = redirecting();
+      // E.g. dotfiles kept in a git repo at $HOME. The run dir is no repo itself, so git would discover this one.
+      const home = join(root, "dotfiles");
+      const runDir = join(home, "data", "runs", "r1");
+      mkdirSync(runDir, { recursive: true });
+      sh(home, "git", "init", "-q");
+      const pushedHead = { branch: "orch/r1", sha: mainSha };
+      for (const [key, value] of [
+        [`http.${r.url}.followRedirects`, "true"],
+        [`url.${r.targetUrl}/.insteadOf`, `${r.url}/`],
+      ] as const) {
+        sh(home, "git", "config", key, value);
+        const url = `${r.url}/acme/widget.git`;
+        expect(await messageOf(ownBranchPushLease(runDir, url, "orch/r1", "write-token", pushedHead, { gitea: true })), key).not.toBe("");
+        expect(r.followed, key).toEqual([]);
+      }
+      // Both requests reached the configured server, so the checks above are not vacuous.
+      expect(r.seen).toEqual([`basic ${basic}`, `basic ${basic}`]);
+    });
+
+    test("a clone error does not repeat the token the server echoes", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) =>
+          new Response(`denied: gitea-read ${req.headers.get("authorization")}\n`, { status: 403, headers: { "content-type": "text/plain" } }),
+      });
+      const run = repoRun({ host: "gitea" });
+      const ctx = { ...giteaCtx(run.runId, `http://127.0.0.1:${server.port}`), giteaGitUrl: undefined };
+      const failed = await messageOf(prepareWorkspace(run, config, ctx));
+      expect(failed).toContain("denied: *** basic ***");
+      expect(failed).not.toContain("gitea-read");
+    });
+  });
+
+  describe('host "gitea"', () => {
+    test("clones and pushes like GitHub, from its own cache, without the token on disk", async () => {
+      const run = repoRun({ host: "gitea" });
+      const ctx = giteaCtx(run.runId, "https://Gitea.test/git/");
+      const ws = await prepareWorkspace(run, config, ctx);
+      expect(ctx.methods).toEqual(["gitea.token"]);
+      expect(ws.giteaUrl).toBe("https://gitea.test/git");
+      const cache = repoCacheDir(config, "acme/widget", ws.giteaUrl);
+      expect(readFileSync(join(ws.hostPath, ".git", "objects", "info", "alternates"), "utf8")).toBe(`${join(cache, "objects")}\n`);
+      expect(ws.mounts).toContainEqual({ hostPath: cache, containerPath: cache, readonly: true });
+      expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(remoteSha("main"));
+
+      const sha = agentCommit(ws, "gitea.txt");
+      expect(await pushRun(ws, ctx.runDir, { gitea: true })).toBe(sha);
+      expect(remoteSha(ws.branch!)).toBe(sha);
+
+      const secrets = ["gitea-read", "write-token"].flatMap((t) => [t, Buffer.from(`x-access-token:${t}`).toString("base64")]);
+      for (const file of [cache, ws.hostPath, ctx.runDir].flatMap(filesUnder)) {
+        const text = readFileSync(file, "latin1");
+        expect(secrets.some((s) => text.includes(s)), file).toBe(false);
+      }
+    });
+
+    test("equal names on GitHub and on different Gitea servers have separate caches under repos/", () => {
+      const dirs = [undefined, "https://a.test", "https://b.test", "https://a.test/git"].map((url) => repoCacheDir(config, "Acme/Widget", url));
+      expect(new Set(dirs).size).toBe(4);
+      expect(dirs[0]).toBe(join(config.dataDir, "repos", "acme", "widget.git"));
+      for (const dir of dirs.slice(1)) expect(dir.startsWith(join(config.dataDir, "repos", "@gitea", ""))).toBe(true);
+      // No GitHub owner can be named like the Gitea subtree.
+      expect(() => repoRun({ repo: "@gitea/widget" })).toThrow();
+    });
+
+    test("only a plain http(s) base URL is used, and the error does not repeat it", async () => {
+      for (const url of [`file://${ghRoot}`, "ssh://git@h.test", "ext::sh -c id", "nope", "https://user:hunter2@h.test", "https://h.test/?token=hunter2"]) {
+        const run = repoRun({ host: "gitea" });
+        // `giteaGitUrl` stays set: the test origin must not bypass the check.
+        const failed = await prepareWorkspace(run, config, giteaCtx(run.runId, url)).then(() => "", (err: unknown) => (err as Error).message);
+        expect(failed, url).toContain("The server's Gitea URL");
+        expect(failed).not.toContain(url);
+        expect(failed).not.toContain("hunter2");
+        expect(existsSync(join(config.dataDir, "worktrees", run.runId))).toBe(false);
+      }
+    });
+
+    test("a continuing resume keeps the recorded URL without an RPC; a retry from step 0 takes the new one", async () => {
+      const run = repoRun({ host: "gitea" });
+      const first = await prepareWorkspace(run, config, giteaCtx(run.runId));
+      const moved = giteaCtx(run.runId, "https://moved.test");
+      const resumed = await prepareWorkspace({ ...run, resume: { fromStepIdx: 1, prior: [] } }, config, moved);
+      expect(moved.methods).toEqual([]);
+      expect(resumed.giteaUrl).toBe(first.giteaUrl!);
+      expect(resumed.pushInSandbox).toEqual(first.pushInSandbox!);
+
+      writeFileSync(join(moved.runDir, "gitea-url"), "file:///etc");
+      await expect(prepareWorkspace({ ...run, resume: { fromStepIdx: 1, prior: [] } }, config, moved)).rejects.toThrow("retry from the first step");
+
+      const restarted = await prepareWorkspace({ ...run, resume: { fromStepIdx: 0, prior: [] } }, config, moved);
+      expect(restarted.giteaUrl).toBe("https://moved.test");
+      expect(restarted.pushInSandbox!.cacheObjects).toBe(join(repoCacheDir(config, "acme/widget", "https://moved.test"), "objects"));
     });
   });
 

@@ -24,8 +24,9 @@ server:
   # Deep-merged into orch.server.json. auth, github, ui: see deploy/orch.server.example.json; matrix, gitea: see
   # README.md, "GitHub App". The chart sets bind, dataDir, publicUrl and github.privateKeyPath. Secrets do not belong
   # here: use `secrets` or `existingSecret`.
-  # `gitea: { url, org }` here only prepares the server; runners do not support Gitea workspaces yet. It is independent
-  # of the top-level `gitea`, which deploys an instance. The url must be the address browsers use.
+  # `gitea: { url, org }` here lets flows run on that Gitea organization's repositories. It is independent of the
+  # top-level `gitea`, which deploys an instance. The url must be the address browsers use, and runners must reach it
+  # without redirects; a private CA must be in the runner image's system trust store.
   config: {}
   # Rendered into a Secret when existingSecret is empty; empty values are left out.
   secrets:

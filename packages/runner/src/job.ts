@@ -12,6 +12,8 @@ import {
   ElicitationAction,
   type GitHubTokenParams,
   type GitHubTokenResult,
+  type GiteaTokenParams,
+  type GiteaTokenResult,
   InterventionAction,
   type ConditionStep,
   branchBlocks,
@@ -68,7 +70,17 @@ import { hostUrl } from "./sandbox/files";
 import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
-import { checkoutDir, forcePushLease, GITHUB_GIT_URL, type PreparedWorkspace, ownBranchPushLease, prepareWorkspace, recordPushedBranch, resolveWorkspacePath } from "./workspace";
+import {
+  checkoutDir,
+  forcePushLease,
+  giteaBaseUrl,
+  GITHUB_GIT_URL,
+  type PreparedWorkspace,
+  ownBranchPushLease,
+  prepareWorkspace,
+  recordPushedBranch,
+  resolveWorkspacePath,
+} from "./workspace";
 
 export interface JobDeps {
   config: RunnerConfig;
@@ -92,6 +104,11 @@ export interface JobDeps {
   rpc<T>(method: RunnerRpcMethod, params: unknown): Promise<T>;
   /** Git origin for clones, fetches and pushes; defaults to `GITHUB_GIT_URL` (tests use a local `file://` dir). */
   githubGitUrl?: string;
+  /**
+   * Tests only: a local git origin used in place of the Gitea URL of `gitea.token`. The URL itself still goes through
+   * `giteaBaseUrl`, so nothing the server sends can select a `file://` origin.
+   */
+  giteaGitUrl?: string;
   /** Budget for the agent-naming call; defaults to `NAME_TIMEOUT_MS` (tests shorten it). */
   nameTimeoutMs?: number;
   /** Manager runs: idle exit timeout; defaults to `MANAGER_IDLE_MS` (tests shorten it). */
@@ -646,7 +663,7 @@ export async function runJob(
   /** Whether the current ACP session has been prompted; its first prompt carries the untrusted preamble.
    * A resumed run starts a fresh ACP session (ACP has no conversation resume), so this starts false. */
   let sessionPrompted = false;
-  // `github_pr` requires an earlier `git_push`; on resume a done push counts, but not one the prior attempt
+  // `github_pr`/`gitea_pr` require an earlier `git_push`; on resume a done push counts, but not one the prior attempt
   // skipped because it sits in a condition branch that was not taken (it never ran).
   let pushed =
     resume?.prior.some((p) => {
@@ -1242,16 +1259,27 @@ export async function runJob(
       return { status: "succeeded", output: await commitAll(ws.hostPath, file, deps.config.git, abort) };
     }
     if (!ws.repo) throw new Error("No GitHub origin remote");
+    const gitea = ws.giteaUrl !== undefined;
     if (!ws.branch) throw new Error(`${step.kind} requires worktree isolation`);
     const repo = `${ws.repo.owner}/${ws.repo.name}`;
     if (step.kind === "git_push") {
-      const params: GitHubTokenParams = { runId, repo, access: "write" };
-      const { token } = await rejectWhenAborted(deps.rpc<GitHubTokenResult>("github.token", params), abort);
+      const params: GitHubTokenParams | GiteaTokenParams = { runId, repo, access: "write" };
+      let token: string;
+      let baseUrl = deps.githubGitUrl ?? GITHUB_GIT_URL;
+      if (gitea) {
+        const res = await rejectWhenAborted(deps.rpc<GiteaTokenResult>("gitea.token", params), abort);
+        if (giteaBaseUrl(res.url) !== ws.giteaUrl) {
+          throw new Error("The server's Gitea URL changed since this run cloned the repository; retry from the first step");
+        }
+        token = res.token;
+        baseUrl = deps.giteaGitUrl ?? ws.giteaUrl!;
+      } else {
+        ({ token } = await rejectWhenAborted(deps.rpc<GitHubTokenResult>("github.token", params), abort));
+      }
       // Task overrides: push to `pushBranch` instead of the worktree branch; `forcePush` refuses to
       // overwrite remote work this run has not seen (lease against the push target as this run found it, kept
       // host-only in the run dir, or an empty expected value when it recorded none = the branch must not exist).
       const target = run.overrides?.pushBranch ?? ws.branch;
-      const baseUrl = deps.githubGitUrl ?? GITHUB_GIT_URL;
       if (ws.pushInSandbox) {
         // The run repo's git dir is sandbox-writable: export a bundle from inside, then let host git read only
         // that bundle in a host-owned quarantine repo. A normal run-branch push leases against the commit this
@@ -1263,7 +1291,7 @@ export async function runJob(
         const lease = run.overrides?.forcePush
           ? await forcePushLease(runDir)
           : ownBranch
-            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, token, run.pushedHead, abort)
+            ? await ownBranchPushLease(runDir, `${baseUrl}/${repo}.git`, target, token, run.pushedHead, { signal: abort, gitea })
             : undefined;
         const bundleFile = join(runDir, PUSH_BUNDLE_FILE);
         const { cacheObjects, fetched } = ws.pushInSandbox;
@@ -1275,6 +1303,7 @@ export async function runJob(
           branch: target,
           token,
           baseUrl,
+          gitea,
           cacheObjects,
           fetched,
           leaseSha: lease,
@@ -1292,7 +1321,7 @@ export async function runJob(
       pushed = true;
       return { status: "succeeded", output: target };
     }
-    if (!pushed) throw new Error("github_pr requires an earlier git_push");
+    if (!pushed) throw new Error(`${step.kind} requires an earlier git_push`);
     const title = firstLine(plainText(resolveFromRef(step.titleFrom, ctx)));
     if (!title) throw new Error(`PR title from step ${step.titleFrom} is empty`);
     const params: CreatePullRequestParams = {
@@ -1304,7 +1333,8 @@ export async function runJob(
       body: resolveFromRef(step.bodyFrom, ctx),
       draft: step.draft,
     };
-    const pr = await rejectWhenAborted(deps.rpc<CreatePullRequestResult>("github.createPullRequest", params), abort);
+    const method = step.kind === "gitea_pr" ? "gitea.createPullRequest" : "github.createPullRequest";
+    const pr = await rejectWhenAborted(deps.rpc<CreatePullRequestResult>(method, params), abort);
     return { status: "succeeded", output: pr.url };
   };
 
@@ -1408,6 +1438,7 @@ export async function runJob(
         runDir,
         rpc: (method, params) => rejectWhenAborted(deps.rpc(method, params), signal),
         gitUrl: deps.githubGitUrl ?? GITHUB_GIT_URL,
+        giteaGitUrl: deps.giteaGitUrl,
         log: (text) => emit({ type: "sandbox.log", payload: { stream: "stderr", text } }),
         signal,
       });

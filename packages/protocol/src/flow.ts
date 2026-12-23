@@ -158,8 +158,9 @@ export const GitHubRepoName = z
 
 /**
  * A repository on GitHub or the server's configured Gitea that the runner clones into its own data dir (a shared,
- * read-only object cache plus one independent repo per run); results leave only via `git_push` / `github_pr`. Owner
- * runs only. The kind predates Gitea and keeps its name, so stored flows and runs stay valid.
+ * read-only object cache plus one independent repo per run); results leave only via `git_push` and the host's own PR
+ * step (`github_pr` / `gitea_pr`). Owner runs only. The kind predates Gitea and keeps its name, so stored flows and
+ * runs stay valid.
  */
 export const GitHubRepoWorkspace = z.object({
   kind: z.literal("github_repo"),
@@ -421,13 +422,22 @@ export const GitPushStep = z.object({
   ...stepBase,
   kind: z.literal("git_push"),
 });
-export const GitHubPrStep = z.object({
-  ...stepBase,
-  kind: z.literal("github_pr"),
+const pullRequestFields = {
   titleFrom: z.string().min(1),
   bodyFrom: z.string().min(1),
   base: z.string().min(1).optional(),
   draft: z.boolean().default(false),
+};
+export const GitHubPrStep = z.object({
+  ...stepBase,
+  kind: z.literal("github_pr"),
+  ...pullRequestFields,
+});
+/** `github_pr` for a `github_repo` workspace with `host: "gitea"`. Its output is a Gitea URL, never a GitHub PR. */
+export const GiteaPrStep = z.object({
+  ...stepBase,
+  kind: z.literal("gitea_pr"),
+  ...pullRequestFields,
 });
 /** One button of an intervention with choices: `id` is the value conditions compare against, `label` the button text. */
 export const InterventionChoice = z.object({
@@ -574,6 +584,7 @@ export const Step = z.discriminatedUnion("kind", [
   GitCommitStep,
   GitPushStep,
   GitHubPrStep,
+  GiteaPrStep,
   InterventionStep,
   GitHubCommentStep,
   LoopStep,
@@ -582,8 +593,8 @@ export const Step = z.discriminatedUnion("kind", [
 export type Step = z.infer<typeof Step>;
 export type StepKind = Step["kind"];
 export type AgentStep = Extract<Step, { kind: "prompt" | "skill" | "command" }>;
-/** Steps that change the local workspace's repository or its GitHub remote; need a writable worktree. */
-export type ActionStep = Extract<Step, { kind: "git_commit" | "git_push" | "github_pr" }>;
+/** Steps that change the local workspace's repository or its remote; need a writable worktree. */
+export type ActionStep = Extract<Step, { kind: "git_commit" | "git_push" | "github_pr" | "gitea_pr" }>;
 export const STEP_KINDS: StepKind[] = [
   "prompt",
   "skill",
@@ -594,6 +605,7 @@ export const STEP_KINDS: StepKind[] = [
   "git_commit",
   "git_push",
   "github_pr",
+  "gitea_pr",
   "intervention",
   "github_comment",
   "loop",
@@ -605,7 +617,7 @@ export function isAgentStep(step: Step): step is AgentStep {
 }
 
 export function isActionStep(step: Step): step is ActionStep {
-  return step.kind === "git_commit" || step.kind === "git_push" || step.kind === "github_pr";
+  return step.kind === "git_commit" || step.kind === "git_push" || step.kind === "github_pr" || step.kind === "gitea_pr";
 }
 
 /** Steps whose output is free text a later step can take whole (`bodyFrom` of `github_comment`). */
@@ -1080,8 +1092,13 @@ function checkFlow(flow: FlowDefinition, rawSteps: unknown): string[] {
     }
 
     if (isActionStep(step)) {
+      const onGitea = flow.workspace.kind === "github_repo" && flow.workspace.host === "gitea";
       if (prFlow) errors.push(`${where}: flows with a pull request input cannot contain ${step.kind} steps`);
-      else if (!isWritableWorktree(flow.workspace)) {
+      else if (step.kind === "gitea_pr" && !onGitea) {
+        errors.push(`${where}: gitea_pr requires a github_repo workspace with host "gitea"; use github_pr for GitHub repositories`);
+      } else if (step.kind === "github_pr" && onGitea) {
+        errors.push(`${where}: github_pr cannot open a pull request on a Gitea workspace (host "gitea"); use gitea_pr`);
+      } else if (!isWritableWorktree(flow.workspace)) {
         errors.push(`${where}: ${step.kind} requires workspace isolation "worktree" (or a github_repo workspace) with access "rw"`);
       }
     }
@@ -1102,7 +1119,7 @@ function checkFlow(flow: FlowDefinition, rawSteps: unknown): string[] {
     const refFields: [string, string][] =
       step.kind === "git_commit"
         ? [["messageFrom", step.messageFrom]]
-        : step.kind === "github_pr"
+        : step.kind === "github_pr" || step.kind === "gitea_pr"
           ? [
               ["titleFrom", step.titleFrom],
               ["bodyFrom", step.bodyFrom],
@@ -1114,15 +1131,15 @@ function checkFlow(flow: FlowDefinition, rawSteps: unknown): string[] {
       if (step.kind === "github_comment") checkFromRef(field, ref, where, idx, textSteps, "prompt/skill/command/slash/shell/intervention");
       else checkFromRef(field, ref, where, idx);
     }
-    if (step.kind === "github_pr") {
+    if (step.kind === "github_pr" || step.kind === "gitea_pr") {
       const pushes = flow.steps.flatMap((s, j) => (j < idx && s.kind === "git_push" ? [j] : []));
-      if (pushes.length === 0) errors.push(`${where}: github_pr requires an earlier git_push step`);
+      if (pushes.length === 0) errors.push(`${where}: ${step.kind} requires an earlier git_push step`);
       else if (pushes.every((j) => excludingBranch(branches, j, idx) !== undefined)) {
-        errors.push(`${where}: github_pr requires a git_push that always runs before it, not one inside a condition branch that does not contain it`);
+        errors.push(`${where}: ${step.kind} requires a git_push that always runs before it, not one inside a condition branch that does not contain it`);
       }
-    }
-    if (step.kind === "github_pr" && [...ranges].some(([e, s]) => s <= idx && idx < e)) {
-      errors.push(`${where}: github_pr cannot run inside a loop (it would open one pull request per iteration)`);
+      if ([...ranges].some(([e, s]) => s <= idx && idx < e)) {
+        errors.push(`${where}: ${step.kind} cannot run inside a loop (it would open one pull request per iteration)`);
+      }
     }
     if (step.kind === "loop") {
       const start = ranges.get(idx);
@@ -1204,8 +1221,8 @@ export const STEP_BINDABLE_FIELDS: Record<string, BindableField & { kinds: reado
   freshSession: { label: "Fresh session", kind: "boolean", types: ["boolean"], kinds: ["prompt", "skill", "command"] },
   skill: { label: "Skill", kind: "string", types: ["select", "text"], kinds: ["skill"] },
   command: { label: "Command", kind: "string", types: ["select", "text"], kinds: ["command", "slash"] },
-  base: { label: "Base branch", kind: "string", types: ["text", "select"], kinds: ["github_pr"] },
-  draft: { label: "Draft", kind: "boolean", types: ["boolean"], kinds: ["github_pr"] },
+  base: { label: "Base branch", kind: "string", types: ["text", "select"], kinds: ["github_pr", "gitea_pr"] },
+  draft: { label: "Draft", kind: "boolean", types: ["boolean"], kinds: ["github_pr", "gitea_pr"] },
   maxIterations: { label: "Max iterations", kind: "number", types: ["number", "select"], kinds: ["loop"] },
   value: { label: "Value", kind: "string", types: ["text", "select"], kinds: ["condition"] },
 };
