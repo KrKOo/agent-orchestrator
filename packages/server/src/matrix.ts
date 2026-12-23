@@ -21,6 +21,7 @@ import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
 import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from "./matrix-client";
 import { safeSlice } from "./github/sanitize";
+import { balanceFences, sendChunks } from "./matrix-format";
 import { type OpenRequest, summarizeToolCall } from "./manager";
 import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
 import { isTerminal } from "./runs";
@@ -41,15 +42,6 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 /** `setTimeout` fires at once for longer delays; a wait this long is "until stopped" in practice. */
 const SLEEP_MAX_MS = 2 ** 31 - 1;
-/** Max characters of one sent message, for readability; `sendChunks` also bounds its bytes. */
-export const CHUNK_MAX = 12_000;
-/**
- * Max UTF-8 bytes of a sent message's JSON-encoded `body` + `formatted_body`. Homeservers reject events over 64 KiB,
- * and the event envelope (ids, hashes, signatures) needs part of that.
- */
-export const CONTENT_MAX_BYTES = 48_000;
-/** `sendChunks` stops halving here: a chunk this short is a few KB at most, whatever its characters. */
-const CHUNK_MIN = 500;
 /**
  * `!history` page caps: at most this many entries, and entries are added (newest first) only while the page stays
  * within `HISTORY_PAGE_CHARS` (one entry always fits). Below `CHUNK_MAX`, so a page is usually one Matrix event, and
@@ -160,95 +152,6 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return promise;
 }
 
-const FENCE_RE = /^ {0,3}```[^`]{0,40}$/;
-const FENCE_CLOSE = "```";
-
-const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]!);
-}
-
-/** Plain text → Matrix HTML: escaped, fenced code as `<pre><code>`, other lines joined with `<br>`. No markdown. */
-export function toHtml(text: string): string {
-  let html = "";
-  let prevText = false;
-  let code: string[] | null = null;
-  for (const line of text.split("\n")) {
-    if (FENCE_RE.test(line)) {
-      if (code === null) code = [];
-      else {
-        html += `<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`;
-        code = null;
-        prevText = false;
-      }
-      continue;
-    }
-    if (code !== null) {
-      code.push(line);
-      continue;
-    }
-    html += (prevText ? "<br>" : "") + escapeHtml(line);
-    prevText = true;
-  }
-  // An unclosed fence still renders as code.
-  if (code !== null) html += `<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`;
-  return html;
-}
-
-/**
- * Splits `text` at line boundaries into chunks of at most `max` characters; a single longer line is hard-split. A
- * code fence open at the end of a chunk is closed there and reopened at the start of the next one.
- */
-export function splitMessage(text: string, max = CHUNK_MAX): string[] {
-  // Room for a reopened fence line (≤ 46 characters) and the closing fence.
-  const pieceMax = max - 2 * (FENCE_CLOSE.length + 50);
-  const chunks: string[] = [];
-  let cur: string[] = [];
-  let len = 0;
-  /** Opening line of the fence open at the end of `cur`. */
-  let fence: string | null = null;
-  const flush = (): void => {
-    if (fence !== null) cur.push(FENCE_CLOSE);
-    chunks.push(cur.join("\n"));
-    cur = fence !== null ? [fence] : [];
-    len = fence?.length ?? 0;
-  };
-  for (const line of text.split("\n")) {
-    const isFence = FENCE_RE.test(line);
-    const pieces: string[] = [];
-    for (let i = 0; i < line.length; i += pieceMax) pieces.push(line.slice(i, i + pieceMax));
-    if (pieces.length === 0) pieces.push("");
-    for (const [i, piece] of pieces.entries()) {
-      const fenceAfter: string | null = isFence ? (fence === null ? line : null) : fence;
-      // While a fence stays open, every chunk keeps room for its closing line.
-      const closing = fenceAfter !== null ? 1 + FENCE_CLOSE.length : 0;
-      // A later piece of a hard-split line starts a new chunk: joined into this one it would gain a line break.
-      if (cur.length > 0 && (i > 0 || len + 1 + piece.length + closing > max)) flush();
-      len += (cur.length > 0 ? 1 : 0) + piece.length;
-      cur.push(piece);
-      fence = fenceAfter;
-    }
-  }
-  if (cur.length > 0) chunks.push(cur.join("\n"));
-  return chunks;
-}
-
-/**
- * `text` as messages to send: `splitMessage` chunks with their HTML, each within `maxBytes` (UTF-8, JSON-encoded body
- * plus formatted body). HTML escaping (`'` → `&#39;`) and multi-byte characters can blow a chunk up to several times its
- * character count, so a chunk over the limit is split again with half the characters.
- */
-export function sendChunks(text: string, maxBytes = CONTENT_MAX_BYTES, maxChars = CHUNK_MAX): { body: string; html: string }[] {
-  const out: { body: string; html: string }[] = [];
-  for (const body of splitMessage(text, maxChars)) {
-    const html = toHtml(body);
-    if (maxChars <= CHUNK_MIN || Buffer.byteLength(JSON.stringify({ body, formatted_body: html })) <= maxBytes) out.push({ body, html });
-    else out.push(...sendChunks(body, maxBytes, Math.max(CHUNK_MIN, Math.floor(maxChars / 2))));
-  }
-  return out;
-}
-
 function firstLine(text: string): string {
   return text.trim().split("\n")[0] ?? "";
 }
@@ -274,12 +177,6 @@ function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
   const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
   if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
   return q;
-}
-
-/** `text` with a closing fence added when its fence lines leave one open, so `toHtml` shows what follows as text. */
-function balanceFences(text: string): string {
-  const fences = text.split("\n").filter((line) => FENCE_RE.test(line)).length;
-  return fences % 2 === 0 ? text : `${text}\n${FENCE_CLOSE}`;
 }
 
 /** `YYYY-MM-DD HH:MMZ` in UTC, so history reads the same whatever the server's time zone. */
@@ -1232,18 +1129,20 @@ export class MatrixService {
   }
 
   /**
-   * Manager rows as text (questions with numbered choices), run events as notices when `notifyRuns`; never user rows.
-   * A request event names the open request with the commands that answer it (see `notifiedRequest`).
+   * Manager rows as Markdown (questions with numbered choices), run events as plain notices when `notifyRuns`; never
+   * user rows. Only manager rows carry whole agent-written prose; notices and command replies are bot-written lines
+   * whose `*`, `<run>` and ids Markdown would mangle. A request event names the open request with the commands that
+   * answer it (see `notifiedRequest`).
    */
   private relay(m: TaskMessage): void {
     if (m.role === "manager") {
       const choices = m.choices?.length ? `\n\n${choicesText(m)}` : "";
-      this.toRooms(m.taskId, `${m.text}${choices}`, false);
+      this.toRooms(m.taskId, `${m.text}${choices}`, { notice: false, markdown: true });
     } else if (m.role === "event" && this.cfg?.notifyRuns) {
       const request = m.runId ? this.notifiedRequest(m.runId, m) : undefined;
       // Only rooms bound to the task get this, so the run needs no task prefix.
       const line = request ? requestLine(shortRunId(m.runId!), request) : `${m.runId ? shortRunId(m.runId) : "-"}: ${firstLine(m.text)}`;
-      this.toRooms(m.taskId, `[${m.event ?? "event"}] ${line}`, true);
+      this.toRooms(m.taskId, `[${m.event ?? "event"}] ${line}`, { notice: true });
     }
   }
 
@@ -1259,8 +1158,8 @@ export class MatrixService {
     return open.find((r) => m.text.includes(`requestId ${r.payload.requestId};`));
   }
 
-  private toRooms(taskId: string, text: string, notice: boolean): void {
-    for (const roomId of this.roomsOf(taskId)) this.send(roomId, text, notice);
+  private toRooms(taskId: string, text: string, opts: { notice: boolean; markdown?: boolean }): void {
+    for (const roomId of this.roomsOf(taskId)) this.send(roomId, text, opts.notice, opts.markdown);
   }
 
   /** Bot answers to commands are notices: clients and other bots must not answer them. */
@@ -1268,10 +1167,10 @@ export class MatrixService {
     this.send(roomId, text, true);
   }
 
-  private send(roomId: string, text: string, notice: boolean): void {
+  private send(roomId: string, text: string, notice: boolean, markdown = false): void {
     const client = this.client;
     if (!client || text.trim() === "") return;
-    for (const chunk of sendChunks(text)) {
+    for (const chunk of sendChunks(text, markdown)) {
       // One transaction id per chunk, kept across its retries.
       const txnId = ulid();
       this.enqueue(roomId, () => this.sendWithRetry(client, roomId, { ...chunk, notice }, txnId));
@@ -1314,6 +1213,7 @@ export class MatrixService {
   }
 }
 
+/** The command line comes first: as a paragraph it keeps the choices out of a list that ends the question's Markdown. */
 function choicesText(q: TaskMessage): string {
-  return `${numberedChoices(q.choices ?? [])}\n\nReply with !pick <n>`;
+  return `Reply with !pick <n>:\n\n${numberedChoices(q.choices ?? [])}`;
 }
