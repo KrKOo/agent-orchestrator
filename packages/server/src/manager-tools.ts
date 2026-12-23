@@ -1,6 +1,6 @@
 // Authorization + dispatch of every `manager.tool` RPC call (issue #34): the manager agent's only
 // write path. Everything is checked against the calling manager run's task — child runs of the task
-// only, the task's repos only — before the underlying run operation or GitHub call runs.
+// only, the task's repos and its Gitea scratch repository only — before the underlying run operation or API call runs.
 import {
   fetchedBranchRef,
   integrationBranch,
@@ -8,17 +8,21 @@ import {
   isSafeBranch,
   materializeFlow,
   ORCH_BRANCH_PREFIX,
+  scratchRepoName,
   validateFlow,
   wrapUntrustedData,
   type FlowDefinition,
   type ManagerToolCall,
   type RunOverrides,
+  type TaskScratchRepo,
 } from "@orch/protocol";
 import { and, asc, eq } from "drizzle-orm";
 import { posix } from "node:path";
 import { ulid } from "ulid";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
+import { GiteaError } from "./gitea/api";
+import { GITEA_NOT_CONFIGURED, isTaskScratchWorkspace } from "./gitea/workspace";
 import { GitHubError, parseIssueUrl, parsePullUrl } from "./github/api";
 import { neutralizeMentions } from "./github/sanitize";
 import { RESOLVE_CONFLICTS_FLOW_ID, resolveConflictsDefinition } from "./builtin-flows";
@@ -127,13 +131,13 @@ function repoForPath(task: TaskRecord, path: string): TaskRecord["settings"]["re
 
 /**
  * Flows the manager may see (`list_flows`, `get_flow`): its own and user flows (not other tasks'), whose
- * `local_path` workspace lies in a task repo; PR-checkout flows have no host path. `github_repo` flows are hidden:
- * task runs work in the task's local repositories.
+ * `local_path` workspace lies in a task repo; PR-checkout flows have no host path. Of the `github_repo` flows only
+ * those on the task's scratch repository show: everything else a task run works on is a local repository.
  */
 function flowInScope(task: TaskRecord, flow: typeof flows.$inferSelect): boolean {
   if (flow.taskId !== null && flow.taskId !== task.id) return false;
   const ws = flow.definition.workspace;
-  if (ws.kind === "github_repo") return false;
+  if (ws.kind === "github_repo") return isTaskScratchWorkspace(task, ws);
   return ws.kind !== "local_path" || repoForPath(task, ws.path) !== null;
 }
 
@@ -162,10 +166,13 @@ function runText(run: RunRecord, text: string): string {
 /**
  * A `local_path` workspace must be (inside) one of the task's repos; returns that repo. A writable one must be
  * a worktree: `direct` + `rw` would let the child change the user's live clone with no branch and no PR to
- * review, outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed.
+ * review, outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed. A `github_repo`
+ * one must be the task's scratch repository; it has no local clone (null), so its runs get no overrides.
  */
 function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRecord["settings"]["repos"][number] | null {
-  if (def.workspace.kind === "github_repo") throw new ManagerToolError("task runs use the task's local repositories");
+  if (def.workspace.kind === "github_repo" && !isTaskScratchWorkspace(task, def.workspace)) {
+    throw new ManagerToolError("task runs use the task's local repositories or its Gitea scratch repository (create_scratch_repo)");
+  }
   if (def.workspace.kind !== "local_path") return null;
   const repo = repoForPath(task, def.workspace.path);
   if (repo === null) throw new ManagerToolError(`workspace ${def.workspace.path} is not inside a task repository`);
@@ -175,10 +182,10 @@ function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRecord["sett
   return repo;
 }
 
-/** Manager-created flows: a task repo workspace, a manual trigger and an allowed network mode. */
+/** Manager-created flows: a task repo or scratch repo workspace, a manual trigger and an allowed network mode. */
 function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
-  if (def.workspace.kind !== "local_path") {
-    throw new ManagerToolError("the flow workspace must be a local_path inside a task repository");
+  if (def.workspace.kind === "github_checkout") {
+    throw new ManagerToolError("the flow workspace must be a local_path inside a task repository or the task's scratch repository");
   }
   checkWorkspace(task, def);
   if (def.trigger.kind !== "manual") throw new ManagerToolError("manager-created flows cannot have a GitHub trigger");
@@ -280,7 +287,8 @@ async function childOverrides(
 
 /**
  * Starts one child run. Every `local_path` workspace must be inside a task repo (sent along as
- * `workspaceRoot` for the runner's realpath check) and issue/PR inputs must point into the task's repos. Code
+ * `workspaceRoot` for the runner's realpath check), a `github_repo` one must be the task's scratch repository (no
+ * overrides: no integration branch there), and issue/PR inputs must point into the task's repos. Code
  * runs (writable worktrees) get branch overrides: `merge === "auto"` defaults to the integration branch (picking
  * `base: "default"` for a single-change task is the manager's call). Starts of one task are serialized, so the
  * `maxParallelRuns` check and the insert cannot interleave with another start. The checks apply to the flow with
@@ -356,8 +364,10 @@ async function startChildRun(
 }
 
 /** Truncated child-run summary for `list_runs` (and the base of `get_run`). */
-function childSummary(deps: ManagerToolDeps, r: RunRecord): Record<string, unknown> {
+function childSummary(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Record<string, unknown> {
   const prs = childPrUrls(deps.tasks.db, r);
+  // Work on the scratch repository has no PR to follow: a later run continues it from this branch (`workspace.baseRef`).
+  const branch = isTaskScratchWorkspace(task, r.definition.workspace) ? r.pushedHead?.branch : undefined;
   return {
     runId: r.id,
     name: r.name ?? r.definition.name,
@@ -365,12 +375,13 @@ function childSummary(deps: ManagerToolDeps, r: RunRecord): Record<string, unkno
     status: r.status,
     interventionHandler: r.interventionHandler,
     ...(prs.length > 0 ? { prs } : {}),
+    ...(branch !== undefined ? { branch, branchUrl: `${task.scratchRepo!.url}/src/branch/${branch}` } : {}),
     ...(r.error !== null ? { error: runText(r, r.error) } : {}),
   };
 }
 
 /** Full child-run detail: every step with a truncated output. */
-function runDetail(deps: ManagerToolDeps, r: RunRecord): Record<string, unknown> {
+function runDetail(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Record<string, unknown> {
   const steps = deps.tasks.db
     .select()
     .from(runSteps)
@@ -383,7 +394,7 @@ function runDetail(deps: ManagerToolDeps, r: RunRecord): Record<string, unknown>
       status: s.status,
       ...(s.output === null ? {} : { output: runText(r, s.output) }),
     }));
-  return { ...childSummary(deps, r), steps };
+  return { ...childSummary(deps, task, r), steps };
 }
 
 /** PR state read with a `status` token (pull requests + checks + statuses read). */
@@ -549,6 +560,31 @@ async function openFinalPr(
 }
 
 /**
+ * The task's scratch repository, created on first use: private, in the configured Gitea organization, with an initial
+ * commit so runs have a branch to start from. The name is derived from the task, so a repository whose creation was
+ * never recorded (a crash in between, or a concurrent call) is adopted instead of leaving the task without one.
+ */
+async function createScratchRepo(deps: ManagerToolDeps, task: TaskRecord): Promise<TaskScratchRepo> {
+  const org = deps.config.gitea?.org;
+  if (org === undefined || !deps.gitea) throw new ManagerToolError(GITEA_NOT_CONFIGURED);
+  if (task.scratchRepo !== null) return task.scratchRepo;
+  const name = scratchRepoName(task.id);
+  const repo = `${org}/${name}`;
+  const { gitea } = deps;
+  const created = await gitea.createOrgRepo(org, { name, private: true, autoInit: true, defaultBranch: "main" }).catch((err: unknown) => {
+    if (err instanceof GiteaError && err.code === "already_exists") return gitea.getRepo(repo);
+    throw err;
+  });
+  // Task data goes there: a repository someone made public must not be used, whoever created it.
+  if (!created.private) throw new ManagerToolError(`Gitea repository ${repo} is not private; make it private or delete it, then try again`);
+  const scratch: TaskScratchRepo = { repo, url: created.url, defaultBranch: created.defaultBranch };
+  // Recorded even when the task was finished meanwhile: the repository exists.
+  deps.tasks.noteScratchRepo(task.id, scratch);
+  console.log(`[manager] task ${task.id}: scratch repository ${repo}`);
+  return scratch;
+}
+
+/**
  * Dispatches one validated `ManagerToolCall` for the manager run `runId`. Throws
  * `ManagerToolError` on authorization failures and tool errors; the caller turns those into
  * `ok:false` RPC results, which the runner hands to the agent as an error tool result.
@@ -560,7 +596,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
   switch (call.name) {
     // ---- Flows -----------------------------------------------------------------------------------
     case "list_flows": {
-      // Only flows the manager could start: its own and user flows on a task repo (or PR checkouts).
+      // Only flows the manager could start: its own and user flows on a task repo or the scratch repo (or PR checkouts).
       return db
         .select()
         .from(flows)
@@ -615,11 +651,11 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         .filter((r) => r.role === "worker")
         .flatMap((r) => {
           const record = deps.tasks.run(r.id);
-          return record ? [childSummary(deps, record)] : [];
+          return record ? [childSummary(deps, task, record)] : [];
         });
     }
     case "get_run": {
-      return runDetail(deps, childRun(deps, scope, call.args.runId));
+      return runDetail(deps, task, childRun(deps, scope, call.args.runId));
     }
     case "respond_intervention": {
       const child = childRun(deps, scope, call.args.runId);
@@ -655,8 +691,8 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         const live = authorizeScope(deps, scope.run.id).task;
         assertChildCapacity(deps, live);
         // The retry reuses the stored definition and overrides: its workspace must still be inside a repo of the
-        // task, and the clone it mounts (`workspaceRoot`) still that repo's. A read-only child asks for no GitHub
-        // token, so nothing else would stop it from mounting a repo the user removed from the task.
+        // task (or its scratch repository), and the clone it mounts (`workspaceRoot`) still that repo's. A read-only
+        // child asks for no GitHub token, so nothing else would stop it from mounting a repo the user removed.
         const repo = checkWorkspace(live, child.definition);
         if ((child.overrides?.workspaceRoot ?? null) !== (repo?.localPath ?? null)) {
           throw new ManagerToolError("the task's repositories changed since this run started; start a new run instead");
@@ -665,6 +701,9 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         if (!out.ok) throw new ManagerToolError(opErrorMessage(out));
         return { ok: true };
       });
+    }
+    case "create_scratch_repo": {
+      return createScratchRepo(deps, task);
     }
     // ---- GitHub ----------------------------------------------------------------------------------
     case "create_issue": {

@@ -141,6 +141,13 @@ on the runner host and is used by host-side git only.
 Revoke a token by deleting it under orch-bot's Settings → Applications (as admin: Site Administration → User
 Accounts → orch-bot), or rotate it by generating a new one first.
 
+### Server token
+
+The server's own token (`gitea.token` / `ORCH_GITEA_TOKEN`) also creates the task scratch repositories
+(`scratch-<task id>`) in the organization. That needs `--scopes write:repository,write:organization` and, for its user, a
+team allowed to create repositories. Without them only the manager's `create_scratch_repo` fails, with Gitea's error.
+Scratch repositories are never deleted automatically.
+
 ## Runner network reachability
 
 - Runner hosts reach Gitea at `GITEA_ROOT_URL` (HTTPS through the proxy) or, with compose only, over SSH on

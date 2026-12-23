@@ -35,6 +35,11 @@ export function integrationBranch(taskId: string): string {
   return `${ORCH_BRANCH_PREFIX}task-${taskId.toLowerCase()}`;
 }
 
+/** Name of task `taskId`'s scratch repository in the configured Gitea organization; fixed, so a lost create is found again. */
+export function scratchRepoName(taskId: string): string {
+  return `scratch-${taskId.toLowerCase()}`;
+}
+
 export const TaskRepo = z.object({
   /** GitHub repository `owner/name`. */
   github: z.string().regex(REPO_RE, 'github must be "owner/name"'),
@@ -78,6 +83,10 @@ export const TaskIntegration = z.record(
   z.object({ branch: z.string(), finalPr: z.object({ number: z.number().int(), url: z.string() }).optional() }),
 );
 export type TaskIntegration = z.infer<typeof TaskIntegration>;
+
+/** The task's scratch repository on the server's Gitea (`create_scratch_repo`); `repo` is `owner/name`, `url` its page. */
+export const TaskScratchRepo = z.object({ repo: z.string(), url: z.string(), defaultBranch: z.string() });
+export type TaskScratchRepo = z.infer<typeof TaskScratchRepo>;
 
 /**
  * What an `event` message reports: a child run finished, waits on an intervention or permission the manager
@@ -194,7 +203,7 @@ const IssueNumber = z.number().int().min(1);
 /**
  * Argument schemas per manager tool. The runner registers each as an MCP tool (`args.shape` is the input
  * schema); the server dispatches the validated `ManagerToolCall`. Every tool is authorized server-side
- * against the calling manager's task: child runs of the task only, the task's repos only.
+ * against the calling manager's task: child runs of the task only, the task's repos and its scratch repository only.
  */
 export const MANAGER_TOOL_ARGS = {
   list_flows: z.object({}),
@@ -220,6 +229,7 @@ export const MANAGER_TOOL_ARGS = {
   respond_permission: z.object({ runId: z.string().min(1), requestId: z.string().min(1), optionId: z.string().min(1).nullable() }),
   cancel_run: z.object({ runId: z.string().min(1) }),
   retry_run: z.object({ runId: z.string().min(1), fromStepId: z.string().min(1).optional() }),
+  create_scratch_repo: z.object({}),
   create_issue: z.object({ repo: RepoName, title: z.string().min(1).max(256), body: z.string().max(60_000) }),
   get_issue: z.object({ repo: RepoName, number: IssueNumber }),
   comment_issue: z.object({ repo: RepoName, number: IssueNumber, body: z.string().min(1).max(60_000) }),
@@ -247,16 +257,18 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   get_flow: "Get one flow's full definition.",
   validate_flow: "Validate a flow definition without saving it; returns the errors.",
   create_flow:
-    "Save a new flow for this task. Its workspace must be one of the task repositories; it cannot have a GitHub trigger.",
+    "Save a new flow for this task. Its workspace must be one of the task repositories, or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
   start_run:
-    "Start a child run of a flow. Code-changing runs (worktree workspaces) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default).",
-  list_runs: "List this task's child runs with status, PR links and errors.",
-  get_run: "Get one child run with its step statuses and (truncated) outputs.",
+    "Start a child run of a flow. Code-changing runs (worktree workspaces) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default). Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+  list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
+  get_run: "Get one child run with its step statuses, (truncated) outputs and pushed scratch branch.",
   respond_intervention:
     "Answer a child run's intervention: message (chat with a session), continue (with choice on gates with choices), repeat (ask loops) or cancel.",
   respond_permission: "Answer a child run's permission request with one of its option ids (null rejects).",
   cancel_run: "Cancel a child run.",
   retry_run: "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId.",
+  create_scratch_repo:
+    "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
   create_issue: "Create a GitHub issue in a task repository.",
   get_issue: "Read a GitHub issue of a task repository.",
   comment_issue: "Comment on an issue or pull request of a task repository.",
@@ -282,6 +294,7 @@ export const ManagerToolCall = z.discriminatedUnion("name", [
   z.object({ name: z.literal("respond_permission"), args: MANAGER_TOOL_ARGS.respond_permission }),
   z.object({ name: z.literal("cancel_run"), args: MANAGER_TOOL_ARGS.cancel_run }),
   z.object({ name: z.literal("retry_run"), args: MANAGER_TOOL_ARGS.retry_run }),
+  z.object({ name: z.literal("create_scratch_repo"), args: MANAGER_TOOL_ARGS.create_scratch_repo }),
   z.object({ name: z.literal("create_issue"), args: MANAGER_TOOL_ARGS.create_issue }),
   z.object({ name: z.literal("get_issue"), args: MANAGER_TOOL_ARGS.get_issue }),
   z.object({ name: z.literal("comment_issue"), args: MANAGER_TOOL_ARGS.comment_issue }),

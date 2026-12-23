@@ -136,4 +136,14 @@ describe("tasks API", () => {
     // The integration branch is derivable without starting anything: the whole lowercased ULID (unique per task).
     expect(integrationBranch(task.id)).toBe(`orch/task-${task.id.toLowerCase()}`);
   });
+
+  test("the task carries its scratch repository once it exists", async () => {
+    const deps = testDeps();
+    const call = client(deps);
+    const task = (await call("POST", "/api/tasks", { title: "S", message: "go", settings })).json as TaskRow;
+    expect(task.scratchRepo).toBeNull();
+    const scratchRepo = { repo: "orch/scratch-x", url: "https://git.test/orch/scratch-x", defaultBranch: "main" };
+    deps.tasks.noteScratchRepo(task.id, scratchRepo);
+    expect((await call("GET", `/api/tasks/${task.id}`)).json).toMatchObject({ task: { scratchRepo } });
+  });
 });

@@ -240,7 +240,7 @@ GitHub issues, starts child runs of your flows (or flows it creates for the task
 their pull requests and finally opens one pull request for you to review. It never implements anything itself: it runs in
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
-flows whose workspace lies inside a task repository).
+flows whose workspace lies inside a task repository or is the task's scratch repository).
 
 Task settings (New task form, or `PATCH /api/tasks/:id`):
 
@@ -259,6 +259,11 @@ those PRs one at a time; a conflicting PR goes to the built-in **resolve-conflic
 its base, resolves the conflicts, runs the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever
 force-pushed or merged). Finally the manager opens one PR from the integration branch to the default branch with a
 `Closes #n` line per issue — merges into a non-default branch close no issues.
+
+**Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
+private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through
+the task repositories. Child runs on it push their own branch `orch/<run id>`, and a later run continues from there with
+`workspace.baseRef`. Nothing deletes the repository.
 
 **Lifecycle.** The manager is a run of its own (`builtin:manager`); it stops after 30 minutes without messages and is
 restarted on the next one with a summary of the task, its child runs and the chat so far. If it fails, the task shows
