@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
-import { CHUNK_MAX, HISTORY_PAGE_CHARS, HISTORY_PAGE_MAX } from "../src/matrix";
+import { HISTORY_PAGE_CHARS, HISTORY_PAGE_MAX } from "../src/matrix";
+import { CHUNK_MAX } from "../src/matrix-format";
 import { addTask, caps, connectRunner } from "./helpers";
 import { ROOM, setup } from "./matrix-helpers";
 

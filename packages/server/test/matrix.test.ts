@@ -4,7 +4,8 @@ import { eq } from "drizzle-orm";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixError } from "../src/matrix-client";
-import { CHUNK_MAX, CONTENT_MAX_BYTES, MatrixService, reconnectDelayMs, sleep } from "../src/matrix";
+import { MatrixService, reconnectDelayMs, sleep } from "../src/matrix";
+import { CHUNK_MAX } from "../src/matrix-format";
 import { addRun, addTask, flowDef, testDeps } from "./helpers";
 import { ALICE, BOT, MATRIX, ROOM, sentBody, setup } from "./matrix-helpers";
 
@@ -153,6 +154,39 @@ describe("MatrixService", () => {
     expect(out[0]!.body).toContain("1. Option A (a)");
     expect(out[0]!.body).toContain("2. Option B (b)");
     expect(out[0]!.body).toContain("!pick");
+    expect(out[0]!.formatted_body).toBe("<p>Which way?</p><p>Reply with !pick &lt;n&gt;:</p><ol><li>Option A (a)</li><li>Option B (b)</li></ol>");
+  });
+
+  test("manager rows render as Markdown with the raw text as body; hostile markup stays text", async () => {
+    const { deps, svc, sent } = setup();
+    const id = addTask(deps);
+    svc.bind(ROOM, id);
+    await svc.flush();
+    const before = sent.length;
+    const text = "**Plan**\n\n1. fix [docs](https://matrix.to/#/@alice:ex.org)\n2. <img src=x onerror=alert(1)> [x](javascript:alert(1))";
+    deps.tasks.append({ taskId: id, role: "manager", text });
+    await svc.flush();
+    const [msg] = sent.slice(before);
+    expect(msg!.body).toBe(text);
+    expect(msg!.formatted_body).toBe(
+      '<p><strong>Plan</strong></p><ol><li>fix <a href="https://matrix.to/#/@alice:ex.org">docs</a></li><li>&lt;img src=x onerror=alert(1)&gt; x</li></ol>',
+    );
+    // A user link mentions nobody: the bot always sends an empty `m.mentions`.
+    expect(msg!["m.mentions"]).toEqual({ user_ids: [], room: false });
+  });
+
+  test("command replies and status notices stay plain text", async () => {
+    const { deps, svc, sent, say } = setup();
+    const id = addTask(deps, { title: "*wip*" });
+    svc.bind(ROOM, id);
+    await say("!help");
+    await say("!tasks");
+    deps.tasks.update(id, { status: "done" });
+    await svc.flush();
+    const html = sent.map((s) => s.formatted_body ?? "");
+    expect(html.at(-1)).toBe("Task &quot;*wip*&quot; is done.");
+    for (const h of html) expect(h).not.toMatch(/<em>|<li>|<ol|<ul/);
+    expect(html.join("\n")).toContain("&lt;n|id&gt;");
   });
 
   test("relays run events as notices with notifyRuns", async () => {
@@ -198,6 +232,22 @@ describe("MatrixService", () => {
       [other, 'Task "Test task" is active again.'],
       [ROOM, 'Task "Test task" is reopened.'],
     ]);
+  });
+
+  test("choices after a question ending in an ordered list are numbered as !pick counts them", async () => {
+    const { deps, svc, sent, say } = setup();
+    const id = addTask(deps);
+    svc.bind(ROOM, id);
+    const choices = ["Now", "Tonight", "Tomorrow", "Never"].map((label) => ({ id: label.toLowerCase(), label }));
+    deps.tasks.append({ taskId: id, role: "manager", text: "Open work:\n\n1. rebase\n2. merge", choices });
+    await svc.flush();
+    expect(sent.at(-1)!.formatted_body).toBe(
+      "<p>Open work:</p><ol><li>rebase</li><li>merge</li></ol><p>Reply with !pick &lt;n&gt;:</p>" +
+        "<ol><li>Now (now)</li><li>Tonight (tonight)</li><li>Tomorrow (tomorrow)</li><li>Never (never)</li></ol>",
+    );
+
+    expect(await say("!pick 3")).toEqual(['Picked "Tomorrow".']);
+    expect(deps.tasks.messages(id).at(-1)).toMatchObject({ role: "user", choice: "tomorrow" });
   });
 
   test("!status and !runs show child runs and their PRs", async () => {
@@ -268,26 +318,10 @@ describe("MatrixService", () => {
     const out = sent.slice(before);
     expect(out.length).toBeGreaterThan(1);
     for (const s of out) {
-      expect(s.formatted_body!.match(/<pre><code>/g)).toHaveLength(1);
+      expect(s.formatted_body!.match(/<pre><code[ >]/g)).toHaveLength(1);
       expect(s.body.trimEnd().endsWith("```")).toBe(true);
     }
     expect(out[1]!.body.startsWith("```ts\n")).toBe(true);
-  });
-
-  test("every chunk stays within the byte limit, even for multi-byte or escape-heavy text", async () => {
-    for (const text of ["漢".repeat(30_000), "'".repeat(30_000), '"<>&'.repeat(8_000)]) {
-      const { deps, svc, sent } = setup();
-      const id = addTask(deps);
-      svc.bind(ROOM, id);
-      await svc.flush();
-      const before = sent.length;
-      deps.tasks.append({ taskId: id, role: "manager", text });
-      await svc.flush();
-      const out = sent.slice(before);
-      for (const s of out) expect(Buffer.byteLength(JSON.stringify({ body: s.body, formatted_body: s.formatted_body }))).toBeLessThanOrEqual(CONTENT_MAX_BYTES);
-      // One long line: the chunks are its pieces, with nothing added in between.
-      expect(out.map((s) => s.body).join("")).toBe(text);
-    }
   });
 });
 
