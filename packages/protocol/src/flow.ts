@@ -157,11 +157,17 @@ export const GitHubRepoName = z
   .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository");
 
 /**
- * A GitHub repository the runner clones into its own data dir (a shared, read-only object cache plus one
- * independent repo per run); results leave only via `git_push` / `github_pr`. Owner runs only.
+ * A repository on GitHub or the server's configured Gitea that the runner clones into its own data dir (a shared,
+ * read-only object cache plus one independent repo per run); results leave only via `git_push` / `github_pr`. Owner
+ * runs only. The kind predates Gitea and keeps its name, so stored flows and runs stay valid.
  */
 export const GitHubRepoWorkspace = z.object({
   kind: z.literal("github_repo"),
+  /**
+   * Where `repo` lives; not bindable. Stored definitions are read back unparsed and older ones lack it, so test
+   * `host === "gitea"`, never `host !== "github"`.
+   */
+  host: z.enum(["github", "gitea"]).default("github"),
   repo: GitHubRepoName,
   /** Branch the run starts from; default: the repository's default branch, resolved by the runner. */
   baseRef: BranchName.optional(),

@@ -1390,11 +1390,22 @@ describe("github_repo workspaces", () => {
     return res.ok ? [] : res.errors;
   };
 
-  test("parses with and without baseRef; access defaults to rw", () => {
+  test("parses with and without baseRef; host defaults to github and access to rw", () => {
     const res = validateFlow(repoFlow);
     if (!res.ok) throw new Error(res.errors.join("\n"));
-    expect(res.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/widget", access: "rw" });
+    expect(res.flow.workspace).toEqual({ kind: "github_repo", host: "github", repo: "acme/widget", access: "rw" });
     expect(errorsOf({ ...repoFlow, workspace: { ...repoFlow.workspace, baseRef: "release/1.x" } })).toEqual([]);
+  });
+
+  test("host is gitea or github, kept through materializing, and cannot be bound", () => {
+    const gitea = { ...repoFlow, workspace: { ...repoFlow.workspace, host: "gitea" } };
+    const res = validateFlow(gitea);
+    if (!res.ok) throw new Error(res.errors.join("\n"));
+    const run = materializeFlow(res.flow, {});
+    expect(run.ok && run.flow.workspace).toMatchObject({ host: "gitea", repo: "acme/widget" });
+    expect(errorsOf({ ...repoFlow, workspace: { ...repoFlow.workspace, host: "gitlab" } })).not.toEqual([]);
+    const hostInput = { key: "h", label: "H", type: "text", required: false, default: "gitea" };
+    expect(errorsOf({ ...repoFlow, inputs: [hostInput], bindings: { "workspace.host": "h" } })).not.toEqual([]);
   });
 
   test("rejects repos that are not two plain path segments and unsafe base branches", () => {
@@ -1448,9 +1459,9 @@ describe("github_repo workspaces", () => {
     if (!flow.ok) throw new Error(flow.errors.join("\n"));
     const res = materializeFlow(flow.flow, { target: "acme/other", base: "dev" });
     if (!res.ok) throw new Error(res.errors.join("\n"));
-    expect(res.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/other", baseRef: "dev", access: "rw" });
+    expect(res.flow.workspace).toEqual({ kind: "github_repo", host: "github", repo: "acme/other", baseRef: "dev", access: "rw" });
     const kept = materializeFlow(flow.flow, { target: "", base: "" });
-    expect(kept.ok && kept.flow.workspace).toEqual({ kind: "github_repo", repo: "acme/widget", access: "rw" });
+    expect(kept.ok && kept.flow.workspace).toEqual({ kind: "github_repo", host: "github", repo: "acme/widget", access: "rw" });
     const bad = materializeFlow(flow.flow, { target: "acme/..", base: "" });
     expect(bad.ok ? [] : bad.errors).toEqual(["inputs.target: workspace.repo: invalid repository"]);
   });

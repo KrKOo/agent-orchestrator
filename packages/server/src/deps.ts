@@ -1,6 +1,7 @@
 import type { Webhooks } from "@octokit/webhooks";
 import type { ServerConfig } from "./config";
 import type { Db } from "./db";
+import type { GiteaApi } from "./gitea/api";
 import type { GitHubApi } from "./github/api";
 import type { CheckReporter } from "./github/checks";
 import type { GitHubCredentials } from "./github/credentials";
@@ -21,6 +22,8 @@ export interface AppDeps {
   scheduler: Scheduler;
   credentials: GitHubCredentials;
   github: GitHubApi;
+  /** Client of the configured Gitea instance; null without a `gitea` config. */
+  gitea: GiteaApi | null;
   /** Check-run and review reporting for GitHub-triggered runs. */
   checks: CheckReporter;
   /** Webhook signature verifier; null unless a GitHub App is configured. */

@@ -17,6 +17,7 @@ import { and, eq } from "drizzle-orm";
 import { initialPullRunStatus, insertRun, pullRequestInput } from "./createRun";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
+import { giteaWorkspaceError } from "./gitea/workspace";
 import { GitHubError, parseIssueUrl, parsePullUrl } from "./github/api";
 import { isTerminal } from "./runs";
 
@@ -147,6 +148,9 @@ export async function startRun(
   if (!resolved.ok) return resolved;
   const materialized = materializeFlow(flow.definition, resolved.inputs);
   if (!materialized.ok) return { ok: false, status: 400, body: { errors: materialized.errors } };
+  // On the materialized copy: an input can set the workspace repository.
+  const giteaError = giteaWorkspaceError(deps.config.gitea, materialized.flow.workspace);
+  if (giteaError !== null) return { ok: false, status: 400, body: { error: giteaError } };
   const status = initialPullRunStatus(flow.definition.trigger, resolved.untrustedPullSource);
   if (status === null) {
     return { ok: false, status: 403, body: { error: 'Flow forkPolicy is "skip": fork and first-time-contributor pull requests never run' } };
@@ -235,6 +239,9 @@ export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op 
     fromStepIdx = run.definition.steps.findIndex((s) => !done.has(s.id));
     if (fromStepIdx < 0) fromStepIdx = run.definition.steps.length - 1;
   }
+  // The server config may have changed since the run was created.
+  const giteaError = giteaWorkspaceError(deps.config.gitea, run.definition.workspace);
+  if (giteaError !== null) return { ok: false, status: 400, body: { error: giteaError } };
   const outcome = deps.runs.retry(runId, fromStepIdx);
   if (!outcome.ok) {
     switch (outcome.error) {

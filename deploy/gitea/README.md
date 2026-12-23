@@ -20,9 +20,9 @@ commands through `kubectl exec` (`$kg` in that section) instead of `$gc exec git
 equivalent: the chart is HTTP-only, git runs over HTTPS through the Ingress, or over the in-cluster Service from the
 chart's own runner pods.
 
-The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
-indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
-push/PR steps are out of scope.
+Flows cannot run on a Gitea repository yet. The server has a `gitea` config block and accepts repository workspaces
+with `host: "gitea"`, but the runner does not support them, so such a run fails. `git_push` and `github_pr` steps only
+target GitHub. Agents use Gitea indirectly; the runner host (or an operator on it) clones from and pushes to Gitea.
 
 All commands run from the repository root. Shorthand used below:
 
