@@ -10,6 +10,7 @@ import type {
   StepStatus,
   TaskEventKind,
   TaskIntegration,
+  TaskScratchRepo,
   TaskSettings,
   TaskStatus,
   WorkspaceInfo,
@@ -153,6 +154,8 @@ export const tasks = sqliteTable("tasks", {
   settings: text("settings", { mode: "json" }).$type<TaskSettings>().notNull(),
   /** Per repo: integration branch once created, final PR once opened. */
   integration: text("integration", { mode: "json" }).$type<TaskIntegration>().notNull(),
+  /** Gitea scratch repository, once `create_scratch_repo` made it. */
+  scratchRepo: text("scratch_repo", { mode: "json" }).$type<TaskScratchRepo>(),
   /** Highest `task_messages.seq` the manager consumed (`manager.consumed`); later user/event rows are its inbox. */
   inboxAckedSeq: integer("inbox_acked_seq").notNull().default(0),
   /** Current (or last) manager run. */

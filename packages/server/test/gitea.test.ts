@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { FlowDefinition, RunnerRpcCall } from "@orch/protocol";
 import { createApp } from "../src/app";
+import type { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { PatCredentials } from "../src/github/credentials";
 import { GiteaApi, GiteaError } from "../src/gitea/api";
@@ -204,6 +205,36 @@ describe("gitea runner RPCs", () => {
     const foreign = addRun(deps, { ...held, definition: def({ repo: "acme/app" }) });
     expect(await handleRunnerRpc(deps, "r1", tokenCall(foreign, "acme/app", "read"))).toEqual(forbidden);
     expect(await handleRunnerRpc(deps, "r1", prCall(foreign, "acme/app"))).toEqual(forbidden);
+    expect(gitea.calls).toEqual([]);
+  });
+
+  test("a task's child run gets the token and pull requests for its own task's scratch repository only", async () => {
+    const { deps, gitea } = setup();
+    const scratch = (name: string) => ({ repo: `orch/${name}`, url: `${URL_BASE}/orch/${name}`, defaultBranch: "main" });
+    const taskId = addTask(deps, { scratchRepo: scratch("scratch-a") });
+    addTask(deps, { scratchRepo: scratch("scratch-b") });
+    const child = (repo: string, over: Partial<typeof schema.runs.$inferInsert> = {}) =>
+      addRun(deps, { ...held, taskId, definition: def({ repo }), ...over });
+
+    const own = child("orch/Scratch-A");
+    expect(await handleRunnerRpc(deps, "r1", tokenCall(own, "orch/scratch-a"))).toMatchObject({ ok: true, result: { token: TOKEN } });
+    expect(await handleRunnerRpc(deps, "r1", prCall(own, "orch/scratch-a"))).toMatchObject({ ok: true });
+    const readOnly = child("orch/scratch-a", { definition: def({ repo: "orch/scratch-a", access: "ro" }) });
+    expect(await handleRunnerRpc(deps, "r1", tokenCall(readOnly, "orch/scratch-a", "read"))).toMatchObject({ ok: true });
+
+    gitea.calls.length = 0;
+    const refused: [string, string, string][] = [
+      ["asks for another task's scratch", own, "orch/scratch-b"],
+      ["workspace is another task's scratch", child("orch/scratch-b"), "orch/scratch-b"],
+      ["workspace is another org repository", child("orch/app"), "orch/app"],
+      ["read-only", readOnly, "orch/scratch-a"],
+      ["untrusted", child("orch/scratch-a", { trust: "untrusted" }), "orch/scratch-a"],
+      ["ended", child("orch/scratch-a", { status: "failed" }), "orch/scratch-a"],
+    ];
+    for (const [label, runId, repo] of refused) {
+      expect(await handleRunnerRpc(deps, "r1", tokenCall(runId, repo)), label).toEqual(forbidden);
+      expect(await handleRunnerRpc(deps, "r1", prCall(runId, repo)), label).toEqual(forbidden);
+    }
     expect(gitea.calls).toEqual([]);
   });
 

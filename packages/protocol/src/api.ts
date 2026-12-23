@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { RunEvent, type Finding, RunStatus, type StepStatus } from "./events";
 import { type FlowDefinition, HarnessModels } from "./flow";
-import { TaskIntegration, TaskMessage, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
+import { TaskIntegration, TaskMessage, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
 /** `user`: written in the UI; `manager`: created by a task's manager (`taskId` set); `builtin`: shipped. */
@@ -201,6 +201,8 @@ export interface TaskRow {
   createdBy: string | null;
   settings: TaskSettings;
   integration: TaskIntegration;
+  /** The task's Gitea scratch repository; null until the manager creates it. */
+  scratchRepo: TaskScratchRepo | null;
   /** The current (or last) manager run; null before the first one. */
   managerRunId: string | null;
   /** Highest task message seq the manager consumed. */

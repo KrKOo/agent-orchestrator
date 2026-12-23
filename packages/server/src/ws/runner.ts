@@ -13,7 +13,7 @@ import { schema } from "../db";
 import type { GiteaConfig } from "../config";
 import type { AppDeps } from "../deps";
 import type { GiteaApi } from "../gitea/api";
-import { GITEA_NOT_CONFIGURED, giteaWorkspaceError } from "../gitea/workspace";
+import { GITEA_NOT_CONFIGURED, giteaWorkspaceError, isTaskScratchWorkspace } from "../gitea/workspace";
 import { dispatchManagerTool, ManagerToolError } from "../manager-tools";
 import { neutralizeMentions } from "../github/sanitize";
 import type { RunnerLink } from "../hub";
@@ -38,9 +38,10 @@ export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: str
 }
 
 /**
- * The Gitea client and config for a live run that may access `repo` there, or null (forbidden): owner runs outside
- * tasks (tasks know GitHub repos only), the workspace's own repository inside the configured organization, and `write`
- * only with workspace access `rw`. Throws when the run is entitled but the server has no Gitea configured.
+ * The Gitea client and config for a live run that may access `repo` there, or null (forbidden): owner runs, only the
+ * workspace's own repository inside the configured organization (for a task run, only when that is its own task's
+ * scratch repository), and `write` only with workspace access `rw`. Throws when the run is entitled but the server has
+ * no Gitea configured.
  */
 function giteaAccess(
   deps: AppDeps,
@@ -49,8 +50,12 @@ function giteaAccess(
   access: "read" | "write",
 ): { config: GiteaConfig; api: GiteaApi } | null {
   const ws = run.definition.workspace;
-  if (run.trust !== "owner" || run.taskId !== null) return null;
+  if (run.trust !== "owner") return null;
   if (ws.kind !== "github_repo" || ws.host !== "gitea" || repo.toLowerCase() !== ws.repo.toLowerCase()) return null;
+  if (run.taskId !== null) {
+    const task = deps.tasks.get(run.taskId);
+    if (!task || !isTaskScratchWorkspace(task, ws)) return null;
+  }
   if (access === "write" && ws.access !== "rw") return null;
   const config = deps.config.gitea;
   if (!config || !deps.gitea) throw new Error(GITEA_NOT_CONFIGURED);
@@ -67,7 +72,8 @@ function giteaAccess(
  *   must not reach outside the task (and around the manager's merge rules).
  * - `github_repo` runs: `github.token` and `github.createPullRequest` only for the workspace's own repository, and
  *   no `write` token when its access is `ro`; neither at all when the workspace is on Gitea.
- * - `gitea.token` and `gitea.createPullRequest`: only for the Gitea workspace of the run (`giteaAccess`).
+ * - `gitea.token` and `gitea.createPullRequest`: only for the Gitea workspace of the run, which for a task run must be
+ *   its task's scratch repository (`giteaAccess`).
  * - `github.createComment`: a `github_comment` step of the run; the target issue/PR comes from the run's stored inputs.
  * - `manager.tool`: a manager run's tool call, authorized and dispatched by `manager-tools.ts`.
  * Everything else gets `forbidden`.

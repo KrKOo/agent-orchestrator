@@ -80,7 +80,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.scheduler.managerContext = (taskId) => {
     const task = deps.tasks.get(taskId);
     if (!task) return null;
-    return managerContext(db, task);
+    return managerContext(db, task, deps.gitea !== null);
   };
   deps.scheduler.managerAssigned = (runId) => manager.onManagerAssigned(runId);
   deps.checks = new CheckReporter(deps);

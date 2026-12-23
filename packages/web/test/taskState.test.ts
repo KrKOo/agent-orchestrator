@@ -24,6 +24,7 @@ const task = (over: Partial<TaskRow> = {}): TaskRow => ({
     maxParallelRuns: 3,
   },
   integration: {},
+  scratchRepo: null,
   managerRunId: null,
   inboxAckedSeq: 0,
   createdAt: 1,

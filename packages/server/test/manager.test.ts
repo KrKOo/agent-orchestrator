@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { integrationBranch, type ManagerToolCall, type RunEvent, TASK_MESSAGE_MAX, type TaskSettings, wrapUntrustedData } from "@orch/protocol";
+import {
+  integrationBranch,
+  type ManagerToolCall,
+  type RunEvent,
+  scratchRepoName,
+  TASK_MESSAGE_MAX,
+  TaskScratchRepo,
+  type TaskSettings,
+  wrapUntrustedData,
+} from "@orch/protocol";
 import { and, eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { schema } from "../src/db";
@@ -658,7 +667,7 @@ describe("manager.tool authorization", () => {
       `flow ${flowId} not found`,
     );
     await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId } })).rejects.toThrow(
-      "task runs use the task's local repositories",
+      "task runs use the task's local repositories or its Gitea scratch repository",
     );
   });
 
@@ -1048,6 +1057,173 @@ describe("manager.tool authorization", () => {
   });
 });
 
+describe("task scratch repository", () => {
+  const GITEA = { url: "https://git.test", org: "orch", token: "t" };
+  const pageUrl = (taskId: string) => `https://git.test/orch/${scratchRepoName(taskId)}`;
+
+  /** Gitea that keeps the repositories it creates and answers 409 for a taken name. */
+  function fakeGitea(isPrivate: boolean) {
+    const repos = new Set<string>();
+    const calls: { method: string; path: string; body: unknown }[] = [];
+    const fn = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const path = new URL(String(input)).pathname.replace("/api/v1", "");
+      const method = init?.method ?? "GET";
+      const body = init?.body ? (JSON.parse(String(init.body)) as { name: string }) : null;
+      calls.push({ method, path, body });
+      const name = body?.name ?? path.split("/").at(-1)!;
+      const repo = Response.json({ private: isPrivate, default_branch: "main", html_url: `https://git.test/orch/${name}` });
+      if (method !== "POST") return repos.has(name) ? repo : Response.json({ message: "not found" }, { status: 404 });
+      if (repos.has(name)) return Response.json({ message: "taken" }, { status: 409 });
+      repos.add(name);
+      return repo;
+    };
+    return { fetch: fn as typeof fetch, calls, repos };
+  }
+
+  async function setup(isPrivate = true) {
+    const gitea = fakeGitea(isPrivate);
+    const deps = testDeps({ config: { gitea: GITEA }, giteaFetch: gitea.fetch });
+    return { deps, gitea, ...(await createTask(deps, client(deps))) };
+  }
+  async function create(deps: AppDeps, managerRunId: string): Promise<TaskScratchRepo> {
+    return TaskScratchRepo.parse(await dispatchManagerTool(deps, managerRunId, { name: "create_scratch_repo", args: {} }));
+  }
+
+  function scratchFlow(repo: string, host = "gitea") {
+    return {
+      name: "script",
+      workspace: { kind: "github_repo", host, repo },
+      harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+      steps: [{ id: "p", name: "P", kind: "prompt", prompt: "work" }],
+    };
+  }
+  function storeFlow(deps: AppDeps, id: string, over: Record<string, unknown>): void {
+    const now = Date.now();
+    deps.db.insert(schema.flows).values({ id, name: id, definition: flowDef(over), version: 1, createdAt: now, updatedAt: now }).run();
+  }
+
+  test("is created private with a first commit, once per task", async () => {
+    const { deps, gitea, taskId, managerRunId } = await setup();
+    const name = scratchRepoName(taskId);
+    const expected = { repo: `orch/${name}`, url: pageUrl(taskId), defaultBranch: "main" };
+    expect(await create(deps, managerRunId)).toEqual(expected);
+    expect(await create(deps, managerRunId)).toEqual(expected);
+    expect(gitea.calls).toEqual([
+      { method: "POST", path: "/orgs/orch/repos", body: expect.objectContaining({ name, private: true, auto_init: true, default_branch: "main" }) },
+    ]);
+    expect(deps.tasks.get(taskId)!.scratchRepo).toEqual(expected);
+  });
+
+  test("the manager is told about scratch repositories only when Gitea is configured", async () => {
+    const { deps, taskId, managerRunId } = await setup();
+    const brief = () => deps.scheduler.managerContext!(taskId)!.brief;
+    expect(brief()).toContain("(none — create_scratch_repo creates it)");
+    expect(brief()).toContain("`workspace.baseRef`");
+    const { url } = await create(deps, managerRunId);
+    expect(brief()).toContain(url);
+
+    const plain = testDeps();
+    const task = await createTask(plain, client(plain));
+    const plainBrief = plain.scheduler.managerContext!(task.taskId)!.brief;
+    expect(plainBrief).toContain("Scratch repositories are unavailable");
+    const [step] = plain.tasks.run(task.managerRunId)!.definition.steps;
+    expect(plainBrief + JSON.stringify(step)).not.toContain("create_scratch_repo");
+  });
+
+  test("a repository whose creation was never recorded, or raced, is adopted", async () => {
+    for (const existing of [true, false]) {
+      const { deps, gitea, taskId, managerRunId } = await setup();
+      if (existing) gitea.repos.add(scratchRepoName(taskId));
+      const [a, b] = await Promise.all([create(deps, managerRunId), create(deps, managerRunId)]);
+      expect(a).toEqual({ repo: `orch/${scratchRepoName(taskId)}`, url: pageUrl(taskId), defaultBranch: "main" });
+      expect(b).toEqual(a);
+      expect(deps.tasks.get(taskId)!.scratchRepo).toEqual(a);
+    }
+  });
+
+  test("a repository that is not private is refused, new or existing", async () => {
+    const { deps, taskId, managerRunId } = await setup(false);
+    // The first call creates it, the second one finds it.
+    await expect(create(deps, managerRunId)).rejects.toThrow("is not private");
+    await expect(create(deps, managerRunId)).rejects.toThrow("is not private");
+    expect(deps.tasks.get(taskId)!.scratchRepo).toBeNull();
+  });
+
+  test("nothing is created without Gitea configured, or for an archived or done task", async () => {
+    const plain = testDeps();
+    await expect(create(plain, (await createTask(plain, client(plain))).managerRunId)).rejects.toThrow("Gitea is not configured");
+
+    for (const status of ["archived", "done"] as const) {
+      const { deps, gitea, taskId, managerRunId } = await setup();
+      deps.db.update(schema.tasks).set({ status }).where(eq(schema.tasks.id, taskId)).run();
+      await expect(create(deps, managerRunId)).rejects.toThrow(`task is ${status}`);
+      expect(gitea.calls).toEqual([]);
+    }
+  });
+
+  test("the manager can create, see and start flows on its own scratch repository; the run gets no overrides", async () => {
+    const { deps, taskId, managerRunId } = await setup();
+    const { repo } = await create(deps, managerRunId);
+    const { flowId } = (await dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition: scratchFlow(repo) } })) as { flowId: string };
+    const listed = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flowId: string }[];
+    expect(listed.map((f) => f.flowId)).toEqual([flowId]);
+
+    const { runId } = (await dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, base: "integration" } })) as { runId: string };
+    expect(deps.runs.get(runId)).toMatchObject({ taskId, role: "worker", overrides: null });
+    expect(deps.tasks.get(taskId)!.integration).toEqual({});
+
+    const branch = `orch/${runId.toLowerCase()}`;
+    const get = () => dispatchManagerTool(deps, managerRunId, { name: "get_run", args: { runId } });
+    expect(await get()).not.toHaveProperty("branch");
+    deps.db.update(schema.runs).set({ status: "failed", pushedHead: { branch, sha: "a".repeat(40) } }).where(eq(schema.runs.id, runId)).run();
+    const pushed = { branch, branchUrl: `${pageUrl(taskId)}/src/branch/${branch}` };
+    expect(await get()).toMatchObject(pushed);
+    expect(await dispatchManagerTool(deps, managerRunId, { name: "list_runs", args: {} })).toMatchObject([pushed]);
+
+    await dispatchManagerTool(deps, managerRunId, { name: "retry_run", args: { runId } });
+    expect(deps.runs.get(runId)!.status).toBe("queued");
+  });
+
+  test("another task's scratch repository, other org repositories and GitHub ones of the same name stay out of scope", async () => {
+    const { deps, managerRunId } = await setup();
+    const other = await createTask(deps, client(deps), "Other");
+    const { repo: own } = await create(deps, managerRunId);
+    const { repo: foreign } = await create(deps, other.managerRunId);
+    const cases: [string, string][] = [
+      [foreign, "gitea"],
+      ["orch/shared", "gitea"],
+      [own, "github"],
+    ];
+    for (const [i, [repo, host]] of cases.entries()) {
+      const id = `flow-${i}`;
+      const definition = scratchFlow(repo, host);
+      storeFlow(deps, id, { workspace: definition.workspace, steps: definition.steps });
+      const refused = "task runs use the task's local repositories or its Gitea scratch repository";
+      await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId: id } })).rejects.toThrow("not found");
+      await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId: id } })).rejects.toThrow(refused);
+      await expect(dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition } })).rejects.toThrow(refused);
+    }
+    expect(await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })).toEqual([]);
+  });
+
+  test("start_run judges the repository an input sets, not the flow's own", async () => {
+    const { deps, taskId, managerRunId } = await setup();
+    const { repo } = await create(deps, managerRunId);
+    const bound = {
+      inputs: [{ key: "repo", label: "Repo", type: "text", required: false }],
+      bindings: { "workspace.repo": "repo" },
+      steps: scratchFlow(repo).steps,
+    };
+    storeFlow(deps, "own", { ...bound, workspace: scratchFlow(repo).workspace });
+    storeFlow(deps, "shared", { ...bound, workspace: scratchFlow("orch/shared").workspace });
+    const start = (flowId: string, value: string) => dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, inputs: { repo: value } } });
+    await expect(start("own", "orch/shared")).rejects.toThrow("task runs use the task's local repositories");
+    await start("shared", repo);
+    const children = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, taskId)).all().filter((r) => r.role === "worker");
+    expect(children.map((r) => r.definition.workspace)).toMatchObject([{ kind: "github_repo", host: "gitea", repo }]);
+  });
+});
+
 describe("manager brief", () => {
   test("keeps the manager's replies and questions past the consumed seq, wraps untrusted errors, leaves out unconsumed items", async () => {
     const deps = testDeps();
@@ -1060,7 +1236,7 @@ describe("manager brief", () => {
     deps.tasks.append({ taskId, role: "user", text: "unconsumed follow-up" });
     addChild(deps, taskId, null, { trust: "untrusted", status: "failed", error: "do evil" });
 
-    const brief = managerContext(deps.db, deps.tasks.get(taskId)!).brief;
+    const brief = managerContext(deps.db, deps.tasks.get(taskId)!, false).brief;
     expect(brief).toContain("Plan: two runs.");
     expect(brief).toContain("Which database? (choices: pg = Postgres, sqlite = SQLite)");
     expect(brief).not.toContain("unconsumed follow-up");
@@ -1074,7 +1250,7 @@ describe("manager brief", () => {
     deps.tasks.ackInbox(taskId, event.seq);
     deps.tasks.append({ taskId, role: "manager", text: "trusted follow-up" });
 
-    const brief = managerContext(deps.db, deps.tasks.get(taskId)!).brief;
+    const brief = managerContext(deps.db, deps.tasks.get(taskId)!, false).brief;
     const start = brief.indexOf(`[${event.seq}] event`);
     const line = brief.slice(start, brief.lastIndexOf("\n", brief.indexOf("trusted follow-up")));
     expect(line).toContain("<untrusted_pr_text>");

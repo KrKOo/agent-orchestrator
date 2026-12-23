@@ -414,6 +414,9 @@ never see a Gitea credential; tokens live with the runner, outside every sandbox
      --scopes write:repository --raw
    ```
 
+   The server's token (`gitea-token`) needs more rights: see "Server token" in
+   [`deploy/gitea/README.md#server-token`](../../gitea/README.md#server-token).
+
 4. Store it in the git credential store of the runner user:
    - Bare-host runner: step 4 of [`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials).
    - Runner of this chart: its `$HOME` is `/data/home` on its PVC, which no sandbox mounts (keep `/data/home` and
