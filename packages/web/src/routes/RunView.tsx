@@ -1,4 +1,4 @@
-import { type HarnessModels, isAgentStep, isBuiltinFlowId, loopRanges, type PushedHead, RETRYABLE_STATUSES, type RunStatus, shellQuote, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
+import { type HarnessModels, isAgentStep, loopRanges, type PushedHead, RETRYABLE_STATUSES, type RunStatus, shellQuote, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis, ListOrdered, PanelRight, RotateCcw, UserRound, X } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
@@ -381,8 +381,7 @@ function RunViewInner({ runId }: { runId: string }) {
         <div className="run-header-row">
           <StatusChip status={runStatus} />
           <h2 className="run-title">
-            {/* Built-in flows (a task's manager, implement, resolve-conflicts, …) have no flow page; the task banner links the task. */}
-            {isBuiltinFlowId(run.flowId) ? run.flowName : <Link to={`/flows/${run.flowId}`}>{run.flowName}</Link>}
+            <Link to={`/flows/${run.flowId}`}>{run.flowName}</Link>
           </h2>
           {(() => {
             // The REST row is authoritative (manual names, first-write-wins); live events only fill a gap.

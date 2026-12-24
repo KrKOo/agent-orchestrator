@@ -67,7 +67,7 @@ export const OP_LABEL: Record<ConditionOp, string> = {
  * Subtitle of a condition node: `if <ref> <op> <value>`. On a choice gate the value is shown as the
  * picked option's label (`if review = Fix` / `≠` for not_equals); other ops fall back to the raw ref.
  */
-export function conditionSubtitle(step: ConditionStep, def: FlowDefinition): string {
+export function conditionSubtitle(step: ConditionStep, def: Pick<FlowDefinition, "steps">): string {
   const gate = choiceGateOf(def, step.ref);
   if (gate) {
     const mark = step.op === "not_equals" ? "≠" : "=";

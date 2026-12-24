@@ -6,9 +6,10 @@ import { type FlowDefinition, HarnessModels } from "./flow";
 import { type TaskCopies, TaskIntegration, TaskMessage, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
-/** `user`: written in the UI; `manager`: created by a task's manager (`taskId` set); `builtin`: shipped. */
-export type FlowOrigin = "user" | "manager" | "builtin";
+/** Origin of a stored flow. `user`: written in the UI; `manager`: created by a task's manager (`taskId` set). */
+export type FlowOrigin = "user" | "manager";
 
+/** A stored flow: editable, and startable with `POST /api/flows/:id/runs`. */
 export interface FlowRow {
   id: string;
   name: string;
@@ -20,6 +21,30 @@ export interface FlowRow {
   /** The task whose manager created the flow; null for user flows (and manager flows the user promoted). */
   taskId: string | null;
 }
+
+/**
+ * A built-in flow's definition without what the task running it decides: its repository, its models and who starts it.
+ * `bindings` may still name `harness.*` fields. A `github_pr` step becomes `gitea_pr` when the task's repository is on
+ * Gitea.
+ */
+export type BuiltinFlowDefinition = Omit<FlowDefinition, "workspace" | "harness" | "trigger"> & {
+  /** How runs mount the task's repository. */
+  workspaceAccess: "ro" | "rw";
+};
+
+/** A flow shipped with the server (`isBuiltinFlowId`): read-only, and started only by a task's manager or the server. */
+export interface BuiltinFlowRow {
+  id: string;
+  name: string;
+  version: number;
+  origin: "builtin";
+  /** What it does and who starts it, for users. */
+  description: string;
+  definition: BuiltinFlowDefinition;
+}
+
+/** `GET /api/flows` (stored flows first) and `GET /api/flows/:id`; `origin` tells the two apart. */
+export type FlowListItem = FlowRow | BuiltinFlowRow;
 
 export interface RunGitHubInfo {
   installationId?: number;

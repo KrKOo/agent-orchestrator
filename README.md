@@ -297,8 +297,9 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
   flows and the flows the manager creates), `maxParallelRuns` (default 3).
 
 **Flows.** The manager prefers a fitting flow of yours, then a built-in one, then one it already created for the task, and
-creates a new one only when none fits. Two built-in flows work on every task repository, need no setup and are not
-listed on the Flows page:
+creates a new one only when none fits. Two built-in flows work on every task repository and need no setup. The Flows page
+lists them below your own flows, with the other built-in ones (resolve-conflicts and the manager itself), and shows their
+complete steps and prompts read-only; only tasks run them:
 
 - `builtin:implement`: implement → review → triage → fix, repeated until the triage approves, then commit, push and pull
   request. After `max_rounds` rounds (default 5) without approval the run fails and opens no pull request; a retry from

@@ -16,6 +16,7 @@ import {
 import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
+import { builtinRefusal } from "../builtin-catalog";
 import { schema } from "../db";
 import type { AppDeps } from "../deps";
 import { RpcError } from "../hub";
@@ -52,7 +53,10 @@ function opResponse(c: { json: (body: unknown, status?: number) => Response }, o
 export function runRoutes(deps: AppDeps): { flowRuns: Hono; runs: Hono } {
   const flowRuns = new Hono();
   flowRuns.post("/:id/runs", async (c) => {
-    const flow = deps.db.select().from(flows).where(eq(flows.id, c.req.param("id"))).get();
+    const flowId = c.req.param("id");
+    const refused = builtinRefusal(flowId, "started");
+    if (refused) return c.json({ error: refused }, 409);
+    const flow = deps.db.select().from(flows).where(eq(flows.id, flowId)).get();
     if (!flow) return c.json({ error: "Flow not found" }, 404);
     const body = await readJson(c);
     if (!body.ok) return body.response;

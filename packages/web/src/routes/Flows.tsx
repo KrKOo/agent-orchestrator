@@ -1,10 +1,11 @@
 // Flows list: cards-in-a-table grid, step pills, run dialog, and delete behind a confirm dialog.
-import type { FlowOrigin, FlowRow, Step } from "@orch/protocol";
+import type { BuiltinFlowRow, FlowRow, Step, StepKind } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Play, Plus, Trash2, Workflow } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Link } from "react-router";
 import { api, errorMessage } from "../api";
+import { builtinKindLabel, type FlowFilter, flowSections } from "../builtinFlow";
 import { RunDialog } from "../components/RunDialog";
 import { KIND_LABEL } from "../components/StepPanel";
 import { KindIcon } from "../components/icons";
@@ -21,8 +22,8 @@ export function Flows() {
   const toast = useToast();
   const [confirm, confirmDialog] = useConfirm();
   const [running, setRunning] = useState<FlowRow | null>(null);
-  // User flows by default: manager-created ones belong to their task's chat, where they start runs.
-  const [origin, setOrigin] = useState<FlowOrigin | "all">("user");
+  // Manager-created flows are left out by default: they belong to their task's chat, where they start runs.
+  const [filter, setFilter] = useState<FlowFilter>("user");
   const flows = useQuery({ queryKey: ["flows"], queryFn: api.listFlows });
   const promote = useMutation({
     mutationFn: api.promoteFlow,
@@ -51,10 +52,7 @@ export function Flows() {
     if (ok) del.mutate(flow.id);
   };
 
-  // Builtin flows always show; the filter decides the other two origins.
-  const shown = (flows.data ?? []).filter((f) =>
-    f.origin === "builtin" ? origin !== "manager" : origin === "all" || f.origin === origin,
-  );
+  const { stored, builtin } = flowSections(flows.data ?? [], filter);
 
   return (
     <div className="page">
@@ -72,18 +70,6 @@ export function Flows() {
         <Skeleton rows={5} />
       ) : flows.error && !flows.data ? (
         <p className="error">{errorMessage(flows.error)}</p>
-      ) : !flows.data || flows.data.length === 0 ? (
-        <EmptyState
-          icon={<Workflow size={32} />}
-          title="No flows yet"
-          action={
-            <Link className="btn primary" to="/flows/new">
-              Create your first flow
-            </Link>
-          }
-        >
-          A flow is a pipeline of steps that runs in a sandbox.
-        </EmptyState>
       ) : (
         <>
           <div className="runs-toolbar">
@@ -91,40 +77,35 @@ export function Flows() {
               label="Filter flows by origin"
               tabs={[
                 { id: "user", label: "User" },
+                { id: "builtin", label: "Built-in" },
                 { id: "manager", label: "Manager-created" },
                 { id: "all", label: "All" },
               ]}
-              value={origin}
-              onChange={setOrigin}
+              value={filter}
+              onChange={setFilter}
             />
           </div>
-          {shown.length === 0 ? (
-            origin === "manager" ? (
+          {stored === null ? null : stored.length === 0 ? (
+            filter === "manager" ? (
               <EmptyState title="No manager-created flows">
                 Flows a task's manager saved appear here; promote one to keep it after the task is gone.
               </EmptyState>
             ) : (
-              <EmptyState title="No flows match the current filter">
-                <button type="button" className="btn" onClick={() => setOrigin("all")}>
-                  Show all flows
-                </button>
+              <EmptyState
+                icon={<Workflow size={32} />}
+                title="No flows of your own yet"
+                action={
+                  <Link className="btn primary" to="/flows/new">
+                    Create your first flow
+                  </Link>
+                }
+              >
+                A flow is a pipeline of steps that runs in a sandbox.
               </EmptyState>
             )
           ) : (
-            <div role="table" aria-label="Flows" className="list">
-              <div role="row" className="list-grid flows-grid list-head">
-                <div role="columnheader" className="cell-name">
-                  Name
-                </div>
-                <div role="columnheader" className="cell-steps">
-                  Steps
-                </div>
-                <div role="columnheader" className="cell-meta">
-                  Trigger / workspace / version / updated
-                </div>
-                <div role="columnheader" className="cell-actions" />
-              </div>
-              {shown.map((f) => (
+            <FlowTable label="Flows" metaLabel="Trigger / workspace / version / updated">
+              {stored.map((f) => (
                 <div role="row" key={f.id} className="list-grid flows-grid list-row">
                   <div role="cell" className="cell-name">
                     <Link to={`/flows/${f.id}`} className="list-row-link run-name">
@@ -191,8 +172,9 @@ export function Flows() {
                   </div>
                 </div>
               ))}
-            </div>
+            </FlowTable>
           )}
+          {builtin.length > 0 && <BuiltinSection flows={builtin} />}
         </>
       )}
       {running && <RunDialog flow={running} onClose={() => setRunning(null)} />}
@@ -200,8 +182,67 @@ export function Flows() {
   );
 }
 
+function FlowTable({ label, metaLabel, children }: { label: string; metaLabel: string; children: ReactNode }) {
+  return (
+    <div role="table" aria-label={label} className="list">
+      <div role="row" className="list-grid flows-grid list-head">
+        <div role="columnheader" className="cell-name">
+          Name
+        </div>
+        <div role="columnheader" className="cell-steps">
+          Steps
+        </div>
+        <div role="columnheader" className="cell-meta">
+          {metaLabel}
+        </div>
+        <div role="columnheader" className="cell-actions" />
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** Built-in flows can be looked at, not run or changed: their only action leads to their runs. */
+function BuiltinSection({ flows }: { flows: BuiltinFlowRow[] }) {
+  return (
+    <section className="flows-section">
+      <h4>Built-in flows</h4>
+      <p className="muted small">
+        Tasks run these on their own repository and with their own models. You can open them to see what they do, but not run or change
+        them here.
+      </p>
+      <FlowTable label="Built-in flows" metaLabel="Workspace / models / version">
+        {flows.map((f) => (
+          <div role="row" key={f.id} className="list-grid flows-grid list-row">
+            <div role="cell" className="cell-name">
+              <Link to={`/flows/${f.id}`} className="list-row-link run-name">
+                {f.name}
+              </Link>{" "}
+              <span className="tag">built-in</span>
+              <div className="muted small">{f.description}</div>
+            </div>
+            <div role="cell" className="cell-steps">
+              <StepPills steps={f.definition.steps} kindLabel={builtinKindLabel} />
+            </div>
+            <div role="cell" className="cell-meta small">
+              <span>the task's repository{f.definition.workspaceAccess === "ro" ? " (read-only)" : ""}</span>
+              <span>the task's models</span>
+              <span className="cell-version">v{f.version}</span>
+            </div>
+            <div role="cell" className="cell-actions">
+              <Link className="btn small" to={`/runs?flowId=${f.id}`}>
+                Runs
+              </Link>
+            </div>
+          </div>
+        ))}
+      </FlowTable>
+    </section>
+  );
+}
+
 /** One pill per step; loops show a repeat icon titled with their jump target. */
-function StepPills({ steps }: { steps: Step[] }) {
+function StepPills({ steps, kindLabel = (kind) => KIND_LABEL[kind] }: { steps: Step[]; kindLabel?: (kind: StepKind) => string }) {
   const shown = steps.slice(0, MAX_STEP_PILLS);
   const extra = steps.length - shown.length;
   return (
@@ -212,7 +253,7 @@ function StepPills({ steps }: { steps: Step[] }) {
             <KindIcon kind="loop" size={13} label={`Loop back to ${step.to}`} />
           </span>
         ) : (
-          <span key={step.id} className="step-pill" title={`${step.name} (${KIND_LABEL[step.kind]})`}>
+          <span key={step.id} className="step-pill" title={`${step.name} (${kindLabel(step.kind)})`}>
             <KindIcon kind={step.kind} size={13} label={step.name} />
           </span>
         ),

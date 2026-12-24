@@ -1,10 +1,12 @@
 import {
   type ApiError,
+  type BuiltinFlowRow,
   type Catalog,
   type CreateRunnerTokenResponse,
   type CreateTaskBody,
   type ElicitationAction,
   type FlowDefinitionInput,
+  type FlowListItem,
   type FlowRow,
   type FsListResult,
   type GiteaInfo,
@@ -87,7 +89,9 @@ export const api = {
   themes: () => request<ThemesResponse>("GET", "/api/themes"),
   gitea: () => request<GiteaInfo | null>("GET", "/api/gitea"),
 
-  listFlows: () => request<FlowRow[]>("GET", "/api/flows"),
+  listFlows: () => request<FlowListItem[]>("GET", "/api/flows"),
+  /** `id` must be a built-in one (`isBuiltinFlowId`); `getFlow` takes the others. */
+  getBuiltinFlow: (id: string) => request<BuiltinFlowRow>("GET", `/api/flows/${enc(id)}`),
   getFlow: (id: string) => request<FlowRow>("GET", `/api/flows/${enc(id)}`),
   createFlow: (def: FlowDefinitionInput) => request<FlowRow>("POST", "/api/flows", def),
   updateFlow: (id: string, def: FlowDefinitionInput) => request<FlowRow>("PUT", `/api/flows/${enc(id)}`, def),
