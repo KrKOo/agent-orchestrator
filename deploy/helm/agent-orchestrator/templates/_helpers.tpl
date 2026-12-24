@@ -86,9 +86,21 @@ http://localhost:7800
 {{- toYaml $cfg -}}
 {{- end -}}
 
+{{/* Removes null values from the given dict in place, at every level; prints nothing. */}}
+{{- define "orch.dropNulls" -}}
+{{- range $k, $v := deepCopy . -}}
+{{- if kindIs "invalid" $v -}}
+{{- $_ := unset $ $k -}}
+{{- else if kindIs "map" $v -}}
+{{- include "orch.dropNulls" (get $ $k) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 One runner entry with `runners.defaults` filled in, as YAML; call with (dict "root" $ "entry" $entry).
 Top-level fields fall back by key (so `false`/`0` in an entry still win); config, storage and sandbox are deep-merged.
+A null in sandbox.resources (say, a key whose lines are commented out) keeps the default instead of replacing it.
 */}}
 {{- define "orch.runner" -}}
 {{- $defaults := .root.Values.runners.defaults -}}
@@ -100,7 +112,16 @@ Top-level fields fall back by key (so `false`/`0` in an entry still win); config
 {{- $_ := set $r $k $v -}}
 {{- end -}}
 {{- range $k := list "config" "storage" "sandbox" -}}
-{{- $_ := set $r $k (mergeOverwrite (deepCopy (get $defaults $k | default dict)) (deepCopy (get $.entry $k | default dict))) -}}
+{{- $own := deepCopy (get $.entry $k | default dict) -}}
+{{- if eq $k "sandbox" -}}
+{{- $resources := pick $own "resources" -}}
+{{- include "orch.dropNulls" $resources -}}
+{{- $_ := unset $own "resources" -}}
+{{- range $key, $value := $resources -}}
+{{- $_ := set $own $key $value -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $r $k (mergeOverwrite (deepCopy (get $defaults $k | default dict)) $own) -}}
 {{- end -}}
 {{- toYaml $r -}}
 {{- end -}}
@@ -138,7 +159,11 @@ Top-level fields fall back by key (so `false`/`0` in an entry still win); config
 {{- $_ := set $cfg "acceptUntrusted" $r.acceptUntrusted -}}
 {{- $_ := set $cfg "dataDir" "/data" -}}
 {{- $_ := set $cfg "hostBind" "0.0.0.0" -}}
-{{- $_ := set $cfg "sandbox" (dict "provider" "kubernetes" "kubernetes" $k8s) -}}
+{{- $sandbox := dict "provider" "kubernetes" "kubernetes" $k8s -}}
+{{- with $r.sandbox.resources -}}
+{{- $_ := set $sandbox "resources" . -}}
+{{- end -}}
+{{- $_ := set $cfg "sandbox" $sandbox -}}
 {{- toYaml $cfg -}}
 {{- end -}}
 

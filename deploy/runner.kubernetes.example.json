@@ -12,6 +12,11 @@
   "hostBind": "0.0.0.0",
   "sandbox": {
     "provider": "kubernetes",
+    "resources": {
+      "egress": { "cpu": "250m", "memory": "512Mi" },
+      "sandbox": { "cpu": "1", "memory": "2Gi" },
+      "manager": { "cpu": "500m", "memory": "1Gi" }
+    },
     "kubernetes": {
       "dataClaim": "orch-runner-data",
       "imagePullSecrets": ["regcred"],

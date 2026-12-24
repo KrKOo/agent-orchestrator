@@ -131,6 +131,8 @@ describe("flows API", () => {
       expect(one.status).toBe(200);
       expect(one.json).toEqual(row);
       expect(row.origin).toBe("builtin");
+      // Resources are the runner's to choose.
+      expect(Object.keys(row.definition.sandbox).sort()).toEqual(["image", "network", "provider"]);
       const { workspace: _w, harness: _h, trigger: _t, ...definition } = real[row.id]!;
       const { workspaceAccess: _a, ...shown } = row.definition;
       // Equal although built for another repository and model: no placeholder is left in the row.

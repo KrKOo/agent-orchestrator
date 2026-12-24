@@ -22,6 +22,7 @@ export interface CreateSandbox {
   files: SandboxFile[];
   env: Record<string, string>;
   network: NetworkPolicy;
+  /** Resolved: the flow's value, else the runner's default. */
   cpus: number;
   memoryMb: number;
   /** Run-log line for the user (e.g. a skipped optional mount). */

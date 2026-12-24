@@ -360,7 +360,7 @@ describe("GitHub webhook", () => {
     const run = deps.runs.get(runId)!;
     expect(run.inputs).toMatchObject({ model: "openai/gpt-5", size: "", pr: { number: 7 } });
     expect(run.definition.harness.model).toBe("openai/gpt-5");
-    expect(run.definition.sandbox.cpus).toBe(2); // no default: the flow's value stays
+    expect(run.definition.sandbox).not.toHaveProperty("cpus"); // no default: the field stays unset
     expect(run.definition.bindings).toBeUndefined();
   });
 });

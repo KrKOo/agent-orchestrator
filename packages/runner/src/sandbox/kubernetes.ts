@@ -30,6 +30,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { z } from "zod";
 import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
+import type { Resources } from "../resources";
 import { renderSquidConf } from "./egress";
 import { HOME_HINT, hostUrl, isSandboxReady, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Mount, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
@@ -177,6 +178,7 @@ export interface KubeEnv {
   dataDir: string;
   ports: { mcp: number; gateway: number };
   k8s: KubernetesSandboxConfig;
+  egressResources: Resources;
   /** The sandbox's uid/gid (the runner's). */
   uid: number;
   gid: number;
@@ -202,6 +204,12 @@ const podSelector = (env: Pick<KubeEnv, "runnerId">, runId: string, role: Role) 
   matchLabels: { "orch.runner": env.runnerId, "orch.run": runId, "orch.role": role },
 });
 const CONTAINER_SECURITY: ContainerManifest["securityContext"] = { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } };
+
+/** Requests = limits: a pod reserves exactly what it may use. */
+function containerResources({ cpus, memoryMb }: Resources): NonNullable<ContainerManifest["resources"]> {
+  const quantities = { cpu: String(cpus), memory: `${memoryMb}Mi` };
+  return { requests: quantities, limits: quantities };
+}
 
 /** Pod-level fields both pods share. */
 function podBase(env: KubeEnv): Omit<PodManifest["spec"], "securityContext" | "containers" | "volumes"> {
@@ -302,6 +310,7 @@ export function renderEgressObjects(
             image: env.k8s.egressImage,
             ports: [{ containerPort: PROXY_PORT, protocol: "TCP" }],
             readinessProbe: { tcpSocket: { port: PROXY_PORT }, periodSeconds: 1 },
+            resources: containerResources(env.egressResources),
             securityContext: CONTAINER_SECURITY,
             volumeMounts: [{ name: "conf", mountPath: "/etc/squid/orch.conf", subPath: "orch.conf", readOnly: true }],
           },
@@ -332,7 +341,7 @@ export function renderSandboxObjects(
   const name = objectName(env, runId, "sandbox");
   const meta = { name, labels: labels(env, runId, "sandbox") };
   const proxy = hostUrl(ctx.proxyHost, PROXY_PORT);
-  const resources = { cpu: String(spec.cpus), memory: `${spec.memoryMb}Mi` };
+  const resources = containerResources(spec);
   const { runtimeClassName, nodeName, dataClaim } = env.k8s;
   const home = join("runs", runId, homeName(env.runnerId));
   const image = spec.image === DEFAULT_SANDBOX_IMAGE ? env.k8s.sandboxImage : spec.image;
@@ -360,7 +369,7 @@ export function renderSandboxObjects(
               { name: "NO_PROXY", value: "" },
               { name: "no_proxy", value: "" },
             ],
-            resources: { requests: resources, limits: resources },
+            resources,
             securityContext: CONTAINER_SECURITY,
             volumeMounts: [
               // The runner creates these subPaths before the pod starts (kubelet would make them root-owned), so
@@ -379,7 +388,7 @@ export function renderSandboxObjects(
             name: INIT_HOME_CONTAINER,
             image,
             command: ["sh", "-c", "cp -R /home/agent/. /mnt/orch-home/"],
-            resources: { requests: resources, limits: resources },
+            resources,
             securityContext: CONTAINER_SECURITY,
             volumeMounts: [{ name: "data", mountPath: "/mnt/orch-home", subPath: home }],
           },
@@ -463,7 +472,15 @@ export class KubernetesSandboxProvider implements SandboxProvider {
     const gid = opts.gid ?? process.getgid?.() ?? 1000;
     // Sandboxes run as the runner's uid (they share its files on the PVC); the restricted profile forbids root.
     if (uid === 0) throw new Error("The kubernetes sandbox provider runs sandboxes as the runner's uid; run the runner as a non-root user");
-    this.env = { runnerId: config.runnerId, dataDir: config.dataDir, ports: config.ports, k8s: config.sandbox.kubernetes, uid, gid };
+    this.env = {
+      runnerId: config.runnerId,
+      dataDir: config.dataDir,
+      ports: config.ports,
+      k8s: config.sandbox.kubernetes,
+      egressResources: config.sandbox.resources.egress,
+      uid,
+      gid,
+    };
     this.sandboxHost = config.sandbox.kubernetes.sandboxHost;
     this.lookup = opts.lookup ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
     this.readyTimeoutMs = opts.readyTimeoutMs ?? READY_TIMEOUT_MS;

@@ -23,6 +23,7 @@ import { useEffect, useState } from "react";
 import { Plus, Settings2, X } from "lucide-react";
 import { api } from "../api";
 import { convertPrSteps, hostOptions, isGitea, type WorkspaceChoice, workspaceChoice } from "../gitHost";
+import { withSandboxResource } from "../sandboxResources";
 import { BindInput, bindingsAfterInputChange, syncRoleBindings } from "./BindInput";
 import { HarnessModelPickers, ModelSelect } from "./ModelPickers";
 import { PathPicker } from "./PathPicker";
@@ -479,8 +480,9 @@ export function InputsPanel({
               type="number"
               min={0}
               step="any"
-              value={def.sandbox.cpus}
-              onChange={(e) => onChange({ ...def, sandbox: { ...def.sandbox, cpus: Number(e.target.value) } })}
+              placeholder="runner default"
+              value={def.sandbox.cpus ?? ""}
+              onChange={(e) => onChange(withSandboxResource(def, "cpus", e.target.value))}
             />
             {bind("sandbox.cpus")}
           </label>
@@ -489,8 +491,9 @@ export function InputsPanel({
             <input
               type="number"
               min={0}
-              value={def.sandbox.memoryMb}
-              onChange={(e) => onChange({ ...def, sandbox: { ...def.sandbox, memoryMb: Number(e.target.value) } })}
+              placeholder="runner default"
+              value={def.sandbox.memoryMb ?? ""}
+              onChange={(e) => onChange(withSandboxResource(def, "memoryMb", e.target.value))}
             />
             {bind("sandbox.memoryMb")}
           </label>

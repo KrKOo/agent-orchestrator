@@ -278,7 +278,7 @@ function retryChecksNetwork(deps: ManagerToolDeps, flowId: string): boolean {
   return !flow || flow.taskId !== null;
 }
 
-/** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps. */
+/** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps (none when the field is unset). */
 function inputSummary(def: FlowDefinition, input: InputDef): Record<string, unknown> {
   const sets = flowBindings(def)
     .filter((b) => b.key === input.key)

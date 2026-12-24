@@ -18,6 +18,7 @@ import { JobManager, runJob, type JobDeps } from "../src/job";
 import { Library } from "../src/library";
 import { ManagerInbox, renderInbox } from "../src/manager-loop";
 import { startMcpServer, type McpOutputServer } from "../src/mcp-output";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import type { CreateSandbox, Sandbox, SandboxProvider } from "../src/sandbox/types";
 import { sinkToWritable } from "../src/sandbox/types";
 
@@ -176,7 +177,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: {},
-    sandbox: { provider: "docker" },
+    sandbox: { provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES },
   };
 });
 
@@ -248,6 +249,21 @@ describe("ManagerInbox", () => {
 });
 
 describe("manager loop", () => {
+  test("a manager's sandbox takes the runner's manager resources, unless its flow sets them", async () => {
+    const context = { taskId: "task1", title: "T", brief: "B" };
+    for (const [sandbox, expected] of [
+      [{}, { cpus: 0.5, memoryMb: 1024 }],
+      [{ memoryMb: 4096 }, { cpus: 0.5, memoryMb: 4096 }],
+    ] as const) {
+      const sandboxes = new FakeSandboxProvider();
+      const { deps } = managerDeps(sandboxes);
+      deps.inbox = new ManagerInbox();
+      const definition = FlowDefinition.parse({ ...managerDefinition("Manage."), sandbox });
+      await runJob(assignedManager("Manage.", context, { definition }), deps, new AbortController().signal);
+      expect(sandboxes.specs).toMatchObject([expected]);
+    }
+  });
+
   test("first prompt carries the step prompt and brief; queued items land in the same turn", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events, sent } = managerDeps(sandboxes);

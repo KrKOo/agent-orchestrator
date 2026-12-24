@@ -44,7 +44,8 @@ directories on the PVC: a symlink off the claim fails every run that mounts from
 - `HOME` under `dataDir` (e.g. `/data/home`), so `omp login` state and `~/.omp/agent/{agents,skills}` land on the
   PVC. Otherwise those optional mounts are skipped with a run-log warning.
 - The run's `$HOME` is `runs/<runId>/home-<runnerId>` on the data PVC (created fresh per attempt by the runner);
-  `/tmp` is an in-memory emptyDir. Sessions (`runs/<runId>/sessions`) stay on the PVC for retries.
+  `/tmp` is an in-memory emptyDir that counts against the sandbox pod's memory limit. Sessions
+  (`runs/<runId>/sessions`) stay on the PVC for retries.
 - A non-root uid: sandboxes run as the runner's uid/gid and never set `fsGroup`. The runner pod may set `fsGroup`
   with `fsGroupChangePolicy: OnRootMismatch` (the chart does), so a new claim becomes writable for that uid while
   kubelet skips the recursive chown once the root matches. The runner refuses to start as root.
@@ -97,6 +98,32 @@ does not work: policies apply after DNAT, so traffic to the Service IP never mat
 Whether an ipBlock matches pod IPs is left to the CNI: Calico matches them, Cilium (by default) and GKE Dataplane V2
 do not. Set `runnerPodLabels` to the runner pod's labels (the chart does) so the egress policy also selects the
 runner pod by label; that peer only matches when the runner pod is in `namespace`.
+
+## `sandbox.resources`
+
+CPU and memory of a run's pods, requests and limits alike. Every field is optional and falls back on its own:
+
+| Block | Pod | `cpu` | `memory` |
+|---|---|---|---|
+| `egress` | squid egress proxy | `"250m"` | `"512Mi"` |
+| `sandbox` | sandbox of every run except managers | `"1"` | `"2Gi"` |
+| `manager` | sandbox of a task's manager run | `"500m"` | `"1Gi"` |
+
+- `cpu` is a number or a string (`1`, `"0.5"`, `"250m"`), in steps of `1m`. `memory` is a string with a unit (`Ki`, `Mi`,
+  `Gi`, `Ti`, or decimal `k`, `M`, `G`, `T`), rounded down to whole MiB. Anything else, zero included, is a config error
+  naming the path.
+- A flow's `sandbox.cpus` and `sandbox.memoryMb` win over `sandbox` and `manager`, each on its own. Flows saved before
+  these fields became optional carry their stored values (2 CPUs and 4096 MB unless changed) until the fields are cleared
+  in the flow editor.
+- A server from before these fields became optional fills in 2 CPUs and 4096 MB wherever a flow leaves them unset,
+  managers and built-in flows included, so `sandbox` and `manager` have no effect until it is upgraded too. An older
+  runner keeps applying its own default of 2 CPUs and 4096 MB.
+- `sandbox` and `manager` apply to the docker provider too. `egress` does not: the docker egress container has no limits.
+- `/tmp` of the sandbox is memory-backed (at most 2Gi), so files there count against the pod's memory limit: a run that
+  fills it can be killed for lack of memory. `$HOME` and the workspace are on the PVC and do not count.
+- A run reserves its sandbox plus its egress pod: 1.25 CPU and 2.5Gi by default, 750m and 1.5Gi for a manager. Size a
+  ResourceQuota for `maxConcurrentJobs` runs and `maxManagers` managers of every runner in the namespace, plus the runner
+  pods, plus what flows set above the defaults.
 
 ## Cluster requirements
 

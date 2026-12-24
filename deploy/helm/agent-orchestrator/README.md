@@ -180,6 +180,43 @@ Flows pick the runner through `runnerLabels` (here `k8s`). Every `runners.list` 
 `ports`). The chart owns `serverUrl`, `runnerId`, `dataDir`, `hostBind` and `sandbox`; the token comes from
 `ORCH_RUNNER_TOKEN`, and the namespace, `sandboxHost` and node from the pod.
 
+## Sandbox resources
+
+`runners.defaults.sandbox.resources` sizes the pods a runner starts per run; a value is request and limit alike:
+
+|Key|Pod|`cpu`|`memory`|
+|---|---|---|---|
+|`egress`|squid egress proxy of every run|`250m`|`512Mi`|
+|`sandbox`|sandbox of every run except managers|`1`|`2Gi`|
+|`manager`|sandbox of task manager runs|`500m`|`1Gi`|
+
+A runner overrides single fields; the others keep their default:
+
+```yaml
+runners:
+  list:
+    - name: k8s
+      sandbox:
+        resources:
+          sandbox: { memory: 4Gi }
+```
+
+- `runners.defaults.resources` and `runners.list[].resources` are something else: the runner pod itself.
+- A flow's own CPUs or memory win over `sandbox`, each on its own. Flows saved before these defaults existed carry 2 CPUs
+  and 4096 MB until the two fields are cleared in the flow editor.
+- `/tmp` of a sandbox is a memory-backed `emptyDir`: files there count against the sandbox pod's memory limit.
+- The runner checks the values when it starts and refuses invalid ones with the path in its log. Changing them rolls the
+  runner pod, which ends its live runs.
+- `null` (an empty key) in `runners.list[].sandbox.resources` keeps the value from `runners.defaults`. In
+  `runners.defaults` it removes the chart's value, and the runner applies its built-in default, the one in the table.
+- Upgrade the server as well: an older one sends 2 CPUs and 4096 MB for whatever a flow leaves unset, managers included,
+  and these win over `sandbox` and `manager`. An older runner image ignores this block and applies its own default of
+  2 CPUs and 4096 MB.
+- For a ResourceQuota on the runners' namespace: a run reserves sandbox plus egress, by default 1.25 CPU and 2.5Gi, a
+  manager 750m and 1.5Gi. A runner with the default `maxConcurrentJobs: 2` and `maxManagers: 1` so needs up to 3.25 CPU
+  and 6.5Gi, plus the runner pod itself and whatever flows set above the default. A quota on CPU or memory also
+  requires `resources` on the runner pod, which has none by default.
+
 ## Model credentials
 
 Each runner's `HOME` is `/data/home` on its PVC, so omp credentials persist across restarts. Add them once per
