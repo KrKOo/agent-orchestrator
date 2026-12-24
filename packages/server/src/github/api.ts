@@ -421,13 +421,16 @@ export class GitHubApi {
   async findOpenPull(token: string, repo: string, head: string, base: string): Promise<{ number: number; url: string } | null> {
     // GitHub's `head` filter is `<owner>:<branch>`; with `owner/name:branch` it silently matches nothing.
     const owner = repo.split("/")[0]!;
-    const open = await this.request<{ number: number; html_url: string }[]>(
+    const open = await this.request<
+      { number: number; html_url: string; head: { repo: { full_name: string } | null }; base: { repo: { full_name: string } } }[]
+    >(
       "GET",
       `/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}&base=${encodeURIComponent(base)}`,
       token,
     );
-    const first = open[0];
-    return first ? { number: first.number, url: first.html_url } : null;
+    // The filter names an owner, not a repository: a fork inside the same organization matches it too.
+    const own = open.find((pr) => pr.head.repo?.full_name === pr.base.repo.full_name);
+    return own ? { number: own.number, url: own.html_url } : null;
   }
 
   /** `GET /user` with a user access token. */

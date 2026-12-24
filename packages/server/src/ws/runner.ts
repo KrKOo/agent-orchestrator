@@ -20,7 +20,7 @@ import { GITEA_NOT_CONFIGURED, giteaWorkspaceError, isTaskScratchWorkspace } fro
 import { dispatchManagerTool, ManagerToolError } from "../manager-tools";
 import { neutralizeClosingKeywords, neutralizeMentions } from "../github/sanitize";
 import type { RunnerLink } from "../hub";
-import { repoApi } from "../repo-api";
+import { ensurePullRequest, repoApi } from "../repo-api";
 import { isTerminal } from "../runs";
 import { ACTIVE_STATUSES } from "../scheduler";
 
@@ -120,8 +120,8 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         const { repo, head, base, title, body, draft } = call.params;
         if (!repoAllowed(repo) || !workspaceRepoAllowed(repo)) return forbidden;
         if (ws.kind === "github_repo" && ws.access === "ro") return forbidden;
-        const token = await deps.credentials.tokenFor(repo, "write");
-        const result = await deps.github.createPullRequest(token, { repo, head, base, title, body, draft });
+        const api = await repoApi(deps, { host: "github", repo }, "write");
+        const result = await ensurePullRequest(api, { head, base, title, body, draft });
         return { t: "rpc.result", rpcId, ok: true, result };
       }
       case "github.createComment": {
@@ -163,7 +163,7 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         // Gitea closes the issues a pull request names on a merge into any branch: on the integration branch that is
         // before the final pull request, which names them itself (`open_final_pr`), is reviewed.
         const text = run.taskId !== null && base === integrationBranch(run.taskId) ? neutralizeClosingKeywords : (s: string) => s;
-        const result = await api.createPullRequest({ head, base, title: text(title), body: text(body), draft });
+        const result = await ensurePullRequest(api, { head, base, title: text(title), body: text(body), draft });
         return { t: "rpc.result", rpcId, ok: true, result };
       }
     }
