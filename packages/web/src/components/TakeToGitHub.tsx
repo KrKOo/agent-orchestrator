@@ -45,7 +45,7 @@ export function TakeToGitHub({ onClose, ...target }: CopyTarget & { onClose: () 
     content = (
       <>
         <p className={`handoff-message ${status === 409 ? "" : "error"}`} role="alert">
-          {status === 409 ? "No final pull request yet" : errorMessage(handoff.error)}
+          {errorMessage(handoff.error)}
         </p>
         {status !== 404 && (
           <button
