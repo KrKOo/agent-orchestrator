@@ -16,6 +16,7 @@ import {
   wrapUntrustedData,
   type CreateTaskBody,
   type FlowDefinition,
+  type HarnessModels,
   type InterventionChoice,
   type ManagerContext,
   type PostTaskMessageBody,
@@ -161,16 +162,21 @@ Rules:
 
 Tools: list_flows, get_flow, validate_flow, create_flow, update_flow, start_run, list_runs, get_run, respond_intervention, respond_permission, cancel_run, retry_run, create_issue, get_issue, comment_issue, get_pr_status, merge_pr, resolve_conflicts, open_final_pr, ask_user, complete_task.`;
 
-/**
- * The manager run definition for one task, through `validateFlow` so defaults are filled. Its workspace is the first
- * repository, read-only: the local clone, or a fresh runner clone of the default branch as of the manager's start.
- */
+/** The manager run definition for one task. Its workspace is the task's first repository. */
 export function managerDefinition(task: TaskRecord): FlowDefinition {
+  return managerFlow(`Manager: ${task.title}`.slice(0, 120), task.settings.repos[0]!, task.settings.managerModels);
+}
+
+/**
+ * The manager flow through `validateFlow`, so defaults are filled. It mounts `repo` read-only: the local clone, or a
+ * fresh runner clone of the default branch as of the manager's start.
+ */
+export function managerFlow(name: string, repo: TaskRepo, models: HarnessModels): FlowDefinition {
   const v = validateFlow({
-    name: `Manager: ${task.title}`.slice(0, 120),
-    workspace: taskRepoWorkspace(task.settings.repos[0]!, "ro"),
+    name,
+    workspace: taskRepoWorkspace(repo, "ro"),
     sandbox: { network: { mode: "gateway_only", allow: [] } },
-    harness: { id: "omp", ...task.settings.managerModels },
+    harness: { id: "omp", ...models },
     approval: "auto",
     steps: [{ id: "manager", name: "Manager", kind: "prompt", prompt: MANAGER_SYSTEM_PROMPT, timeoutSec: 0 }],
   });

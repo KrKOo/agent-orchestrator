@@ -1,7 +1,8 @@
-import { validateFlow } from "@orch/protocol";
+import { type FlowListItem, isBuiltinFlowId, validateFlow } from "@orch/protocol";
 import { desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { ulid } from "ulid";
+import { BUILTIN_FLOW_ROWS, builtinRefusal } from "../builtin-catalog";
 import { schema } from "../db";
 import type { AppDeps } from "../deps";
 import { flowRow } from "../rows";
@@ -13,7 +14,11 @@ export function flowRoutes(deps: AppDeps): Hono {
   const { db } = deps;
   const app = new Hono();
 
-  app.get("/", (c) => c.json(db.select().from(flows).orderBy(desc(flows.updatedAt)).all().map(flowRow)));
+  /** Stored flows, last updated first, then the built-in ones. */
+  app.get("/", (c) => {
+    const stored = db.select().from(flows).orderBy(desc(flows.updatedAt)).all().map(flowRow);
+    return c.json([...stored, ...BUILTIN_FLOW_ROWS] satisfies FlowListItem[]);
+  });
 
   app.post("/", async (c) => {
     const body = await readJson(c);
@@ -30,12 +35,19 @@ export function flowRoutes(deps: AppDeps): Hono {
   });
 
   app.get("/:id", (c) => {
-    const row = db.select().from(flows).where(eq(flows.id, c.req.param("id"))).get();
+    const id = c.req.param("id");
+    if (isBuiltinFlowId(id)) {
+      const builtin = BUILTIN_FLOW_ROWS.find((b) => b.id === id);
+      return builtin ? c.json(builtin) : c.json({ error: "Flow not found" }, 404);
+    }
+    const row = db.select().from(flows).where(eq(flows.id, id)).get();
     return row ? c.json(flowRow(row)) : c.json({ error: "Flow not found" }, 404);
   });
 
   app.put("/:id", async (c) => {
     const id = c.req.param("id");
+    const refused = builtinRefusal(id, "changed");
+    if (refused) return c.json({ error: refused }, 409);
     const existing = db.select().from(flows).where(eq(flows.id, id)).get();
     if (!existing) return c.json({ error: "Flow not found" }, 404);
     const body = await readJson(c);
@@ -52,17 +64,21 @@ export function flowRoutes(deps: AppDeps): Hono {
   });
 
   app.delete("/:id", (c) => {
-    const deleted = db.delete(flows).where(eq(flows.id, c.req.param("id"))).returning({ id: flows.id }).all();
+    const id = c.req.param("id");
+    const refused = builtinRefusal(id, "deleted");
+    if (refused) return c.json({ error: refused }, 409);
+    const deleted = db.delete(flows).where(eq(flows.id, id)).returning({ id: flows.id }).all();
     return deleted.length ? c.body(null, 204) : c.json({ error: "Flow not found" }, 404);
   });
 
   /** `POST /:id/promote`: a flow the manager created becomes a normal user flow (no task scope). */
   app.post("/:id/promote", (c) => {
     const id = c.req.param("id");
+    const refused = builtinRefusal(id, "promoted");
+    if (refused) return c.json({ error: refused }, 409);
     const row = db.select().from(flows).where(eq(flows.id, id)).get();
     if (!row) return c.json({ error: "Flow not found" }, 404);
     if (row.origin === "user") return c.json({ error: "Flow is already a user flow" }, 409);
-    if (row.origin === "builtin") return c.json({ error: "Built-in flows cannot be promoted" }, 409);
     const updated = db.update(flows).set({ origin: "user", taskId: null }).where(eq(flows.id, id)).returning().get();
     return c.json(flowRow(updated ?? row));
   });

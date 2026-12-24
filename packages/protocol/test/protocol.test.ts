@@ -17,6 +17,8 @@ import {
   renderTemplate,
   RunEvent,
   ServerMessage,
+  STEP_INPUT_MAX_CHARS,
+  stepInputField,
   TemplateError,
   templateRefs,
   templateVariables,
@@ -1128,6 +1130,21 @@ describe("RunEvent", () => {
     expect(RunEvent.safeParse({ ...base, type: "run.name", payload: { name: "" } }).success).toBe(false);
     expect(RunEvent.safeParse({ ...base, type: "run.name", payload: { name: "x".repeat(120) } }).success).toBe(true);
     expect(RunEvent.safeParse({ ...base, type: "run.name", payload: { name: "x".repeat(121) } }).success).toBe(false);
+  });
+
+  test("step.input takes known fields up to the text limit, and stepInputField cuts to it", () => {
+    const parse = (fields: unknown) => RunEvent.safeParse({ runId: "r1", seq: 1, ts: 1, stepId: "a", type: "step.input", payload: { fields } }).success;
+    expect(stepInputField("prompt", "short")).toEqual({ name: "prompt", text: "short" });
+    const full = "x".repeat(STEP_INPUT_MAX_CHARS);
+    expect(stepInputField("prompt", full)).toEqual({ name: "prompt", text: full });
+    const cut = stepInputField("prompt", `${full}y`);
+    expect(cut).toEqual({ name: "prompt", text: full, fullLength: STEP_INPUT_MAX_CHARS + 1 });
+    expect(parse([cut])).toBe(true);
+    // An emoji across the limit is dropped whole.
+    expect(stepInputField("body", `${full.slice(1)}😀`).text).toBe(full.slice(1));
+    expect(parse([{ name: "prompt", text: `${full}y` }])).toBe(false);
+    expect(parse([{ name: "env", text: "x" }])).toBe(false);
+    expect(parse([])).toBe(false);
   });
 
   test("parses loop.repeat, skipped finishes and iteration starts", () => {

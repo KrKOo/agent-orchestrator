@@ -22,8 +22,9 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  *     repository both hosts have).
  * 15: manager tool `update_flow`, and `repo`/`host` of `start_run` (an older runner offers neither: it registers the
  *     tools and drops unknown arguments by its own schemas, so the manager's prompt would name a tool it lacks).
+ * 16: `step.input` events (an older server drops the whole `job.events` batch carrying one).
  */
-export const WIRE_PROTOCOL = 15;
+export const WIRE_PROTOCOL = 16;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;

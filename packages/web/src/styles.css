@@ -1012,6 +1012,11 @@
   .list-row-link:focus-visible::after {
     box-shadow: inset var(--focus-ring);
   }
+  /* Built-in flows: a section of their own below the user's flows. */
+  .list + .flows-section,
+  .empty-state + .flows-section {
+    margin-top: var(--space-4);
+  }
   .list-more {
     display: flex;
     justify-content: center;
@@ -1502,6 +1507,26 @@
   }
   .kind-icon .kind-glyph {
     color: var(--text);
+  }
+  /* read-only page of a built-in flow: the panel scrolls, so long prompts show whole */
+  .flow-text {
+    overflow-wrap: anywhere;
+  }
+  .flow-block {
+    max-height: none;
+  }
+  .flow-items {
+    margin: 0;
+  }
+  .flow-items > div {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .flow-items > div:last-child {
+    border-bottom: none;
+  }
+  .flow-items dd {
+    margin: 2px 0 0;
   }
   .json-editor {
     flex: 1;
@@ -2110,6 +2135,146 @@
     margin: 0;
     max-height: none;
     background: none;
+  }
+  /* Label/value pairs of a run's parameters and a step's input; the label moves above the value when narrow. */
+  .input-rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin: 0;
+  }
+  .input-rows > div {
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr);
+    gap: 0 var(--space-3);
+  }
+  .input-rows dt {
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .input-rows dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .input-rows dd code {
+    margin-left: var(--space-2);
+  }
+  /* Parameter bar under the run header: one line when closed, scrolls on its own when open. */
+  .run-params {
+    flex: none;
+    padding: var(--space-1) var(--space-4);
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .run-params-title {
+    flex: none;
+  }
+  .run-params-preview {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .run-params.open .run-params-preview {
+    display: none;
+  }
+  .run-params > .collapsible-body {
+    max-height: 45vh;
+    overflow: auto;
+    padding: var(--space-1) 0 var(--space-2) 18px;
+  }
+  .run-params .input-rows {
+    max-width: 980px;
+    gap: var(--space-2);
+  }
+  /* Text with a copy button, height-limited until expanded (components/TextBlock.tsx). */
+  .text-block-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+  }
+  .text-block-head .tabs button {
+    padding: 1px 8px;
+    font-size: var(--text-sm);
+  }
+  .text-block-body {
+    margin-top: var(--space-1);
+  }
+  .text-block-body pre {
+    margin: 0;
+    max-height: none;
+  }
+  .text-block-body.clamped {
+    max-height: 120px;
+    overflow: hidden;
+    mask-image: linear-gradient(to bottom, black 65%, transparent);
+  }
+  .text-block-body.expanded {
+    max-height: 70vh;
+    overflow: auto;
+  }
+  /* What the selected step was given, above its transcript; the result card at the end has the --ok edge. */
+  .step-input {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    max-width: 980px;
+    margin: 0 0 var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-md);
+    background: var(--panel);
+  }
+  .step-input-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .step-input h4 {
+    margin: 0;
+  }
+  .step-input-head select {
+    padding: 1px 4px;
+    font-size: var(--text-sm);
+  }
+  .step-input p,
+  .text-block p {
+    margin: var(--space-1) 0 0;
+  }
+  .step-input .text-block-body .markdown p {
+    margin: 1em 0;
+  }
+  .step-input-cut {
+    color: color-mix(in srgb, var(--warn) 70%, var(--text));
+  }
+  .step-input-refs {
+    margin: var(--space-1) 0 0;
+    padding-left: 18px;
+    overflow-wrap: anywhere;
+  }
+  .template-ref {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-radius: var(--radius-xs);
+  }
+  @media (max-width: 639px) {
+    .input-rows > div {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .run-params {
+      padding: var(--space-1) var(--space-2);
+    }
+    .step-header {
+      flex-wrap: wrap;
+    }
+    .step-header-kind,
+    .step-header .step-id {
+      display: none;
+    }
   }
   /* Dismissible run error between header and body. */
   .error-callout {

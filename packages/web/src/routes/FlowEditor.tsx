@@ -1,7 +1,5 @@
 import {
-  branchBlocks,
   choiceGateOf,
-  conditionBranches,
   type ConditionStep,
   DEFAULT_SANDBOX_IMAGE,
   type FlowDefinition,
@@ -9,7 +7,6 @@ import {
   isAgentStep,
   isGitHubInput,
   isTextStep,
-  loopRanges,
   pullRequestInputOf,
   type Step,
   STEP_KINDS,
@@ -18,26 +15,12 @@ import {
   validateFlow,
 } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  BaseEdge,
-  Controls,
-  type Edge,
-  type EdgeProps,
-  EdgeLabelRenderer,
-  getStraightPath,
-  Handle,
-  MarkerType,
-  type Node,
-  type NodeProps,
-  Position,
-  ReactFlow,
-} from "@xyflow/react";
-import { ArrowLeftRight, Plus, Settings2, X } from "lucide-react";
-import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Blocker, useBlocker, useNavigate, useParams } from "react-router";
 import { ApiRequestError, api, errorMessage } from "../api";
+import { FlowCanvas, FlowSidePanel, type Selection } from "../components/FlowCanvas";
 import { DEFAULT_LOCAL_WORKSPACE, InputsPanel } from "../components/InputsPanel";
-import { KIND_LABEL, conditionSubtitle, loopStopSubtitle, StepPanel } from "../components/StepPanel";
+import { KIND_LABEL, StepPanel } from "../components/StepPanel";
 import { RunDialog } from "../components/RunDialog";
 import { stepKindsFor, workspaceLabel } from "../gitHost";
 import { KindIcon } from "../components/icons";
@@ -155,149 +138,6 @@ function normalizeDraft(raw: unknown): FlowDefinition | string {
   } as FlowDefinition;
 }
 
-type Selection = "inputs" | number | null;
-
-interface ChainNodeData extends Record<string, unknown> {
-  /** Step kind rendered as its lucide glyph; absent on the settings node, which has a static gear. */
-  kind?: StepKind;
-  /** Settings node only: renders the swap glyph (PR-checkout workspace) instead of the gear. */
-  swap?: boolean;
-  title: string;
-  /** Step id shown as a badge; absent on the settings node. */
-  stepId?: string;
-  subtitle: string;
-  errors: string[];
-  selected: boolean;
-  /** Loop step: rendered compact, with the handle its back-edge leaves from. */
-  loop?: boolean;
-  /** Condition branch this step sits in: a small tag in the node head. */
-  branch?: "then" | "else";
-}
-type ChainNode = Node<ChainNodeData, "chain">;
-
-interface InsertEdgeData extends Record<string, unknown> {
-  onInsert: () => void;
-}
-type InsertEdge = Edge<InsertEdgeData, "insert">;
-
-interface LoopEdgeData extends Record<string, unknown> {
-  /** Horizontal distance of the arrow's vertical run from the nodes; outer loops get more. */
-  offset: number;
-}
-type LoopEdge = Edge<LoopEdgeData, "loop">;
-
-function ChainNodeView({ data }: NodeProps<ChainNode>) {
-  return (
-    <div className={`chain-node ${data.loop ? "loop" : ""} ${data.selected ? "selected" : ""} ${data.errors.length ? "invalid" : ""}`}>
-      <Handle type="target" position={Position.Top} isConnectable={false} />
-      <span className="kind-icon">
-        {data.kind ? (
-          <KindIcon kind={data.kind} size={15} />
-        ) : data.swap ? (
-          <ArrowLeftRight size={15} aria-hidden />
-        ) : (
-          <Settings2 size={15} aria-hidden />
-        )}
-      </span>
-      <div className="chain-node-text">
-        <div className="chain-node-head">
-          <span className="chain-node-title">{data.title}</span>
-          {data.stepId !== undefined && (
-            <span className="step-id" title="Step id">
-              {data.stepId || "(no id)"}
-            </span>
-          )}
-          {data.branch && (
-            <span className="tag branch-tag" title={`Step of the ${data.branch} branch of the condition above`}>
-              {data.branch}
-            </span>
-          )}
-        </div>
-        <div className="chain-node-sub">{data.subtitle}</div>
-      </div>
-      {data.errors.length > 0 && (
-        <span className="badge-error" title={data.errors.join("\n")}>
-          {data.errors.length}
-        </span>
-      )}
-      <Handle type="source" position={Position.Bottom} isConnectable={false} />
-      {/* Declared after the chain handles: edges without a handle id take the first one (top/bottom). */}
-      <Handle type="target" id="loop-in" position={Position.Right} isConnectable={false} />
-      {data.loop && <Handle type="source" id="loop-out" position={Position.Right} isConnectable={false} />}
-    </div>
-  );
-}
-
-function EndNodeView() {
-  return (
-    <div className="end-node">
-      <Handle type="target" position={Position.Top} isConnectable={false} />
-      end
-    </div>
-  );
-}
-
-function InsertEdgeView({ id, sourceX, sourceY, targetX, targetY, data }: EdgeProps<InsertEdge>) {
-  const [path, labelX, labelY] = getStraightPath({ sourceX, sourceY, targetX, targetY });
-  return (
-    <>
-      <BaseEdge id={id} path={path} />
-      <EdgeLabelRenderer>
-        <button
-          type="button"
-          className="insert-btn nodrag nopan"
-          style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
-          onClick={data?.onInsert}
-          title="Insert step here"
-          aria-label="Insert step here"
-        >
-          <Plus size={14} aria-hidden />
-        </button>
-      </EdgeLabelRenderer>
-    </>
-  );
-}
-
-/** Back-arrow of a loop: out of the loop node's right side, up beside the body, into the `to` step's right side. */
-function LoopEdgeView({ id, sourceX, sourceY, targetX, targetY, data, markerEnd }: EdgeProps<LoopEdge>) {
-  const x = Math.max(sourceX, targetX) + (data?.offset ?? 24);
-  const r = 8;
-  const path = [
-    `M ${sourceX} ${sourceY}`,
-    `L ${x - r} ${sourceY}`,
-    `Q ${x} ${sourceY} ${x} ${sourceY - r}`,
-    `L ${x} ${targetY + r}`,
-    `Q ${x} ${targetY} ${x - r} ${targetY}`,
-    `L ${targetX} ${targetY}`,
-  ].join(" ");
-  return <BaseEdge id={id} path={path} markerEnd={markerEnd} className="loop-edge" />;
-}
-
-const nodeTypes = { chain: ChainNodeView, end: EndNodeView };
-const edgeTypes = { insert: InsertEdgeView, loop: LoopEdgeView };
-
-const NODE_WIDTH = 300;
-const LOOP_NODE_WIDTH = 240;
-const ROW = 110;
-/** Horizontal spacing between nested loops' back-arrows. */
-const LOOP_EDGE_STEP = 22;
-/** Indent per branch nesting level: steps inside a condition's branch sit this far to the right. */
-const BRANCH_INDENT = 70;
-
-/**
- * Nesting height per loop step index: 1 for loops with no loop inside their body, else one more than the
- * tallest inner loop, so outer back-arrows run outside inner ones.
- */
-function loopHeights(ranges: Map<number, number>): Map<number, number> {
-  const heights = new Map<number, number>();
-  for (const [end, start] of [...ranges].sort(([e1, s1], [e2, s2]) => e1 - s1 - (e2 - s2))) {
-    let h = 1;
-    for (const [e, s] of ranges) if (e !== end && start <= s && e < end) h = Math.max(h, (heights.get(e) ?? 0) + 1);
-    heights.set(end, h);
-  }
-  return heights;
-}
-
 /** Subtitle of the "Trigger, Inputs & Workspace" node. */
 function settingsSubtitle(def: FlowDefinition): string {
   if (def.trigger.kind === "github_pull_request") {
@@ -307,38 +147,6 @@ function settingsSubtitle(def: FlowDefinition): string {
   const ws = def.workspace;
   if (ws.kind === "github_repo") return ws.repo ? `${workspaceLabel(ws)}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
   return ws.kind === "local_path" ? ws.path || "(choose a workspace path)" : "manual";
-}
-
-function stepSubtitle(step: Step, def: FlowDefinition): string {
-  switch (step.kind) {
-    case "prompt":
-      return step.prompt.split("\n")[0] || "(empty prompt)";
-    case "skill":
-      return step.skill || "(no skill chosen)";
-    case "command":
-      return step.command ? `/${step.command}` : "(no command chosen)";
-    case "slash":
-      return step.command ? `/${step.command} (headless)` : "(no command chosen)";
-    case "shell":
-      return step.command.split("\n")[0] || "(empty command)";
-    case "git_snapshot":
-      return step.since === "start" ? "diff since run start" : "diff since previous pass";
-    case "git_commit":
-      return `message from ${step.messageFrom || "?"}`;
-    case "git_push":
-      return "push run branch";
-    case "github_pr":
-    case "gitea_pr":
-      return `title ${step.titleFrom || "?"} · body ${step.bodyFrom || "?"}`;
-    case "intervention":
-      return step.choices ? `choices: ${step.choices.map((c) => c.label || c.id).join(" / ")}` : step.message?.split("\n")[0] || "wait for user";
-    case "github_comment":
-      return `on ${step.target || "?"} · body ${step.bodyFrom || "?"}`;
-    case "loop":
-      return loopStopSubtitle(step.stop, step.maxIterations);
-    case "condition":
-      return conditionSubtitle(step, def);
-  }
 }
 
 export function FlowEditor() {
@@ -361,11 +169,11 @@ export function FlowEditor() {
   const [insertAt, setInsertAt] = useState<number | null>(null);
   const [serverErrors, setServerErrors] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
-  const [panelWidth, setPanelWidth] = useState(() => loadPanelWidth());
   const [blockerOpen, setBlockerOpen] = useState(false);
   // Mobile drawer (<1024px) visibility, independent of `selection`: the docked panel always shows
   // something on wide screens, while the drawer opens only when a node is picked.
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
   // The run dialog the Save & run mutation opens once its save succeeds.
   const pendingRunRef = useRef(false);
   // Set by a successful first save right before its /flows/new → /flows/:id replace: the dirty state hasn't
@@ -436,127 +244,6 @@ export function FlowEditor() {
       setServerErrors(err instanceof ApiRequestError && err.errors.length ? err.errors : [errorMessage(err)]);
     },
   });
-
-  // Remember the side panel width across visits.
-  useEffect(() => {
-    localStorage.setItem(PANEL_WIDTH_KEY, String(panelWidth));
-  }, [panelWidth]);
-
-  // Below 1024px the side panel is a drawer; Escape deselects (closes it) without leaving the editor.
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      // Skip when a dialog already handled it: Modal's Escape fires on the dialog element (this window
-      // listener is the fallback that would otherwise close the drawer too).
-      if (e.target instanceof Element && e.target.closest(".modal")) return;
-      setDrawerOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [drawerOpen]);
-
-  const startPanelDrag = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = panelWidth;
-    const onMove = (ev: PointerEvent) => {
-      ev.preventDefault();
-      setPanelWidth(clampPanelWidth(startWidth + startX - ev.clientX));
-    };
-    const stop = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", stop);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", stop);
-  };
-
-  const onPanelResizeKey = (e: ReactKeyboardEvent) => {
-    const step = e.key === "ArrowLeft" ? PANEL_STEP : e.key === "ArrowRight" ? -PANEL_STEP : 0;
-    if (!step) return;
-    e.preventDefault();
-    setPanelWidth(clampPanelWidth(panelWidth + step));
-  };
-
-  const { nodes, edges } = useMemo(() => {
-    if (!draft) return { nodes: [] as Node[], edges: [] as Edge[] };
-    // Branch nesting per step index: steps inside a condition's then/else block sit one level further
-    // right; a step in two nested branches is indented twice. Innermost wins for the tag.
-    const branches = conditionBranches(draft);
-    const blocks = branchBlocks(branches);
-    const nodes: Node[] = [
-      {
-        id: "inputs",
-        type: "chain",
-        position: { x: 0, y: 0 },
-        style: { width: NODE_WIDTH },
-        data: {
-          swap: !!pullRequestInputOf(draft),
-          title: "Trigger, Inputs & Workspace",
-          subtitle: settingsSubtitle(draft),
-          errors: errorsByNode.get("inputs") ?? [],
-          selected: selection === "inputs",
-        },
-      } satisfies ChainNode,
-      ...draft.steps.map((step, idx): ChainNode => {
-        const loop = step.kind === "loop";
-        const condition = step.kind === "condition";
-        const width = loop ? LOOP_NODE_WIDTH : NODE_WIDTH;
-        const target = loop ? draft.steps.find((s, i) => i < idx && s.id === step.to) : undefined;
-        const depth = blocks.filter((b) => b.start <= idx && idx <= b.end).length;
-        return {
-          id: `step-${idx}`,
-          type: "chain",
-          position: {
-            x: (NODE_WIDTH - width) / 2 + depth * BRANCH_INDENT,
-            y: (idx + 1) * ROW,
-          },
-          style: { width },
-          data: {
-            kind: step.kind,
-            title: loop ? `Repeat from ${target?.name || step.to || "?"}` : step.name || "(unnamed step)",
-            stepId: step.id,
-            subtitle: loop ? stepSubtitle(step, draft) : `${KIND_LABEL[step.kind]} · ${stepSubtitle(step, draft)}`,
-            errors: errorsByNode.get(idx) ?? [],
-            selected: selection === idx,
-            loop,
-            branch: condition ? undefined : blocks.findLast((b) => b.start <= idx && idx <= b.end)?.branch,
-          },
-        };
-      }),
-      {
-        id: "end",
-        type: "end",
-        position: { x: NODE_WIDTH / 2 - 24, y: (draft.steps.length + 1) * ROW },
-        data: {},
-        selectable: false,
-      },
-    ];
-    const ids = nodes.map((n) => n.id);
-    const edges: (InsertEdge | LoopEdge)[] = ids.slice(1).map((target, idx) => ({
-      id: `e-${idx}`,
-      source: ids[idx]!,
-      target,
-      type: "insert",
-      data: { onInsert: () => setInsertAt(idx) },
-    }));
-    const ranges = loopRanges(draft);
-    const heights = loopHeights(ranges);
-    for (const [end, start] of ranges) {
-      edges.push({
-        id: `loop-${end}`,
-        source: `step-${end}`,
-        sourceHandle: "loop-out",
-        target: `step-${start}`,
-        targetHandle: "loop-in",
-        type: "loop",
-        markerEnd: { type: MarkerType.ArrowClosed, color: "var(--accent)", width: 16, height: 16 },
-        data: { offset: LOOP_EDGE_STEP * heights.get(end)! },
-      });
-    }
-    return { nodes, edges };
-  }, [draft, errorsByNode, selection]);
 
   // The unsaved-changes guard: one blocker while `edited` backs both the dialog and the tab-close warning.
   // Don't block navigation to the same flow (the /flows/new → /flows/:id replace after the first save)
@@ -777,59 +464,20 @@ export function FlowEditor() {
         </div>
       ) : (
         <div className="editor-body">
-          <div className="canvas">
-            <ReactFlow
-              nodes={nodes}
-              edges={edges}
-              nodeTypes={nodeTypes}
-              edgeTypes={edgeTypes}
-              nodesDraggable={false}
-              nodesConnectable={false}
-              edgesFocusable={false}
-              fitView
-              fitViewOptions={{ maxZoom: 1, padding: 0.2 }}
-              minZoom={0.3}
-              maxZoom={1.5}
-              panOnScroll
-              proOptions={{ hideAttribution: true }}
-              onNodeClick={(_, node) => {
-                setDrawerOpen(true);
-                if (node.id === "inputs") setSelection("inputs");
-                else if (node.id.startsWith("step-")) setSelection(Number(node.id.slice(5)));
-              }}
-              onPaneClick={() => {
-                setDrawerOpen(true);
-                setSelection("inputs");
-              }}
-            >
-              <Controls showInteractive={false} position="bottom-right" />
-            </ReactFlow>
-          </div>
-          {drawerOpen && (
-            <button
-              type="button"
-              className="flow-drawer-backdrop open"
-              aria-label="Close settings panel"
-              onClick={() => setDrawerOpen(false)}
-            />
-          )}
-          <aside className={`side-panel${drawerOpen ? " panel-open" : ""}`} style={{ width: panelWidth }}>
-            <button
-              type="button"
-              className="panel-resize"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize panel"
-              aria-valuenow={panelWidth}
-              aria-valuemin={PANEL_MIN}
-              aria-valuemax={PANEL_MAX}
-              onPointerDown={startPanelDrag}
-              onKeyDown={onPanelResizeKey}
-            />
-            {/* Drawer close: below 1024px the panel overlays the canvas; on wide screens it is display:none. */}
-            <button type="button" className="icon-btn panel-close" aria-label="Close settings panel" onClick={() => setDrawerOpen(false)}>
-              <X size={16} aria-hidden />
-            </button>
+          <FlowCanvas
+            def={draft}
+            settingsTitle="Trigger, Inputs & Workspace"
+            settingsSubtitle={settingsSubtitle(draft)}
+            swap={!!pullRequestInputOf(draft)}
+            errorsByNode={errorsByNode}
+            selection={selection}
+            onSelect={(next) => {
+              setDrawerOpen(true);
+              setSelection(next);
+            }}
+            onInsert={setInsertAt}
+          />
+          <FlowSidePanel open={drawerOpen} onClose={closeDrawer}>
             {selectedIdx === null ? (
               <InputsPanel def={draft} errors={errorsByNode.get("inputs") ?? []} catalog={catalog.data} onChange={update} />
             ) : (
@@ -868,7 +516,7 @@ export function FlowEditor() {
                 }}
               />
             )}
-          </aside>
+          </FlowSidePanel>
         </div>
       )}
 
@@ -931,21 +579,6 @@ export function FlowEditor() {
       {running && saved && <RunDialog flow={saved} onClose={() => setRunning(false)} />}
     </div>
   );
-}
-
-const PANEL_MIN = 320;
-const PANEL_MAX = 720;
-const PANEL_STEP = 24;
-const PANEL_WIDTH_KEY = "orch.flowEditor.panelWidth";
-
-function loadPanelWidth(): number {
-  const stored = Number(localStorage.getItem(PANEL_WIDTH_KEY));
-  return Number.isFinite(stored) && stored >= PANEL_MIN && stored <= PANEL_MAX ? stored : 440;
-}
-
-/** Drag and arrow-key resizing clamp into [PANEL_MIN, PANEL_MAX]. */
-function clampPanelWidth(width: number): number {
-  return Math.max(PANEL_MIN, Math.min(PANEL_MAX, width));
 }
 
 const KIND_HELP: Record<StepKind, string> = {

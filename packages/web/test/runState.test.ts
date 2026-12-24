@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RunEvent } from "@orch/protocol";
 import { pendingRequest } from "../src/runRequests";
-import { applyRunEvents, groupToolRuns, initialRunViewState, linkSubagents, modelsSwitchText, type StepView, type ToolCallView, type TranscriptItem } from "../src/runState";
+import { applyRunEvents, groupToolRuns, initialRunViewState, linkSubagents, modelsSwitchText, type RunViewState, type StepView, type ToolCallView, type TranscriptItem, unreportedGateMessage } from "../src/runState";
 
 let seq = 0;
 const ev = (e: Omit<RunEvent, "seq" | "runId" | "ts">): RunEvent =>
@@ -141,6 +141,107 @@ describe("applyRunEvents", () => {
       ev({ type: "intervention.request", stepId: "gate", payload: { requestId: "i2", message: "review it", sessions: [] } }),
     ]);
     expect(pendingRequest(retried, new Set())).toMatchObject({ kind: "intervention", request: { requestId: "i2" } });
+  });
+});
+
+describe("step.input", () => {
+  const started = (stepId: string, iteration?: number) => ev({ type: "step.started", stepId, payload: iteration === undefined ? {} : { iteration } });
+  const input = (stepId: string, text: string) => ev({ type: "step.input", stepId, payload: { fields: [{ name: "prompt", text }] } });
+  const texts = (step: StepView | undefined) => step?.inputs.map((i) => [i.iteration, i.fields[0]!.text]);
+  const repeat = (iteration: number) => ev({ type: "loop.repeat", stepId: "again", payload: { toStepId: "a", iteration, maxIterations: 3, stepIds: ["a", "b"] } });
+
+  test("keeps one input per loop pass; a pass that skips the step leaves the earlier one, not marked current", () => {
+    seq = 0;
+    const events = [started("a"), input("a", "a1"), started("b"), input("b", "b1"), repeat(2)];
+    const between = applyRunEvents(initialRunViewState, events);
+    expect(between.steps.a).toMatchObject({ status: "pending", inputCurrent: false });
+    expect(texts(between.steps.a)).toEqual([[1, "a1"]]);
+
+    const more = [started("a", 2), input("a", "a2"), ev({ type: "step.finished", stepId: "b", payload: { status: "skipped" } })];
+    const s = applyRunEvents(between, more);
+    expect(texts(s.steps.a)).toEqual([[1, "a1"], [2, "a2"]]);
+    expect(s.steps.a!.inputCurrent).toBe(true);
+    expect(texts(s.steps.b)).toEqual([[1, "b1"]]);
+    expect(s.steps.b).toMatchObject({ status: "skipped", inputCurrent: false });
+    // Replayed events change nothing.
+    expect(applyRunEvents(s, [...events, ...more])).toBe(s);
+  });
+
+  test("a retry drops the inputs of the steps it resets and keeps the earlier ones", () => {
+    seq = 0;
+    const failed = applyRunEvents(initialRunViewState, [started("a"), input("a", "a1"), started("b"), input("b", "old"), ev({ type: "run.status", payload: { status: "failed" } })]);
+    expect(texts(failed.steps.b)).toEqual([[1, "old"]]);
+    const retried = applyRunEvents(failed, [ev({ type: "run.status", payload: { status: "queued", resumeFromStepId: "b" } })]);
+    expect(texts(retried.steps.a)).toEqual([[1, "a1"]]);
+    expect(retried.steps.b).toMatchObject({ inputs: [], inputCurrent: false });
+    // Started, but its template failed to render: still nothing from the previous attempt.
+    expect(applyRunEvents(retried, [started("b")]).steps.b!.inputs).toEqual([]);
+    expect(texts(applyRunEvents(retried, [started("b"), input("b", "new")]).steps.b)).toEqual([[1, "new"]]);
+  });
+
+  const again = (iteration: number) => ev({ type: "loop.repeat", stepId: "again", payload: { toStepId: "a", iteration, maxIterations: 3, stepIds: ["a"] } });
+  const retryFrom = (stepId: string) => ev({ type: "run.status", payload: { status: "queued", resumeFromStepId: stepId } });
+
+  test("an asking loop keeps the input of each of its own passes until a retry", () => {
+    seq = 0;
+    // `step.started` of a loop step carries no iteration of its own: only loops around it are reported.
+    const s = applyRunEvents(initialRunViewState, [started("a"), started("again"), input("again", "m1"), again(2), started("a", 2), started("again"), input("again", "m2")]);
+    expect(texts(s.steps.again)).toEqual([[1, "m1"], [2, "m2"]]);
+    // No divider: the transcript marks only passes of loops around the step.
+    expect(s.steps.again!.items).toEqual([]);
+
+    for (const from of ["again", "a"]) {
+      const retried = applyRunEvents(s, [retryFrom(from)]);
+      expect(retried.steps.again!.inputs).toEqual([]);
+      expect(texts(applyRunEvents(retried, [started("again"), input("again", "new")]).steps.again)).toEqual([[1, "new"]]);
+    }
+  });
+
+  test("a retry inside a loop body: an earlier step keeps its input until it runs again, then only the new ones", () => {
+    seq = 0;
+    const failed = applyRunEvents(initialRunViewState, [
+      started("a"), input("a", "old1"), started("b"), input("b", "old1"), started("again"), repeat(2),
+      started("a", 2), input("a", "old2"), started("b", 2), ev({ type: "run.status", payload: { status: "failed" } }),
+    ]);
+    const retried = applyRunEvents(failed, [retryFrom("b"), started("b"), input("b", "new1"), started("again")]);
+    // Its output is still the one in use, and so is its input.
+    expect(texts(retried.steps.a)).toEqual([[1, "old1"], [2, "old2"]]);
+    expect(texts(retried.steps.b)).toEqual([[1, "new1"]]);
+
+    const repeated = applyRunEvents(retried, [repeat(2)]);
+    expect(repeated.steps.a).toMatchObject({ status: "pending", inputs: [] });
+    const rerun = applyRunEvents(repeated, [started("a", 2), input("a", "new2"), started("b", 2), input("b", "new2"), started("again"), repeat(3), started("a", 3), input("a", "new3")]);
+    expect(texts(rerun.steps.a)).toEqual([[2, "new2"], [3, "new3"]]);
+    expect(texts(rerun.steps.b)).toEqual([[1, "new1"], [2, "new2"]]);
+  });
+
+  test("a nested asking loop keeps its passes across an outer repeat", () => {
+    seq = 0;
+    const s = applyRunEvents(initialRunViewState, [
+      started("a"), started("again"), input("again", "o1 i1"), again(2),
+      started("a", 2), started("again"), input("again", "o1 i2"), started("outer"),
+      ev({ type: "loop.repeat", stepId: "outer", payload: { toStepId: "a", iteration: 2, maxIterations: 2, stepIds: ["a", "again"] } }),
+      started("a", 2), started("again", 2), input("again", "o2 i1"),
+    ]);
+    expect(texts(s.steps.again)).toEqual([[1, "o1 i1"], [2, "o1 i2"], [2, "o2 i1"]]);
+  });
+
+  test("a gate's message stands in for an unreported input only in the pass that asked", () => {
+    seq = 0;
+    const ask = (message: string) => ev({ type: "intervention.request", stepId: "again", payload: { requestId: message, message, sessions: [] } });
+    const messageOf = (s: RunViewState) => unreportedGateMessage(s.steps.again!);
+    // A run from before `step.input`: each pass shows its own message.
+    const first = applyRunEvents(initialRunViewState, [started("a"), started("again"), ask("m1")]);
+    expect(messageOf(first)).toBe("m1");
+    const second = applyRunEvents(first, [again(2), started("a", 2), started("again"), ask("m2")]);
+    expect(messageOf(second)).toBe("m2");
+    // Retried: nothing from the previous attempt, before or after the step starts again.
+    const retried = applyRunEvents(second, [ev({ type: "run.status", payload: { status: "failed" } }), retryFrom("again")]);
+    expect(retried.steps.again!.status).toBe("pending");
+    expect(messageOf(retried)).toBeUndefined();
+    expect(messageOf(applyRunEvents(retried, [started("again")]))).toBeUndefined();
+    // A reported input replaces it.
+    expect(messageOf(applyRunEvents(retried, [started("again"), input("again", "m3"), ask("m3")]))).toBeUndefined();
   });
 });
 

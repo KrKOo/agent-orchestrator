@@ -51,6 +51,15 @@ export interface GithubRef {
   url: string;
 }
 
+/** The issue or pull request a resolved GitHub input value describes; null when it is not one. */
+export function githubRefOf(kind: GithubRef["kind"], value: unknown): GithubRef | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as { repo?: unknown; number?: unknown; title?: unknown; url?: unknown };
+  if (typeof v.repo !== "string" || typeof v.number !== "number" || typeof v.title !== "string" || typeof v.url !== "string") return null;
+  // PR titles are stored wrapped as untrusted agent input; show the bare title.
+  return { kind, repo: v.repo, number: v.number, title: unwrapUntrustedText(v.title), url: v.url };
+}
+
 /**
  * Pairs the flow definition's `github_issue`/`github_pull_request` inputs with the resolved run inputs.
  * Purely derived client-side: the server stores GitHub inputs opaquely in `run.inputs`.
@@ -59,18 +68,8 @@ export function githubRefsOf(run: { definition: { inputs: { key: string; type: s
   const refs: GithubRef[] = [];
   for (const def of run.definition.inputs) {
     if (def.type !== "github_issue" && def.type !== "github_pull_request") continue;
-    const value = run.inputs[def.key];
-    if (typeof value !== "object" || value === null) continue;
-    const v = value as { repo?: unknown; number?: unknown; title?: unknown; url?: unknown };
-    if (typeof v.repo !== "string" || typeof v.number !== "number" || typeof v.title !== "string" || typeof v.url !== "string") continue;
-    refs.push({
-      kind: def.type === "github_issue" ? "issue" : "pull_request",
-      repo: v.repo,
-      number: v.number,
-      // PR titles are stored wrapped as untrusted agent input; show the bare title.
-      title: unwrapUntrustedText(v.title),
-      url: v.url,
-    });
+    const ref = githubRefOf(def.type === "github_issue" ? "issue" : "pull_request", run.inputs[def.key]);
+    if (ref) refs.push(ref);
   }
   return refs;
 }

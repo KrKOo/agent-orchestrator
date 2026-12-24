@@ -1,5 +1,5 @@
 // Runs list: status tabs + search kept in the URL query, infinite pages, and every row links to its run.
-import { isBuiltinFlowId, RUNS_PAGE_SIZE, runsCursor } from "@orch/protocol";
+import { RUNS_PAGE_SIZE, runsCursor } from "@orch/protocol";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -202,14 +202,9 @@ export function Runs() {
                       </div>
                     )}
                     <div className="cell-sub small">
-                      {/* Built-in flows (a task's manager, implement, resolve-conflicts, …) have no flow page. */}
-                      {isBuiltinFlowId(r.flowId) ? (
-                        <span className="cell-flow">{r.flowName}</span>
-                      ) : (
-                        <Link to={`/flows/${r.flowId}`} className="cell-flow">
-                          {r.flowName}
-                        </Link>
-                      )}{" "}
+                      <Link to={`/flows/${r.flowId}`} className="cell-flow">
+                        {r.flowName}
+                      </Link>{" "}
                       <span className="muted">v{r.flowVersion}</span>
                       {r.taskId && (
                         <Link to={`/tasks/${r.taskId}`} className="cell-task" title="Part of a task — its manager started this run">

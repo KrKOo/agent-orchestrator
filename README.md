@@ -64,6 +64,11 @@ Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev`
   while a reply is generated. Without a timeout the run waits until answered or cancelled.
 - **Every step takes `timeoutSec`; `0` disables the timeout** — the step runs until it finishes or the run is
   cancelled (for intervention steps this is the same as leaving the field empty). The default is 1800 (30 min).
+- **What a run was given**: the run view lists the run's parameters in a bar under its header, and each step opens with
+  an *Input* section: its prompt, command, condition, message or sources, plus its settings. *As sent* is the text the
+  step received, reported by the runner with templates resolved, for every loop pass (cut after 50,000 characters, which
+  the page says); *Template* is the flow's text and lists the inputs and steps it reads. Steps that have not started,
+  and runs from before this was recorded, show only the template, labelled as such.
 - **Run names** identify runs on the Runs page. Give one in the Run dialog (`name` on
   `POST /api/flows/<id>/runs`, ≤120 chars), or check **Generate the name with an agent** (`autoName`) and the
   runner that picks up the run asks the flow's model to name it from the flow and its inputs before step 1 —
@@ -148,7 +153,7 @@ See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOM
 
 **Upgrading.** Upgrade the server and **all** runners together whenever `WIRE_PROTOCOL`
 (`packages/protocol/src/wire.ts`, which lists what each version changed) differs between the old and the new version, as
-for the change to 15 (`update_flow`). The server drops the `hello` of an older or newer runner and logs
+for the change to 16 (`step.input` events). The server drops the `hello` of an older or newer runner and logs
 `[runner <id>] dropped invalid hello message`. The runner logs no error and stays connected, but shows as offline on the
 Runners page (with a current "last seen") and gets no jobs, so runs only it can take stay queued. Runs it already held
 are not failed as `runner_lost` while it stays connected. The order does not matter: the runner sends `hello` again on
@@ -314,8 +319,9 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
   flows and the flows the manager creates), `maxParallelRuns` (default 3).
 
 **Flows.** The manager prefers a fitting flow of yours, then a built-in one, then one it already created for the task, and
-creates a new one only when none fits. Two built-in flows work on every task repository, need no setup and are not
-listed on the Flows page:
+creates a new one only when none fits. Two built-in flows work on every task repository and need no setup. The Flows page
+lists them below your own flows, with the other built-in ones (resolve-conflicts and the manager itself), and shows their
+complete steps and prompts read-only; only tasks run them:
 
 - `builtin:implement`: implement → review → triage → fix, repeated until the triage approves, then commit, push and pull
   request. After `max_rounds` rounds (default 5) without approval the run fails and opens no pull request; a retry from

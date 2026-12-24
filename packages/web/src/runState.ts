@@ -1,5 +1,5 @@
 // Pure reducer turning a run's event log into the view model rendered by RunView.
-import { TERMINAL_STATUSES, type Finding, type HarnessModels, type InterventionChoice, type InterventionSession, type PushedHead, type RunEvent, type RunStatus, type StepStatus, type SubagentBlock, type WorkspaceInfo } from "@orch/protocol";
+import { TERMINAL_STATUSES, type Finding, type HarnessModels, type InterventionChoice, type InterventionSession, type PushedHead, type RunEvent, type RunStatus, type StepInputField, type StepStatus, type SubagentBlock, type WorkspaceInfo } from "@orch/protocol";
 
 export interface ToolCallView {
   toolCallId: string;
@@ -48,8 +48,28 @@ export interface SubagentView extends TranscriptSource {
   openTaskCalls: string[];
 }
 
+/** What a step was given in one pass, as the runner reported it (`step.input`). */
+export interface StepInputView {
+  /** Pass number, as in the transcript's iteration dividers; 1 when no enclosing loop had repeated. */
+  iteration: number;
+  /** Attempt of the run (`RunViewState.attempt`) that reported it. */
+  attempt: number;
+  fields: StepInputField[];
+}
+
 export interface StepView extends TranscriptSource {
   status: StepStatus;
+  /**
+   * Reported inputs, one per pass that ran the step, oldest first, all of one attempt: the latest that ran the step.
+   * A step before a retry's cursor keeps those of the earlier attempt, like its output, until it runs again.
+   */
+  inputs: StepInputView[];
+  /** Pass the step last started in. */
+  iteration: number;
+  /** Whether the last entry of `inputs` belongs to the pass `status` is about (not to an earlier one). */
+  inputCurrent: boolean;
+  /** Message of this pass's gate request: all a run from before `step.input` has of the text a gate showed. */
+  gateMessage?: string;
   output?: string;
   structured?: unknown;
   error?: string;
@@ -100,6 +120,8 @@ export interface LogLine {
 
 export interface RunViewState {
   lastSeq: number;
+  /** 1, plus one per retry. */
+  attempt: number;
   status?: RunStatus;
   /** Run name from the first `run.name` event (agent-generated naming); later ones are ignored, like the server. */
   name?: string;
@@ -122,6 +144,7 @@ export interface RunViewState {
 
 export const initialRunViewState: RunViewState = {
   lastSeq: 0,
+  attempt: 1,
   steps: {},
   stepOrder: [],
   findings: [],
@@ -134,7 +157,7 @@ export const initialRunViewState: RunViewState = {
 
 const NO_STEP = "";
 
-const emptyStep: StepView = { status: "pending", items: [], toolCalls: {}, subagents: [] };
+export const emptyStep: StepView = { status: "pending", items: [], toolCalls: {}, subagents: [], inputs: [], iteration: 1, inputCurrent: false };
 
 /** Text of an ACP `ContentBlock` (non-text blocks render as a short placeholder). */
 export function contentText(block: unknown): string {
@@ -429,9 +452,21 @@ function withStep(state: RunViewState, stepId: string | undefined, fn: (s: StepV
   };
 }
 
-/** Drops the attempt-scoped result of a step; its transcript stays (a retry appends to it). */
-function resetAttempt(st: StepView, status: StepStatus): StepView {
-  return { ...st, status, output: undefined, structured: undefined, error: undefined };
+/**
+ * Drops the pass-scoped result of a step; its transcript and the inputs of earlier passes of `attempt` stay. Those of
+ * an earlier attempt go: the loop counters restart with a retry, so they would read as passes of this one.
+ */
+function resetPass(st: StepView, status: StepStatus, attempt: number): StepView {
+  const inputs = st.inputs.filter((i) => i.attempt === attempt);
+  return { ...st, status, inputs, output: undefined, structured: undefined, error: undefined, inputCurrent: false, gateMessage: undefined };
+}
+
+/**
+ * The message a gate showed, for a step whose input was not reported (a run from before `step.input`). Undefined once
+ * a retry or a loop repeat reset the step: that message belongs to an earlier pass.
+ */
+export function unreportedGateMessage(step: StepView): string | undefined {
+  return step.inputs.length === 0 ? step.gateMessage || undefined : undefined;
 }
 
 /**
@@ -455,7 +490,8 @@ function resetFrom(state: RunViewState, fromStepId: string): RunViewState {
   const idx = state.stepOrder.indexOf(fromStepId);
   if (idx < 0) return state;
   const steps = { ...state.steps };
-  for (const id of state.stepOrder.slice(idx)) steps[id] = resetAttempt(steps[id]!, "pending");
+  // `state.attempt` is the new attempt already, so the inputs go too: templates are resolved again.
+  for (const id of state.stepOrder.slice(idx)) steps[id] = resetPass(steps[id]!, "pending", state.attempt);
   return { ...state, steps };
 }
 
@@ -487,20 +523,31 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
       const loops = from === undefined ? s.loops : resetLoopsFrom(s, from);
       const base = terminal ? settleRequests(s) : s;
       return {
-        ...(from === undefined ? base : resetFrom(base, from)),
+        ...(from === undefined ? base : resetFrom({ ...base, attempt: base.attempt + 1 }, from)),
         loops,
         status: ev.payload.status,
         error,
         workspace: ev.payload.workspace ?? s.workspace,
       };
     }
-    case "step.started":
-      return withStep({ ...s, currentStepId: ev.stepId }, ev.stepId, (st) =>
+    case "step.started": {
+      // The event only counts loops around the step. A loop step's own passes are counted by its `loop.repeat`s,
+      // which a retry and an outer repeat clear.
+      const own = ev.stepId === undefined ? undefined : s.loops[ev.stepId]?.iteration;
+      const iteration = own ?? ev.payload.iteration;
+      return withStep({ ...s, currentStepId: ev.stepId }, ev.stepId, (st) => ({
+        ...resetPass(st, "running", s.attempt),
+        iteration: iteration ?? 1,
         // Iteration ≥2: the step re-runs inside a loop body; the divider marks each pass in its transcript.
-        ev.payload.iteration === undefined
-          ? resetAttempt(st, "running")
-          : { ...resetAttempt(st, "running"), items: [...st.items, { kind: "iteration", n: ev.payload.iteration }] },
-      );
+        items: ev.payload.iteration === undefined ? st.items : [...st.items, { kind: "iteration", n: ev.payload.iteration }],
+      }));
+    }
+    case "step.input":
+      return withStep(s, ev.stepId, (st) => ({
+        ...st,
+        inputs: [...(st.inputCurrent ? st.inputs.slice(0, -1) : st.inputs), { iteration: st.iteration, attempt: s.attempt, fields: ev.payload.fields }],
+        inputCurrent: true,
+      }));
     case "run.name":
       return { ...s, name: s.name ?? ev.payload.name };
     case "run.models":
@@ -522,7 +569,7 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
       const loops = { ...s.loops };
       for (const id of ev.payload.stepIds) {
         const st = steps[id];
-        if (st) steps[id] = resetAttempt(st, "pending");
+        if (st) steps[id] = resetPass(st, "pending", s.attempt);
         delete loops[id];
       }
       loops[loopStepId] = { iteration: ev.payload.iteration, maxIterations: ev.payload.maxIterations };
@@ -552,7 +599,7 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
       };
     case "intervention.request":
       return {
-        ...s,
+        ...(ev.stepId === undefined ? s : withStep(s, ev.stepId, (st) => ({ ...st, gateMessage: ev.payload.message }))),
         interventions: [...s.interventions, { ...ev.payload, stepId: ev.stepId, resolved: false }],
       };
     case "intervention.resolved":

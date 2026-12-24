@@ -37,6 +37,8 @@ import {
   hasBranchOverrides,
   renderTemplate,
   resolveRef,
+  stepInputField,
+  type StepInputName,
   TemplateError,
   unwrapUntrustedText,
   type StructuredOutput,
@@ -604,6 +606,12 @@ export async function runJob(
     if (kept) emit({ type: "acp.update", payload: { update: kept } }, stepId);
   };
 
+  /** Reports what step `stepId` was given in this pass; texts that are undefined are left out. */
+  const emitInput = (stepId: string, texts: Partial<Record<StepInputName, string>>) => {
+    const fields = Object.entries(texts).flatMap(([name, text]) => (text === undefined ? [] : [stepInputField(name as StepInputName, text)]));
+    if (fields.length) emit({ type: "step.input", payload: { fields } }, stepId);
+  };
+
   const reason = await rejectReason(run, deps);
   if (reason) {
     deps.send({ t: "job.rejected", runId, reason });
@@ -927,8 +935,12 @@ export async function runJob(
     const freshContext = !sessionPrompted || step.freshSession;
     // Each session's first prompt carries the untrusted-data preamble (covers the first agent step).
     const text = run.trust === "untrusted" && freshContext ? `${UNTRUSTED_PREAMBLE}\n\n${agentPrompt(step)}` : agentPrompt(step);
+    // Only arguments that are in `text`: a command without `$ARGUMENTS` drops them.
+    const usesArgs = step.kind === "skill" || (step.kind === "command" && deps.library.getCommand(step.command).body.includes("$ARGUMENTS"));
+    const args = usesArgs && step.args ? renderTemplate(step.args, ctx) : undefined;
     if (step.freshSession && sessionPrompted) await harness!.newSession();
     sessionPrompted = true;
+    emitInput(step.id, { prompt: text, args });
     const outcome = await agentTurn(text, step.id, step.id, abort, step.structured);
     sessions.set(AGENT_SESSION, { label: `Agent session (last step: ${step.name})`, output: outcome.output ?? "", timeoutSec: step.timeoutSec });
     return outcome;
@@ -950,6 +962,7 @@ export async function runJob(
   ): Promise<StepOutcome & { repeat?: true }> => {
     const template = step.kind === "intervention" ? step.message : step.stop.when === "ask" ? step.stop.message : undefined;
     const message = template ? renderTemplate(template, ctx) : "";
+    if (template) emitInput(step.id, { message });
     const choices = step.kind === "intervention" ? step.choices : undefined;
     // Preselect the session that produced the previous step's result.
     const previousSession = previous && isAgentStep(previous) ? AGENT_SESSION : previous?.kind === "slash" ? `slash:${previous.id}` : undefined;
@@ -1100,6 +1113,7 @@ export async function runJob(
    */
   const runShellStep = async (step: Extract<Step, { kind: "shell" }>, abort: AbortSignal): Promise<StepOutcome> => {
     const script = renderShellCommand(step.command, ctx);
+    emitInput(step.id, { command: script });
     const proc = sandbox!.exec(["bash", "-c", script], workspace!.hostPath);
     // Nothing is written to stdin; closing it so commands reading stdin see EOF instead of hanging.
     void proc.stdin.close();
@@ -1134,6 +1148,7 @@ export async function runJob(
 
   const runSlashStep = async (step: Extract<Step, { kind: "slash" }>, abort: AbortSignal): Promise<StepOutcome> => {
     const prompt = step.args && step.args.trim() ? `/${step.command} ${renderTemplate(step.args, ctx).trim()}` : `/${step.command}`;
+    emitInput(step.id, { prompt });
     const { sessionId, ...outcome } = await slashRun(prompt, step.id, abort);
     if (sessionId !== undefined) {
       sessions.set(`slash:${step.id}`, { label: `/${step.command} (${step.name})`, output: outcome.output ?? "", timeoutSec: step.timeoutSec, resume: sessionId });
@@ -1168,6 +1183,7 @@ export async function runJob(
 
   const runCommentStep = async (step: Extract<Step, { kind: "github_comment" }>, abort: AbortSignal): Promise<StepOutcome> => {
     const body = resolveFromRef(step.bodyFrom, ctx);
+    emitInput(step.id, { body });
     if (!body.trim()) throw new Error(`Comment body from step ${step.bodyFrom} is empty`);
     const params: CreateCommentParams = { runId, stepId: step.id, body };
     const comment = await rejectWhenAborted(deps.rpc<CreateCommentResult>("github.createComment", params), abort);
@@ -1251,6 +1267,7 @@ export async function runJob(
     const ws = workspace!;
     if (step.kind === "git_commit") {
       const message = plainText(resolveFromRef(step.messageFrom, ctx));
+      emitInput(step.id, { message });
       if (!message) throw new Error(`Commit message from step ${step.messageFrom} is empty`);
       if (ws.commitInSandbox) {
         const identity = await commitIdentity(deps.config.git);
@@ -1282,6 +1299,7 @@ export async function runJob(
       // overwrite remote work this run has not seen (lease against the push target as this run found it, kept
       // host-only in the run dir, or an empty expected value when it recorded none = the branch must not exist).
       const target = run.overrides?.pushBranch ?? ws.branch;
+      emitInput(step.id, { branch: target });
       if (ws.pushInSandbox) {
         // The run repo's git dir is sandbox-writable: export a bundle from inside, then let host git read only
         // that bundle in a host-owned quarantine repo. A normal run-branch push leases against the commit this
@@ -1325,14 +1343,17 @@ export async function runJob(
     }
     if (!pushed) throw new Error(`${step.kind} requires an earlier git_push`);
     const title = firstLine(plainText(resolveFromRef(step.titleFrom, ctx)));
+    const body = resolveFromRef(step.bodyFrom, ctx);
+    const base = run.overrides?.prBase ?? step.base;
+    emitInput(step.id, { title, body, base });
     if (!title) throw new Error(`PR title from step ${step.titleFrom} is empty`);
     const params: CreatePullRequestParams = {
       runId,
       repo,
       head: run.overrides?.pushBranch ?? ws.branch,
-      base: run.overrides?.prBase ?? step.base ?? null,
+      base: base ?? null,
       title,
-      body: resolveFromRef(step.bodyFrom, ctx),
+      body,
       draft: step.draft,
     };
     const method = step.kind === "gitea_pr" ? "gitea.createPullRequest" : "github.createPullRequest";
@@ -1380,6 +1401,7 @@ export async function runJob(
     } catch (err) {
       if (!(err instanceof TemplateError)) throw err;
     }
+    emitInput(step.id, { value: actual === undefined ? "" : renderStructuredValue(actual) });
     const branch = conditionHolds(step.op, actual, step.value) ? "then" : "else";
     const test = `${step.ref} ${step.op}${step.value !== undefined ? ` ${JSON.stringify(step.value)}` : ""}`;
     const result = branch === "then" ? "true → then branch" : step.elseEnd !== undefined ? "false → else branch" : "false → then branch skipped";
@@ -1701,6 +1723,7 @@ export async function runJob(
         currentStepId = managerStep.id;
         // JobManager.deliverInbox feeds the same inbox: items delivered before the loop starts are
         // buffered and drained into the first turn. Direct `runJob` calls start with an empty one.
+        let firstTurn = true;
         const outcome = await runManagerLoop(
           renderTemplate(managerStep.prompt, ctx),
           run.manager.context.brief,
@@ -1709,6 +1732,9 @@ export async function runJob(
             emit: (body) => emit(body as EventBody, managerStep.id),
             // A failed turn (agent error, not a cancel) fails the run: the server keeps its items unconsumed.
             turn: async (text) => {
+              // Only the first turn is the step's input: later ones carry new inbox items, which the task's chat shows.
+              if (firstTurn) emitInput(managerStep.id, { prompt: text });
+              firstTurn = false;
               const o = await agentTurn(text, managerStep.id, managerStep.id, signal);
               if (o.status === "failed") throw new Error(o.error ?? "Manager turn failed");
               return { text: o.output ?? "", cancelled: o.status === "cancelled" };

@@ -1,4 +1,4 @@
-import { type HarnessModels, isAgentStep, isBuiltinFlowId, loopRanges, type PushedHead, RETRYABLE_STATUSES, type RunStatus, shellQuote, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
+import { type HarnessModels, isAgentStep, loopRanges, type PushedHead, RETRYABLE_STATUSES, type RunStatus, shellQuote, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis, ListOrdered, PanelRight, RotateCcw, UserRound, X } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
@@ -9,12 +9,15 @@ import { chatSession, InterventionComposer, InterventionStart } from "../compone
 import { KindIcon, StatusIcon } from "../components/icons";
 import { HarnessModelPickers } from "../components/ModelPickers";
 import { PermissionPanel } from "../components/PermissionPanel";
+import { RunParameters } from "../components/RunParameters";
+import { StepInput } from "../components/StepInput";
 import { KIND_LABEL } from "../components/StepPanel";
 import { SubagentTranscript } from "../components/Subagents";
 import { StepResult, Transcript } from "../components/Transcript";
 import { useToast } from "../components/Toast";
 import { branchUrl, isGitea, pullNumber, pullUrl, repoUrl, workspaceLabel } from "../gitHost";
-import { applyRunEvents, initialRunViewState, type LogLine, type StepView, type SubagentView } from "../runState";
+import { runParameters } from "../runParameters";
+import { applyRunEvents, emptyStep, initialRunViewState, type LogLine, type SubagentView, unreportedGateMessage } from "../runState";
 import { pendingRequest } from "../runRequests";
 import {
   Collapsible,
@@ -39,7 +42,6 @@ import {
 } from "../ui";
 import { useRunEventStream } from "../ws";
 
-const EMPTY_STEP: StepView = { status: "pending", items: [], toolCalls: {}, subagents: [] };
 /** The sandbox log shows only its newest chunks up to this much text until "Show all". */
 const LOG_TAIL_CHARS = 200_000;
 
@@ -129,13 +131,14 @@ function RunViewInner({ runId }: { runId: string }) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
+  const inputHeadingRef = useRef<HTMLHeadingElement>(null);
   /** Transcript items the user missed since scrolling up; "Jump to latest" consumes the count. */
   const [missedCount, setMissedCount] = useState(0);
 
   const run = detail.data?.run;
   const steps = run?.definition.steps ?? [];
   const selectedId = selected ?? state.currentStepId ?? steps[0]?.id ?? null;
-  const step = (selectedId !== null && state.steps[selectedId]) || EMPTY_STEP;
+  const step = (selectedId !== null && state.steps[selectedId]) || emptyStep;
   const stepNameOf = (stepId: string | undefined) => steps.find((s) => s.id === stepId)?.name;
   /** Selecting a step (from the list or the "Waiting for you" banner) closes the steps drawer, revealing the pane. */
   const selectStep = (stepId: string) => {
@@ -271,6 +274,7 @@ function RunViewInner({ runId }: { runId: string }) {
   const stepStatus = (stepId: string) => state.steps[stepId]?.status ?? stepRows.get(stepId)?.status ?? "pending";
   /** "Run from here" needs every earlier step's output, so it's offered up to the first unfinished step. */
   const firstUnfinished = steps.findIndex((s) => !["succeeded", "skipped"].includes(stepStatus(s.id)));
+  const parameters = runParameters(run.definition, run.inputs);
   // Live stream first; a run that finished before this page opened has no events, so fall back to REST.
   const findings = state.lastSeq > 0 ? state.findings : detailData.findings;
   /** Chat of the selected intervention step while it runs; the latest request carries its sessions. */
@@ -287,6 +291,7 @@ function RunViewInner({ runId }: { runId: string }) {
   const gateSession = gateRequest && chatSession(gateRequest, pickedSession?.stepId === selectedId ? pickedSession.id : undefined);
   /** First request of the selected intervention step: results as they were when the run paused (kept after it finishes). */
   const gateStart = selectedId !== null ? state.interventions.find((i) => i.stepId === selectedId) : undefined;
+  const gateMessage = unreportedGateMessage(step);
   const startSession = gateStart && chatSession(gateStart, gateSession?.id);
   const logs = state.logs.filter((l) => (l.stepId ?? null) === selectedId || l.stepId === undefined);
   const runLevel = state.steps[""];
@@ -315,6 +320,19 @@ function RunViewInner({ runId }: { runId: string }) {
       .map(([end]) => state.loops[steps[end]!.id])
       .find((c) => c !== undefined);
 
+  /** Re-reads whether the pane is at its end; a height change that fires no scroll event leaves the flag stale. */
+  const syncFollowing = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (atBottom.current) setMissedCount(0);
+  };
+  /** The input sits above the transcript, out of sight while following it. */
+  const showInput = () => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    inputHeadingRef.current?.focus({ preventScroll: true });
+    syncFollowing();
+  };
   const jumpToLatest = () => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -381,8 +399,7 @@ function RunViewInner({ runId }: { runId: string }) {
         <div className="run-header-row">
           <StatusChip status={runStatus} />
           <h2 className="run-title">
-            {/* Built-in flows (a task's manager, implement, resolve-conflicts, …) have no flow page; the task banner links the task. */}
-            {isBuiltinFlowId(run.flowId) ? run.flowName : <Link to={`/flows/${run.flowId}`}>{run.flowName}</Link>}
+            <Link to={`/flows/${run.flowId}`}>{run.flowName}</Link>
           </h2>
           {(() => {
             // The REST row is authoritative (manual names, first-write-wins); live events only fill a gap.
@@ -469,8 +486,10 @@ function RunViewInner({ runId }: { runId: string }) {
               PR <PrLink github={run.github} />
             </span>
           )}
+          {parameters.length === 0 && <span>No parameters</span>}
         </div>
       </header>
+      <RunParameters params={parameters} />
       {showError && (
         <div className="error-callout" role="alert">
           <span className="error-callout-text pre-wrap">{error}</span>
@@ -626,13 +645,51 @@ function RunViewInner({ runId }: { runId: string }) {
             <div
               className="run-main"
               ref={scrollRef}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                const near = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-                if (near && missedCount > 0) setMissedCount(0);
-                atBottom.current = near;
-              }}
+              onScroll={syncFollowing}
             >
+              {!focused && selectedDef && (
+                <div className="step-header">
+                  <KindIcon kind={selectedDef.kind} size={18} label={KIND_LABEL[selectedDef.kind]} />
+                  <h3>{selectedDef.name}</h3>
+                  <span className="step-id">{selectedDef.id}</span>
+                  <span className="muted small step-header-kind">{KIND_LABEL[selectedDef.kind]}</span>
+                  <span className="grow" />
+                  <button type="button" className="btn small" title="Go to what this step was given" onClick={showInput}>
+                    Input
+                  </button>
+                  {(() => {
+                    // The loop step shows its own counter; body steps their enclosing loop's.
+                    const idx = steps.indexOf(selectedDef);
+                    const loop = selectedDef.kind === "loop" ? state.loops[selectedDef.id] : idx >= 0 ? loopOfStep(idx) : undefined;
+                    return loop ? (
+                      <span className="tag loop-iter" title="Current pass of the enclosing loop">
+                        {loop.iteration}/{loop.maxIterations}
+                      </span>
+                    ) : null;
+                  })()}
+                  {selectedRow?.startedAt && <span className="muted small">{formatDuration(selectedRow.startedAt, selectedRow.finishedAt)}</span>}
+                  <StatusIcon status={state.steps[selectedDef.id]?.status ?? selectedRow?.status ?? "pending"} size={14} />
+                </div>
+              )}
+              {/* Hidden, not unmounted, behind a subagent's transcript: what is expanded in it must survive, or the
+                  scroll position restored on the way back would be off. */}
+              {selectedDef && (
+                <div hidden={focused !== undefined}>
+                  <StepInput
+                    key={selectedDef.id}
+                    step={selectedDef}
+                    view={step}
+                    attempt={state.attempt}
+                    loaded={state.lastSeq > 0}
+                    status={stepStatus(selectedDef.id)}
+                    definition={run.definition}
+                    inputs={run.inputs}
+                    manager={run.role === "manager"}
+                    headingRef={inputHeadingRef}
+                    onResize={syncFollowing}
+                  />
+                </div>
+              )}
               {focused ? (
                 <SubagentTranscript
                   step={step}
@@ -643,33 +700,13 @@ function RunViewInner({ runId }: { runId: string }) {
                 />
               ) : (
                 <>
-                  {selectedDef && (
-                    <div className="step-header">
-                      <KindIcon kind={selectedDef.kind} size={18} label={KIND_LABEL[selectedDef.kind]} />
-                      <h3>{selectedDef.name}</h3>
-                      <span className="step-id">{selectedDef.id}</span>
-                      <span className="muted small">{KIND_LABEL[selectedDef.kind]}</span>
-                      <span className="grow" />
-                      {(() => {
-                        // The loop step shows its own counter; body steps their enclosing loop's.
-                        const idx = steps.indexOf(selectedDef);
-                        const loop = selectedDef.kind === "loop" ? state.loops[selectedDef.id] : idx >= 0 ? loopOfStep(idx) : undefined;
-                        return loop ? (
-                          <span className="tag loop-iter" title="Current pass of the enclosing loop">
-                            {loop.iteration}/{loop.maxIterations}
-                          </span>
-                        ) : null;
-                      })()}
-                      {selectedRow?.startedAt && <span className="muted small">{formatDuration(selectedRow.startedAt, selectedRow.finishedAt)}</span>}
-                      <StatusIcon status={state.steps[selectedDef.id]?.status ?? selectedRow?.status ?? "pending"} size={14} />
-                    </div>
-                  )}
                   {step.items.length === 0 && step.subagents.length === 0 && step.output === undefined && !step.error && !gateRequest && (
                     <p className="muted">
                       {step.status === "pending" ? "Step has not started." : step.status === "skipped" ? "Skipped: the run bypassed this step." : "Waiting for output…"}
                     </p>
                   )}
-                  {gateStart?.message && <p className="intervention-note pre-wrap">{gateStart.message}</p>}
+                  {/* The input section has the message; runs from before inputs were reported only have it in the request. */}
+                  {gateMessage !== undefined && <p className="intervention-note pre-wrap">{gateMessage}</p>}
                   {startSession && <InterventionStart session={startSession} />}
                   <Transcript step={step} onOpenAgent={openAgent} />
                   {selectedDef && (
@@ -846,10 +883,6 @@ function RunDetails({
           ) : (
             <span className="muted">preparing…</span>
           )}
-        </div>
-        <div className="detail-row">
-          <span className="detail-label">Inputs</span>
-          {Object.keys(run.inputs).length > 0 ? <pre>{JSON.stringify(run.inputs, null, 2)}</pre> : <span className="muted">none</span>}
         </div>
         <div className="detail-row">
           <span className="detail-label">Refs</span>
