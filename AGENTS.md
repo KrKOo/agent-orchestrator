@@ -110,7 +110,7 @@ bun run db:generate                # after editing packages/server/src/db/schema
 cd packages/web && bun run build   # web dist served by server at runtime
 ```
 
-There is no lint or format tooling (no biome/eslint/prettier). Typecheck and tests are the only gates.
+There is no lint or format tooling (no biome/eslint/prettier). CI (`.github/workflows/ci.yml`) gates on typecheck, tests, the web build, `shellcheck` of `*.sh` and `helm lint` of the chart.
 
 ## Code Conventions & Common Patterns
 

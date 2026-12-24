@@ -125,6 +125,23 @@ inherit it). After updating a runner to this version, rebuild the images with `b
 `orch/sandbox-omp` builds have no `/home/agent` and fail at sandbox start, with the entrypoint's error in the run.
 Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/agent`.
 
+## CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request, on pushes to `main` and on manual
+dispatch: typecheck, `bun test` (with `helm`, so the chart tests run), the web build, `shellcheck` and `helm lint`.
+
+On `main`, once those pass, it builds the four images for `linux/amd64` with `scripts/build-images.ts` and pushes them to
+`ghcr.io/<owner>/<repository>/<image>` (owner and repository lowercased; images `sandbox-omp`, `egress`, `runner`,
+`server`), tagged with the full commit sha. `latest` moves only if that commit is still the tip of `main` when the image
+is pushed: an older run that finishes or is re-run after `main` has moved leaves `latest` to the newer run (if that one
+fails, `latest` stays behind, possibly on different commits per image). Compose files, Helm values and runner configs
+still default to the locally built `orch/*` names.
+
+Every run on `main` completes its own checks and images, also while others are running; only superseded pull request
+runs are cancelled. GitHub documents that a package first published by a workflow takes the repository's visibility;
+check each of the four packages in its settings after the first run. Pulling a private one needs `docker login ghcr.io`
+with read access, or make it public there.
+
 ## Public control plane (M2)
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
