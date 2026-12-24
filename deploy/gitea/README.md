@@ -138,7 +138,8 @@ write it to disk.
   repository it is handed out for, but a runner host that holds it could use it for the others: run only trusted runners
   and keep the bot's team narrow.
 - Never put the token in flow inputs, templates, prompts, sandbox env, `sandbox.network.allow` or a remote URL.
-- Upgrade the server and all runners together to the version that brings Gitea support: the wire protocol changed.
+- Coming from a version without Gitea support, upgrade the server and all runners together, as for every wire protocol
+  change: see "Upgrading" in the [main README](../../README.md#public-control-plane-m2).
 
 Revoke a token by deleting it under orch-bot's Settings → Applications (as admin: Site Administration → User
 Accounts → orch-bot), or rotate it by generating a new one first.

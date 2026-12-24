@@ -260,8 +260,8 @@ Set `config.git` (`authorName`, `authorEmail`) for flows that commit: the runner
 ## Upgrading
 
 - Upgrade the server before the Kubernetes runners: an older server drops a hello that advertises `kubernetes`.
-- The version with Gitea workspaces changes the wire protocol: upgrade the server and **all** runners, bare-host ones
-  included, together.
+- When the wire protocol changes, upgrade the server and **all** runners, bare-host ones included, together: see
+  "Upgrading" in the [main README](../../../README.md#public-control-plane-m2).
 - A runner StatefulSet replaces its pod by deleting it first. Its live runs end; on start the new pod deletes the
   runner's leftover sandbox objects.
 - The server Deployment uses `Recreate`: expect a short outage per upgrade.

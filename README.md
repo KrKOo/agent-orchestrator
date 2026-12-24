@@ -129,6 +129,14 @@ Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/ag
 
 See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOMAIN`), `orch.server.example.json`, `orch-runner.service`, and `runner*.example.json`. Runners connect outbound over `wss://<domain>/runner/ws`. Create owner-bound tokens with `runner-token create --name <n> --owner <login>` or from the Runners page.
 
+**Upgrading.** Upgrade the server and **all** runners together whenever `WIRE_PROTOCOL`
+(`packages/protocol/src/wire.ts`, which lists what each version changed) differs between the old and the new version, as
+for the change to 15 (`update_flow`). The server drops the `hello` of an older or newer runner and logs
+`[runner <id>] dropped invalid hello message`. The runner logs no error and stays connected, but shows as offline on the
+Runners page (with a current "last seen") and gets no jobs, so runs only it can take stay queued. Runs it already held
+are not failed as `runner_lost` while it stays connected. The order does not matter: the runner sends `hello` again on
+every reconnect. Restarting a runner ends its live runs.
+
 A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (`gitea.*` in the Helm chart `deploy/helm/agent-orchestrator/`, off by default): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
 **Gitea repositories.** To run flows on them, add the instance to the server config, with the token in the config or in
@@ -308,8 +316,9 @@ The manager's tools (`repo` arguments take a `host` when the name alone is ambig
 
 | Tool | What it does |
 |---|---|
-| `list_flows`, `get_flow`, `validate_flow`, `create_flow` | Read the flows in the task's scope; check a definition and save a new flow for the task |
-| `start_run`, `list_runs`, `get_run`, `cancel_run`, `retry_run` | Start and follow child runs of the task |
+| `list_flows`, `get_flow` | Read the flows in the task's scope and the built-in ones (`get_flow` takes their ids too); `list_flows` also returns the available `models` |
+| `validate_flow`, `create_flow`, `update_flow` | Check a definition; save a new flow for the task or replace one the task created |
+| `start_run`, `list_runs`, `get_run`, `cancel_run`, `retry_run` | Start and follow child runs of the task; `start_run` takes `repo`/`host` for built-in flows only, `get_run` returns submitted results in `structured` |
 | `respond_intervention`, `respond_permission` | Answer the requests of runs the manager handles |
 | `create_scratch_repo` | Create the task's scratch repository (needs Gitea) |
 | `import_repo` | Add a private copy of a public GitHub repository to the task (needs Gitea); returns at once, a chat event reports the end |
