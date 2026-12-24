@@ -2,7 +2,7 @@
 # See README.md for the install order (server first, then runner tokens, then runners).
 
 images:
-  # Prefixed to every repository below and to the egress image, e.g. "registry.example.com/".
+  # Prefixed to every repository below, e.g. "registry.example.com/".
   registry: ""
   # Image pull secret names for the chart's pods; also passed to every sandbox and egress pod.
   pullSecrets: []
@@ -10,6 +10,9 @@ images:
   runner: { repository: orch/runner, tag: latest, pullPolicy: IfNotPresent }
   # Squid egress proxy started per run by the runner (sandbox.kubernetes.egressImage).
   egress: { repository: orch/egress, tag: latest }
+  # Sandbox of every run whose flow keeps the default `sandbox.image` (orch/sandbox-omp:latest), task managers and
+  # built-in flows included (sandbox.kubernetes.sandboxImage). Flows naming another image pull that one as written.
+  sandbox: { repository: orch/sandbox-omp, tag: latest }
 
 # uid/gid of the server and runner containers (and so of every sandbox, which runs as the runner's uid/gid).
 # Must match the numeric USER of deploy/runner.Dockerfile and the `bun` user of deploy/server.Dockerfile.

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { z } from "zod";
 import { EGRESS_IMAGE } from "./sandbox/docker";
 
@@ -24,6 +25,8 @@ export interface KubernetesSandboxConfig {
   runtimeClassName?: string;
   imagePullSecrets: string[];
   egressImage: string;
+  /** Pulled for runs whose flow keeps `DEFAULT_SANDBOX_IMAGE`, a name the cluster usually cannot pull. */
+  sandboxImage: string;
   nodeSelector: Record<string, string>;
   tolerations: Toleration[];
   /**
@@ -83,6 +86,7 @@ const RawKubernetes = z.object({
   runtimeClassName: z.string().min(1).optional(),
   imagePullSecrets: z.array(z.string().min(1)).default([]),
   egressImage: z.string().min(1).default(EGRESS_IMAGE),
+  sandboxImage: z.string().min(1).default(DEFAULT_SANDBOX_IMAGE),
   nodeSelector: z.record(z.string(), z.string()).default({}),
   tolerations: z.array(RawToleration).default([]),
   // Empty would select every pod in the namespace (other runners' MCP and gateway ports included).
@@ -179,6 +183,7 @@ export function resolveKubernetesConfig(raw: RawKubernetesConfig, { env, readNam
     ...(raw.runtimeClassName ? { runtimeClassName: raw.runtimeClassName } : {}),
     imagePullSecrets: raw.imagePullSecrets,
     egressImage: raw.egressImage,
+    sandboxImage: raw.sandboxImage,
     nodeSelector: raw.nodeSelector,
     tolerations: raw.tolerations,
     ...(raw.runnerPodLabels ? { runnerPodLabels: raw.runnerPodLabels } : {}),

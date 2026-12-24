@@ -3,6 +3,7 @@ import {
   choiceGateOf,
   conditionBranches,
   type ConditionStep,
+  DEFAULT_SANDBOX_IMAGE,
   type FlowDefinition,
   type FlowRow,
   isAgentStep,
@@ -49,7 +50,7 @@ const NEW_FLOW: FlowDefinition = {
   workspace: DEFAULT_LOCAL_WORKSPACE,
   sandbox: {
     provider: "docker",
-    image: "orch/sandbox-omp:latest",
+    image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
     cpus: 2,
     memoryMb: 4096,

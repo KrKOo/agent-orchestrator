@@ -85,6 +85,7 @@ stay an allowed root, but a workspace that is or contains an owned dir is refuse
 | `runtimeClassName` | none | Sandbox pod only (e.g. gVisor). |
 | `imagePullSecrets` | `[]` | Both pods. |
 | `egressImage` | `orch/egress:latest` | |
+| `sandboxImage` | `orch/sandbox-omp:latest` | Pulled for runs whose flow keeps the default `sandbox.image` (`orch/sandbox-omp:latest`), task managers and built-in flows included. |
 | `nodeSelector`, `tolerations` | `{}`, `[]` | Both pods. |
 | `runnerPodLabels` | none (the chart sets the runner pod's labels) | Egress policy peer for the runner pod, next to the ipBlocks; must not be empty. |
 
@@ -103,7 +104,8 @@ runner pod by label; that peer only matches when the runner pod is in `namespace
   sandboxes are not isolated; the runner cannot detect this.
 - The data PVC: ReadWriteOnce with node pinning (`NODE_NAME`), or ReadWriteMany without. ReadWriteOncePod does not
   work: sandbox pods mount the same claim as the runner pod.
-- `egressImage` and every flow's `sandbox.image` must be pullable from the cluster (`imagePullSecrets`).
+- `egressImage`, `sandboxImage` and every other `sandbox.image` a flow names must be pullable from the cluster
+  (`imagePullSecrets`).
 - Docker's `--pids-limit 1024` has no per-pod field: set the kubelet's `podPidsLimit`.
 - The egress pod has a TCP readiness probe: the CNI must let the kubelet reach pods despite their NetworkPolicies
   (the default in Calico and Cilium).

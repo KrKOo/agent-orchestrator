@@ -18,8 +18,9 @@ runners' namespace, which is always separate from the server's), and optionally 
 - A CNI that enforces NetworkPolicy (Calico, Cilium, …). Without one, sandboxes are not isolated and nothing
   reports it.
 - The kubelet's `podPidsLimit` set (there is no per-pod PID limit field).
-- Registry access for `orch/server`, `orch/runner`, `orch/egress`, every flow's `sandbox.image` (default
-  `orch/sandbox-omp:latest`) and, with Gitea enabled, `docker.gitea.com/gitea`. Pull secrets go in
+- Registry access for `orch/server`, `orch/runner`, `orch/egress`, `orch/sandbox-omp` (set `images.*` to where you
+  pushed them; `images.sandbox` replaces the default `sandbox.image` of flows and task managers), any other
+  `sandbox.image` a flow names and, with Gitea enabled, `docker.gitea.com/gitea`. Pull secrets go in
   `images.pullSecrets` (chart pods, sandbox and egress pods) and `runners.list[].sandbox.imagePullSecrets` (sandbox
   and egress pods only).
 
@@ -52,7 +53,6 @@ Gitea stays disabled. It must exist and must differ from the runners' namespace 
 ```sh
 bun run images:k8s --repository registry.example.com/orch   # sandbox-omp, egress, runner, server (all :latest)
 for i in sandbox-omp egress runner server; do
-  docker tag orch/$i:latest registry.example.com/orch/$i:latest
   docker push registry.example.com/orch/$i:latest
 done
 ```
@@ -224,7 +224,10 @@ The Kubernetes provider mounts only from the runner's PVC (`/data`). Put `local_
 dropped at startup. `/data/repos`, `/data/worktrees`, `/data/runs` and `/data/checkouts` belong to the runner
 (`github_repo` caches and run repos, run dirs, PR checkouts): `allowedRoots` entries inside them are dropped, and a
 workspace that is or contains one is refused at run start. `skillDirs` default to `~/.omp/agent/skills` and
-`~/.claude/skills`, which are on the PVC. `github_checkout` (PR reviews) and `github_repo` workspaces need nothing.
+`~/.claude/skills`, which are on the PVC. `github_checkout` (PR reviews) and `github_repo` workspaces need no clone.
+
+Set `config.git` (`authorName`, `authorEmail`) for flows that commit: the runner pod has no git identity of its own, and
+`git_commit` steps fail with "Author identity unknown" without one.
 
 ## Storage
 

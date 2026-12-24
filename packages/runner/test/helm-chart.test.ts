@@ -196,6 +196,7 @@ describe.skipIf(!helm)("helm chart", () => {
         runtimeClassName: "gvisor",
         imagePullSecrets: ["regcred"],
         egressImage: "registry.example.com/orch/egress:latest",
+        sandboxImage: "registry.example.com/orch/sandbox-omp:latest",
       });
       // Sandboxes are pinned to the runner's node: the runner must schedule where they can.
       expect(pod.nodeSelector).toEqual(k8s.nodeSelector);

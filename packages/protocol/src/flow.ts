@@ -237,13 +237,19 @@ export const NETWORK_PRESETS: Record<string, { label: string; domains: string[] 
   mise: { label: "mise", domains: ["mise.jdx.dev", "mise-versions.jdx.dev", "nodejs.org", ...GITHUB_RELEASE_DOMAINS] },
 };
 
+/**
+ * The stock sandbox image, used by built-in flows and by flows that pick no other. It names a role more than a
+ * registry path: a kubernetes runner pulls its `sandbox.kubernetes.sandboxImage` instead.
+ */
+export const DEFAULT_SANDBOX_IMAGE = "orch/sandbox-omp:latest";
+
 export const SandboxSpec = z.object({
   /**
    * "docker" means "container sandbox": docker and kubernetes runners both accept it. Choose the runner
    * (and with it the backend) through `runnerLabels`.
    */
   provider: z.literal("docker").default("docker"),
-  image: z.string().min(1).default("orch/sandbox-omp:latest"),
+  image: z.string().min(1).default(DEFAULT_SANDBOX_IMAGE),
   network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }),
   cpus: z.number().positive().default(2),
   memoryMb: z.number().int().positive().default(4096),
@@ -769,7 +775,7 @@ export const FlowDefinition = z.object({
   workspace: WorkspaceSpec,
   sandbox: SandboxSpec.default({
     provider: "docker",
-    image: "orch/sandbox-omp:latest",
+    image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
     cpus: 2,
     memoryMb: 4096,

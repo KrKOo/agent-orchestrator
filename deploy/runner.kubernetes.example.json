@@ -16,6 +16,7 @@
       "dataClaim": "orch-runner-data",
       "imagePullSecrets": ["regcred"],
       "egressImage": "registry.example.com/orch/egress:latest",
+      "sandboxImage": "registry.example.com/orch/sandbox-omp:latest",
       "nodeSelector": {},
       "tolerations": []
     }

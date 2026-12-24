@@ -122,7 +122,7 @@ Top-level fields fall back by key (so `false`/`0` in an entry still win); config
 {{- $_ := unset $cfg "token" -}}
 {{- $serverUrl := $r.serverUrl | default (printf "ws://%s.%s.svc:7800/runner/ws" (include "orch.serverName" $root) $root.Release.Namespace) -}}
 {{- $pullSecrets := concat $root.Values.images.pullSecrets ($r.sandbox.imagePullSecrets | default list) | uniq -}}
-{{- $k8s := dict "dataClaim" (include "orch.runnerClaim" .) "egressImage" (include "orch.image" (dict "root" $root "image" $root.Values.images.egress)) "imagePullSecrets" $pullSecrets "nodeSelector" ($r.sandbox.nodeSelector | default dict) "tolerations" ($r.sandbox.tolerations | default list) -}}
+{{- $k8s := dict "dataClaim" (include "orch.runnerClaim" .) "egressImage" (include "orch.image" (dict "root" $root "image" $root.Values.images.egress)) "sandboxImage" (include "orch.image" (dict "root" $root "image" $root.Values.images.sandbox)) "imagePullSecrets" $pullSecrets "nodeSelector" ($r.sandbox.nodeSelector | default dict) "tolerations" ($r.sandbox.tolerations | default list) -}}
 {{- if $r.sandbox.runtimeClassName -}}
 {{- $_ := set $k8s "runtimeClassName" $r.sandbox.runtimeClassName -}}
 {{- end -}}

@@ -62,6 +62,7 @@ const k8s = (over: Partial<KubernetesSandboxConfig> = {}): KubernetesSandboxConf
   sandboxHost: "10.1.2.3",
   imagePullSecrets: [],
   egressImage: "orch/egress:latest",
+  sandboxImage: "orch/sandbox-omp:latest",
   nodeSelector: {},
   tolerations: [],
   ...over,
@@ -534,6 +535,16 @@ describe("KubernetesSandboxProvider", () => {
     await provider(kube).create(spec());
     expect(kube.execs).toHaveLength(2);
     expect(kube.deletes).toEqual([]);
+  });
+
+  test("the runner's sandboxImage replaces only the default image, in both containers", () => {
+    const env = kubeEnv({ sandboxImage: "registry.test/team/sandbox:v1" });
+    const images = (image: string) => {
+      const { pod } = renderSandboxObjects(spec({ image }), env, { proxyHost: CLUSTER_IP, mounts: [] });
+      return [...pod.spec.initContainers!, ...pod.spec.containers].map((c) => c.image);
+    };
+    expect(images("orch/sandbox-omp:latest")).toEqual(["registry.test/team/sandbox:v1", "registry.test/team/sandbox:v1"]);
+    expect(images("custom/image:2")).toEqual(["custom/image:2", "custom/image:2"]);
   });
 
   test("a failed home-seeding init container fails the run with its logs", async () => {

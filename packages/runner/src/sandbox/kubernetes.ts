@@ -27,6 +27,7 @@ import { lookup } from "node:dns/promises";
 import { mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { z } from "zod";
 import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
@@ -334,6 +335,7 @@ export function renderSandboxObjects(
   const resources = { cpu: String(spec.cpus), memory: `${spec.memoryMb}Mi` };
   const { runtimeClassName, nodeName, dataClaim } = env.k8s;
   const home = join("runs", runId, homeName(env.runnerId));
+  const image = spec.image === DEFAULT_SANDBOX_IMAGE ? env.k8s.sandboxImage : spec.image;
   return {
     secret: { apiVersion: "v1", kind: "Secret", metadata: meta, type: "Opaque", immutable: true, stringData: { ...spec.env } },
     pod: {
@@ -348,7 +350,7 @@ export function renderSandboxObjects(
         containers: [
           {
             name: SANDBOX_CONTAINER,
-            image: spec.image,
+            image,
             // `args`, not `command`: the image ENTRYPOINT (`orch-entry`) prepares $HOME, then execs this under tini.
             args: ["sleep", "infinity"],
             envFrom: [{ secretRef: { name } }],
@@ -375,7 +377,7 @@ export function renderSandboxObjects(
         initContainers: [
           {
             name: INIT_HOME_CONTAINER,
-            image: spec.image,
+            image,
             command: ["sh", "-c", "cp -R /home/agent/. /mnt/orch-home/"],
             resources: { requests: resources, limits: resources },
             securityContext: CONTAINER_SECURITY,

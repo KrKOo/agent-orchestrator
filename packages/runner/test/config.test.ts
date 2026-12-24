@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ConfigEnv, loadConfig, resolveKubernetesConfig } from "../src/config";
+import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { EGRESS_IMAGE } from "../src/sandbox/docker";
 
 let root: string;
@@ -73,6 +74,7 @@ describe("loadConfig sandbox", () => {
         nodeName: "node-a",
         imagePullSecrets: [],
         egressImage: EGRESS_IMAGE,
+        sandboxImage: DEFAULT_SANDBOX_IMAGE,
         nodeSelector: {},
         tolerations: [],
       },
@@ -180,6 +182,7 @@ describe("resolveKubernetesConfig", () => {
     dataClaim: "orch-runner-data",
     imagePullSecrets: [],
     egressImage: EGRESS_IMAGE,
+    sandboxImage: DEFAULT_SANDBOX_IMAGE,
     nodeSelector: {},
     tolerations: [],
   };
