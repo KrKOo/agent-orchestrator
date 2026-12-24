@@ -180,6 +180,302 @@ describe("GiteaApi", () => {
   });
 });
 
+describe("GiteaApi task calls", () => {
+  const SHA = "a".repeat(40);
+  const BASE_SHA = "b".repeat(40);
+  const OLD_SHA = "c".repeat(40);
+  const R = "/repos/orch/app";
+  const web = (path: string) => `${URL_BASE}/orch/app/${path}`;
+
+  /** Answers `METHOD /path` (without the page query) from `routes`; lists get their items on page 1 only. */
+  function setup(routes: Record<string, unknown>) {
+    const gitea = fakeGitea((method, url) => {
+      const { pathname, searchParams } = new URL(url);
+      const key = `${method} ${pathname.replace("/prefix/api/v1", "")}`;
+      if (!(key in routes)) return Response.json({ message: "not found" }, { status: 404 });
+      const route = routes[key];
+      const value: unknown = typeof route === "function" ? route(Number(searchParams.get("page") ?? 1)) : route;
+      return value instanceof Response ? value : Response.json(value);
+    });
+    const paths = () => gitea.calls.map((c) => `${c.method} ${c.url.replace(`${URL_BASE}/api/v1`, "")}`);
+    return { api: new GiteaApi(URL_BASE, TOKEN, gitea.fetch, 0), calls: gitea.calls, paths };
+  }
+
+  const pull = (over: Record<string, unknown> = {}) => ({
+    number: 7,
+    html_url: web("pulls/7"),
+    title: "feat: x",
+    state: "open",
+    merged: false,
+    draft: false,
+    mergeable: true,
+    merge_base: BASE_SHA,
+    merge_commit_sha: null,
+    head: { label: "orch/x", ref: "orch/x", sha: SHA, repo: { full_name: "orch/app" } },
+    base: { label: "main", ref: "main", sha: BASE_SHA },
+    ...over,
+  });
+  const branch = (over: Record<string, unknown> = {}) => ({
+    name: "main",
+    commit: { id: BASE_SHA },
+    protected: false,
+    required_approvals: 0,
+    enable_status_check: false,
+    status_check_contexts: [],
+    user_can_merge: true,
+    effective_branch_protection_name: "",
+    ...over,
+  });
+  const rule = (over: Record<string, unknown> = {}) => ({
+    block_on_outdated_branch: false,
+    block_on_rejected_reviews: false,
+    block_on_official_review_requests: false,
+    ignore_stale_approvals: false,
+    require_signed_commits: false,
+    protected_file_patterns: "",
+    ...over,
+  });
+  const onePage = (items: unknown[]) => (page: number) => (page === 1 ? items : []);
+  const statusList = (...states: [context: string, status: string][]) => {
+    const items = states.map(([context, status], id) => ({ id, context, status }));
+    return (page: number) => ({ statuses: page === 1 && items.length > 0 ? items : null });
+  };
+  const status = (routes: Record<string, unknown>) => {
+    const gitea = setup({
+      [`GET ${R}/pulls/7`]: pull(),
+      [`GET ${R}/commits/${SHA}/status`]: statusList(),
+      [`GET ${R}/branches/main`]: branch(),
+      ...routes,
+    });
+    return gitea.api.getPullStatus("orch/app", 7);
+  };
+
+  test("getIssue returns the issue with its comments", async () => {
+    const { api } = setup({
+      [`GET ${R}/issues/5`]: { number: 5, html_url: web("issues/5"), title: "Bug", body: null },
+      [`GET ${R}/issues/5/comments`]: [
+        { id: 1, user: { login: "alice" }, body: "me too", created_at: "2026-01-02T03:04:05Z" },
+        { id: 2, user: null, body: "gone", created_at: "2026-01-03T03:04:05Z" },
+      ],
+    });
+    expect(await api.getIssue({ repo: "orch/app", number: 5 })).toEqual({
+      url: web("issues/5"),
+      repo: "orch/app",
+      number: 5,
+      title: "Bug",
+      body: "",
+      comments: [
+        { author: "alice", body: "me too", createdAt: "2026-01-02T03:04:05Z" },
+        { author: null, body: "gone", createdAt: "2026-01-03T03:04:05Z" },
+      ],
+    });
+    expect(await failure(api.getIssue({ repo: "orch/app", number: 6 }))).toMatchObject({ code: "not_found" });
+  });
+
+  test("createIssue and createIssueComment post and return the browser URL", async () => {
+    const { api, calls } = setup({
+      [`POST ${R}/issues`]: { number: 5, html_url: web("issues/5") },
+      [`POST ${R}/issues/5/comments`]: { id: 9, html_url: web("issues/5#issuecomment-9") },
+    });
+    expect(await api.createIssue("orch/app", { title: "Bug", body: "b" })).toEqual({ url: web("issues/5"), number: 5 });
+    expect(await api.createIssueComment("orch/app", 5, "hi")).toEqual({ url: web("issues/5#issuecomment-9") });
+    expect(calls.map((c) => c.body)).toEqual([{ title: "Bug", body: "b" }, { body: "hi" }]);
+  });
+
+  test("isPullRequest tells pull requests from issues; a missing one throws", async () => {
+    const { api } = setup({
+      [`GET ${R}/issues/5`]: { number: 5, pull_request: null },
+      [`GET ${R}/issues/6`]: { number: 6 },
+      [`GET ${R}/issues/7`]: { number: 7, pull_request: { merged: false } },
+    });
+    expect(await api.isPullRequest("orch/app", 5)).toBe(false);
+    expect(await api.isPullRequest("orch/app", 6)).toBe(false);
+    expect(await api.isPullRequest("orch/app", 7)).toBe(true);
+    expect(await failure(api.isPullRequest("orch/app", 8))).toMatchObject({ code: "not_found" });
+  });
+
+  test("getDefaultBranch and getBranchSha; a missing branch is null, other failures throw", async () => {
+    const { api, paths } = setup({
+      [`GET ${R}`]: REPO,
+      [`GET ${R}/branches/orch/task-x%231`]: branch({ commit: { id: SHA } }),
+      [`GET ${R}/branches/locked`]: () => Response.json({ message: "no" }, { status: 403 }),
+    });
+    expect(await api.getDefaultBranch("orch/app")).toBe("trunk");
+    // Slashes stay separators, everything else is encoded.
+    expect(await api.getBranchSha("orch/app", "orch/task-x#1")).toBe(SHA);
+    expect(await api.getBranchSha("orch/app", "nope")).toBeNull();
+    expect(await failure(api.getBranchSha("orch/app", "locked"))).toMatchObject({ status: 403 });
+    const sent = paths().length;
+    for (const name of ["../../other/branches/main", "a//b", "."]) await failure(api.getBranchSha("orch/app", name));
+    expect(paths()).toHaveLength(sent);
+  });
+
+  const create = (api: GiteaApi) => api.createBranch("orch/app", "orch/task-x", SHA);
+  test("createBranch branches from the sha and tolerates only an existing branch", async () => {
+    const created = setup({ [`POST ${R}/branches`]: branch() });
+    await create(created.api);
+    expect(created.calls[0]!.body).toEqual({ new_branch_name: "orch/task-x", old_ref_name: SHA });
+
+    const conflict = () => Response.json({ message: "exists" }, { status: 409 });
+    await create(setup({ [`POST ${R}/branches`]: conflict, [`GET ${R}/branches/orch/task-x`]: branch() }).api);
+    // A 409 about a tag, or about a branch named `orch`.
+    expect(await failure(create(setup({ [`POST ${R}/branches`]: conflict }).api))).toMatchObject({ status: 409 });
+  });
+
+  test("getPullStatus returns GitHub's shape", async () => {
+    expect(await status({ [`GET ${R}/commits/${SHA}/status`]: statusList(["ci", "success"], ["opt", "skipped"]) })).toEqual({
+      url: web("pulls/7"),
+      number: 7,
+      state: "open",
+      merged: false,
+      draft: false,
+      mergeable: true,
+      mergeableState: "clean",
+      head: { ref: "orch/x", sha: SHA, repo: "orch/app" },
+      base: { ref: "main", sha: BASE_SHA },
+      checks: { state: "success", failing: [], pending: [] },
+    });
+  });
+
+  test("getPullStatus aggregates commit statuses; failing or unknown ones are never clean", async () => {
+    const cases: [ReturnType<typeof statusList>, object, string][] = [
+      [statusList(), { state: "none", failing: [], pending: [] }, "clean"],
+      [statusList(["a", "success"], ["b", "pending"]), { state: "pending", failing: [], pending: ["b"] }, "unstable"],
+      [statusList(["a", "failure"], ["b", "pending"], ["c", "error"]), { state: "failure", failing: ["a", "c"], pending: [] }, "unstable"],
+      [statusList(["a", "brand-new"]), { state: "pending", failing: [], pending: ["a"] }, "unstable"],
+    ];
+    for (const [list, checks, mergeableState] of cases) {
+      expect(await status({ [`GET ${R}/commits/${SHA}/status`]: list })).toMatchObject({ checks, mergeableState, mergeable: true });
+    }
+  });
+
+  test("a failing status on a later page counts, also when the instance's pages are smaller than asked for", async () => {
+    const list = (page: number) => ({
+      statuses: page <= 3 ? [{ id: page, context: `c${page}`, status: page === 3 ? "failure" : "success" }] : null,
+    });
+    expect((await status({ [`GET ${R}/commits/${SHA}/status`]: list })).checks).toEqual({ state: "failure", failing: ["c3"], pending: [] });
+    const endless = (page: number) => ({ statuses: [{ id: page, context: `c${page}`, status: "success" }] });
+    await failure(status({ [`GET ${R}/commits/${SHA}/status`]: endless }));
+  });
+
+  test("not mergeable: dirty for a conflict, unknown when none is possible, draft for a draft", async () => {
+    const mergeability = async (over: Record<string, unknown>) => {
+      const { mergeable, mergeableState } = await status({ [`GET ${R}/pulls/7`]: pull(over) });
+      return [mergeable, mergeableState];
+    };
+    expect(await mergeability({ mergeable: false, merge_base: OLD_SHA })).toEqual([false, "dirty"]);
+    expect(await mergeability({ mergeable: false })).toEqual([null, "unknown"]);
+    expect(await mergeability({ mergeable: false, merge_base: "" })).toEqual([null, "unknown"]);
+    expect(await mergeability({ merge_base: "" })).toEqual([null, "unknown"]);
+    expect(await mergeability({ mergeable: false, draft: true })).toEqual([null, "draft"]);
+    expect(await mergeability({ mergeable: false, draft: undefined, title: "WIP: x" })).toEqual([null, "draft"]);
+    expect(await mergeability({ state: "closed" })).toEqual([null, "unknown"]);
+  });
+
+  test("a conflict check that finishes meanwhile is not reported as a conflict", async () => {
+    let reads = 0;
+    const checking = () => pull(++reads < 2 ? { mergeable: false, merge_base: OLD_SHA } : {});
+    expect(await status({ [`GET ${R}/pulls/7`]: checking })).toMatchObject({ mergeable: true, mergeableState: "clean" });
+    expect(reads).toBe(2);
+  });
+
+  test("a merged PR whose branch was deleted keeps the branch name", async () => {
+    const head = { label: "orch/x", ref: "refs/pull/7/head", sha: "", repo: { full_name: "orch/app" } };
+    const merged = await status({ [`GET ${R}/pulls/7`]: pull({ state: "closed", merged: true, head }) });
+    expect(merged).toMatchObject({ state: "closed", merged: true, mergeable: null, head: { ref: "orch/x" }, checks: { state: "none" } });
+    const open = await status({ [`GET ${R}/pulls/7`]: pull({ head: { ...head, repo: null } }) });
+    expect(open).toMatchObject({ mergeableState: "unknown", head: { ref: "refs/pull/7/head", repo: null } });
+  });
+
+  test("the base branch's protection decides between blocked, behind, unknown and clean", async () => {
+    const guarded = (over: Record<string, unknown> = {}) =>
+      branch({ protected: true, effective_branch_protection_name: "release/*", ...over });
+    const review = (state: string, over: Record<string, unknown> = {}) => ({ id: 1, state, official: true, dismissed: false, stale: false, ...over });
+    const cases: [string, string, Record<string, unknown>, Record<string, unknown>?, unknown[]?, [string, string][]?][] = [
+      ["no merge permission", "blocked", branch({ user_can_merge: false })],
+      ["nothing required", "clean", guarded(), rule()],
+      ["rule not readable", "unknown", guarded({ effective_branch_protection_name: "" })],
+      ["rule read refused", "unknown", guarded()],
+      ["signatures", "unknown", guarded(), rule({ require_signed_commits: true })],
+      ["protected files", "unknown", guarded(), rule({ protected_file_patterns: "*.lock" })],
+      ["approval missing", "blocked", guarded({ required_approvals: 1 }), rule(), [review("APPROVED", { official: false })]],
+      ["approval stale", "blocked", guarded({ required_approvals: 1 }), rule({ ignore_stale_approvals: true }), [review("APPROVED", { stale: true })]],
+      ["approved", "clean", guarded({ required_approvals: 1 }), rule(), [review("APPROVED")]],
+      ["rejected", "blocked", guarded(), rule({ block_on_rejected_reviews: true }), [review("REQUEST_CHANGES")]],
+      ["review requested", "blocked", guarded(), rule({ block_on_official_review_requests: true }), [review("REQUEST_REVIEW")]],
+      ["check never reported", "blocked", guarded({ enable_status_check: true, status_check_contexts: ["ci/*"] }), rule(), [], [["lint", "success"]]],
+      ["check warns", "blocked", guarded({ enable_status_check: true, status_check_contexts: ["ci/*"] }), rule(), [], [["ci/a", "warning"]]],
+      ["check passed", "clean", guarded({ enable_status_check: true, status_check_contexts: ["ci/*"] }), rule(), [], [["ci/a/b (pull_request)", "success"]]],
+      ["checks required, none reported", "blocked", guarded({ enable_status_check: true }), rule()],
+      ["checks required, one passed", "clean", guarded({ enable_status_check: true }), rule(), [], [["lint", "success"]]],
+      ["`!` is literal", "blocked", guarded({ enable_status_check: true, status_check_contexts: ["!ci"] }), rule(), [], [["lint", "success"]]],
+      ["optional check failed", "unstable", guarded({ enable_status_check: true, status_check_contexts: ["ci"] }), rule(), [], [["ci", "success"], ["x", "failure"]]],
+    ];
+    for (const [label, expected, base, protection, reviews = [], statuses = []] of cases) {
+      const out = await status({
+        [`GET ${R}/branches/main`]: base,
+        [`GET ${R}/branch_protections/release%2F*`]: protection ?? (() => Response.json({}, { status: 403 })),
+        [`GET ${R}/pulls/7/reviews`]: onePage(reviews),
+        [`GET ${R}/commits/${SHA}/status`]: statusList(...statuses),
+      });
+      expect(out.mergeableState, label).toBe(expected);
+      expect(out.mergeable, label).toBe(expected === "unknown" ? null : true);
+    }
+
+    const outdated = (over: Record<string, unknown>) =>
+      status({
+        [`GET ${R}/pulls/7`]: pull({ merge_base: OLD_SHA }),
+        [`GET ${R}/branches/main`]: guarded(),
+        [`GET ${R}/branch_protections/release%2F*`]: rule(over),
+      });
+    expect((await outdated({ block_on_outdated_branch: true })).mergeableState).toBe("behind");
+    // As on GitHub, an outdated branch only matters when the base requires an up-to-date one.
+    expect((await outdated({})).mergeableState).toBe("clean");
+  });
+
+  test("mergePullRequest squashes the expected head and returns the merge commit", async () => {
+    const { api, calls } = setup({
+      [`POST ${R}/pulls/7/merge`]: () => new Response(null, { status: 200 }),
+      [`GET ${R}/pulls/7`]: pull({ state: "closed", merged: true, merge_commit_sha: OLD_SHA }),
+    });
+    expect(await api.mergePullRequest("orch/app", 7, { method: "squash", sha: SHA, commitTitle: "T" })).toEqual({ sha: OLD_SHA });
+    expect(calls[0]!.body).toEqual({ Do: "squash", head_commit_id: SHA, MergeTitleField: "T" });
+    await api.mergePullRequest("orch/app", 7, { method: "squash" });
+    expect(calls[2]!.body).toEqual({ Do: "squash" });
+  });
+
+  test("a refused merge keeps its 405 or 409; an unreadable merge commit is neither", async () => {
+    for (const code of [405, 409]) {
+      const { api, calls } = setup({ [`POST ${R}/pulls/7/merge`]: () => Response.json({ message: "head out of date" }, { status: code }) });
+      const err = await failure(api.mergePullRequest("orch/app", 7, { method: "squash", sha: SHA }));
+      expect(err).toMatchObject({ status: code, code: null });
+      expect(calls).toHaveLength(1);
+    }
+    const { api } = setup({ [`POST ${R}/pulls/7/merge`]: () => new Response(null, { status: 200 }) });
+    const err = await failure(api.mergePullRequest("orch/app", 7, { method: "squash" }));
+    expect(err.status).toBe(0);
+    expect(err.message).toStartWith("Gitea merged orch/app#7");
+  });
+
+  test("findOpenPull matches head, base and repository across pages", async () => {
+    const item = (number: number, head: string, base: string, repo: string | null) => ({
+      id: number,
+      number,
+      html_url: web(`pulls/${number}`),
+      head: { ref: head, repo: repo === null ? null : { full_name: repo } },
+      base: { ref: base },
+    });
+    const pages = [
+      [item(1, "orch/x", "main", "fork/app"), item(2, "orch/x", "other", "orch/app")],
+      [item(3, "orch/y", "main", "orch/app"), item(4, "orch/x", "main", null), item(5, "orch/x", "main", "Orch/App")],
+    ];
+    const { api, paths } = setup({ [`GET ${R}/pulls`]: (page: number) => pages[page - 1] ?? [] });
+    expect(await api.findOpenPull("orch/app", "orch/x", "main")).toEqual({ number: 5, url: web("pulls/5") });
+    expect(paths()).toEqual([1, 2].map((page) => `GET ${R}/pulls?state=open&page=${page}&limit=50`));
+    expect(await api.findOpenPull("orch/app", "orch/z", "main")).toBeNull();
+  });
+});
+
 const def = (workspace: Record<string, unknown> = {}): FlowDefinition =>
   flowDef({
     workspace: { kind: "github_repo", host: "gitea", repo: "orch/app", ...workspace },
