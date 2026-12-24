@@ -63,9 +63,11 @@ describe("MatrixService", () => {
     expect(sent[0]!.body).toContain("!help");
   });
 
-  test("!new creates a task and binds the room; plain text then goes to it", async () => {
+  test("!new and !create create a task and bind the room; plain text then goes to it", async () => {
     const { deps, say } = setup({ taskSettings });
-    const replies = await say("!new Fix the login");
+    await say("!new Fix the login");
+    expect(deps.tasks.list(true)).toHaveLength(0);
+    const replies = await say("!create");
     const [task] = deps.tasks.list(false);
     expect(task!.title).toBe("Fix the login");
     expect(task!.createdBy).toBeNull();
@@ -81,6 +83,7 @@ describe("MatrixService", () => {
     const auth = { mode: "password", username: "admin", password: "correct horse battery", sessionSecret: "s".repeat(32) };
     const { deps, say } = setup({ taskSettings }, { auth });
     await say("!new Fix the login");
+    await say("!create");
     const [task] = deps.tasks.list(false);
     expect(task!.createdBy).toBe(PASSWORD_USER_ID);
     const [manager] = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, task!.id)).all();
@@ -120,7 +123,9 @@ describe("MatrixService", () => {
 
   test("plain text in an unbound room creates a task with taskSettings", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("Add dark mode\nwith a toggle in settings");
+    const [reply] = await say("Add dark mode\nwith a toggle in settings");
+    expect(reply).toContain("Repository: acme/app\nModel: anthropic/claude-sonnet-4-5");
+    expect(reply).toContain("!new");
     const [task] = deps.tasks.list(false);
     expect(task!.title).toBe("Add dark mode");
     expect(deps.tasks.messages(task!.id)[0]!.text).toBe("Add dark mode\nwith a toggle in settings");
@@ -364,9 +369,10 @@ describe("MatrixService duplicate delivery", () => {
     await svc.flush();
   }
 
-  test("a redelivered !new creates one task and answers once", async () => {
-    const { deps, svc, sent } = setup({ taskSettings });
-    await deliver(svc, "!new Fix the login");
+  test("a redelivered !create creates one task and answers once", async () => {
+    const { deps, svc, sent, say } = setup({ taskSettings });
+    await say("!new Fix the login");
+    await deliver(svc, "!create");
     expect(deps.tasks.list(true)).toHaveLength(1);
     expect(sent.filter((s) => s.body.includes("Created task"))).toHaveLength(1);
   });

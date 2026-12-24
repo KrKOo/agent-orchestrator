@@ -207,7 +207,7 @@ describe("Matrix !history", () => {
     const { say } = world(3);
     expect(await say("!history", "@mallory:ex.org")).toEqual([]);
     const { say: sayNew } = setup({ taskSettings });
-    const replies = await sayNew("!new Fix the login");
+    const replies = [...(await sayNew("!new Fix the login")), ...(await sayNew("!create"))];
     expect(replies.join("\n")).not.toContain("History of");
   });
 });

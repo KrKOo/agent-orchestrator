@@ -458,8 +458,33 @@ there, and the oldest ones are not handled.
 **Room model.** A room follows at most one task (a task may have several rooms). In a bound room, plain text goes to the
 task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
 Status changes (needs input, done, active again) arrive as notices, except those made from the room itself. Plain text in
-an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
-the room to it; without `taskSettings` the bot answers with a hint.
+an unbound room creates a new task with the defaults when `taskSettings` is set (first line = title, whole text = first
+message), binds the room to it and names the repositories and model used; without `taskSettings` the bot answers with a
+hint. While a draft of a new task is open in a room, bound or not, plain text there goes into the draft instead.
+
+**New tasks.** `!new [title]` opens a draft (further lines are the description, the first message to the manager) and
+creates nothing yet. The bot answers with every setting, prefilled from `taskSettings`, what is still missing and the
+commands to change it. If all is fine, send `!create`: it creates the task and binds the room to it. `!discard` drops the
+draft. A room has at most one draft; a second `!new` shows the open one. While it is open:
+
+- Plain text fills the title if that is missing, and is added to the description otherwise. It never reaches a manager,
+  also in a bound room, and the bot says so each time. All other commands work as usual.
+- `!set <field> <value>` changes a field; a wrong value is refused and changes nothing. `!set` alone shows all fields with
+  their allowed values:
+
+  | Field | Values |
+  |---|---|
+  | `title`, `description` | Text; replaces the current one |
+  | `repo` | One to ten, separated by spaces or commas: numbers from the list `!set repo` shows, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks; a known one keeps its `localPath`. Another task's copy is offered as a new copy of the same upstream |
+  | `model` | The manager's main model: a number from the list `!set model` shows, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
+  | `merge` | `auto`, `integration`, `direct` |
+  | `answers` | Who answers the runs' questions and permission requests: `manager` or `me` |
+  | `automerge` | `on`, `off`: whether the manager may merge into the default branch |
+  | `parallel` | 1 to 20 runs at the same time |
+
+- Without a description the title is the first message. If the task cannot be created, the bot names the field and the
+  command that fixes it, and keeps the draft.
+- A draft survives a server restart and is dropped after 24 hours without a change.
 
 Manager replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
 breaks, headings, emphasis, `~~strikethrough~~` (a single `~` stays literal), inline and fenced code, quotes, ordered,
@@ -485,7 +510,10 @@ page right after binding. Reading history never posts to the task or wakes its m
 | `!help` | Command summary |
 | `!tasks` (`!managers`) | Lists non-archived tasks: number, short id, title, status, manager run status, running/total child runs; `*` marks this room's task |
 | `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
-| `!new <title>` | Creates a task with `taskSettings` and binds the room |
+| `!new [title]` | Opens a draft of a new task; nothing is created before `!create` |
+| `!set [field] [value]` | Changes the open draft; without a value or field, shows the allowed ones |
+| `!create` | Creates the task from the draft and binds the room |
+| `!discard` | Drops the draft (`!cancel` is for runs) |
 | `!status [n\|id]` | Task status, manager run, integration branch and final PR per repo, child runs by status |
 | `!runs [n\|id]` | Child runs with status and PR links |
 | `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
@@ -521,12 +549,14 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   e.g. `[permission] GHJKMNPQ permission <request id> — <tool call> — options: allow_once (Allow), reject_once (Reject) →
   !allow GHJKMNPQ#<request> allow_once · !deny GHJKMNPQ#<request>`. Permission requests of runs the user handles raise no
   task event, so they show up only in `!requests`.
-- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). As there, a repository without
+- `taskSettings`: default settings of tasks created from Matrix (same fields as the New task form). A draft starts with them
+  and can change all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
   server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
   another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
-  Matrix can only attach to existing tasks. With password login, tasks created from Matrix belong to the password user and
-  need a runner owned by it; otherwise they have no owner (`createdBy` is null) and need a runner without one.
+  Matrix can only attach to existing tasks: there are no drafts either. With password login, tasks created from Matrix
+  belong to the password user and need a runner owned by it; otherwise they have no owner (`createdBy` is null) and need a
+  runner without one.
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
 single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR
