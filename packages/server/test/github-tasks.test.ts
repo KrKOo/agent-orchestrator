@@ -98,9 +98,16 @@ describe("GitHubApi task helpers", () => {
     expect(err.status).toBe(405);
   });
 
-  test("findOpenPull queries state, head and base and returns null when empty", async () => {
+  test("findOpenPull queries state, head and base, skips forks and returns null when empty", async () => {
+    const pull = (number: number, headRepo: string | null) => ({
+      number,
+      html_url: `https://github.com/o/r/pull/${number}`,
+      head: { repo: headRepo === null ? null : { full_name: headRepo } },
+      base: { repo: { full_name: "o/r" } },
+    });
     const gh = fakeGitHub();
-    gh.route((_m, path) => (path.startsWith("/repos/o/r/pulls?") ? ok([{ number: 3, html_url: "https://github.com/o/r/pull/3" }]) : ok({}, 404)));
+    // A fork inside the organization has the same owner, so GitHub's `head` filter lets it through.
+    gh.route((_m, path) => (path.startsWith("/repos/o/r/pulls?") ? ok([pull(1, "o/r-fork"), pull(2, null), pull(3, "o/r")]) : ok({}, 404)));
     const api = new GitHubApi(gh.fetch, "https://gh.test");
     expect(await api.findOpenPull("tok", "o/r", "orch/task-x", "main")).toEqual({ number: 3, url: "https://github.com/o/r/pull/3" });
     expect(gh.calls[0]!.path).toBe(`/repos/o/r/pulls?state=open&head=${encodeURIComponent("o:orch/task-x")}&base=${encodeURIComponent("main")}`);

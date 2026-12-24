@@ -96,6 +96,63 @@ describe("runner RPC authorization", () => {
     });
   });
 
+  describe("createPullRequest when creation fails", () => {
+    const LOOKUP = `GET https://gh.test/repos/o/r/pulls?state=open&head=${encodeURIComponent("o:orch/abc")}&base=trunk`;
+    const pull = (number: number, headRepo: string) => ({
+      number,
+      html_url: `https://github.com/o/r/pull/${number}`,
+      head: { repo: { full_name: headRepo } },
+      base: { repo: { full_name: "o/r" } },
+    });
+    /** Creation answers `status`, the lookup `lookup()`. */
+    async function create(base: string | null, status: number, lookup: () => Response) {
+      const calls: string[] = [];
+      const fetchFn = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const call = `${init?.method ?? "GET"} ${String(input)}`;
+        calls.push(call);
+        if (call === "GET https://gh.test/repos/o/r") return Response.json({ default_branch: "trunk" });
+        if (call === "POST https://gh.test/repos/o/r/pulls") return Response.json({ message: "creation refused" }, { status });
+        return lookup();
+      };
+      const deps = testDeps({ credentials: new PatCredentials("ghp_secret"), fetch: fetchFn as typeof fetch });
+      const runId = addRun(deps, { status: "running", runnerId: "r1" });
+      const call = prCall(runId);
+      if (call.method !== "github.createPullRequest") throw new Error("unexpected call");
+      return { result: await handleRunnerRpc(deps, "r1", { ...call, params: { ...call.params, base } }), calls };
+    }
+    const refused = (status: number) => ({ ok: false, error: `GitHub POST /repos/o/r/pulls → ${status}: creation refused` });
+
+    test("a duplicate returns the open pull request, also for a null base", async () => {
+      for (const base of ["trunk", null]) {
+        const { result, calls } = await create(base, 422, () => Response.json([pull(8, "o/fork"), pull(7, "o/r")]));
+        expect(result).toEqual({ t: "rpc.result", rpcId: "c2", ok: true, result: { url: "https://github.com/o/r/pull/7", number: 7 } });
+        const resolved = base === null ? ["GET https://gh.test/repos/o/r"] : [];
+        expect(calls).toEqual([...resolved, "POST https://gh.test/repos/o/r/pulls", LOOKUP]);
+      }
+    });
+
+    test("a 422 without an open pull request of its own, or with a failed lookup, keeps the creation error", async () => {
+      const lookups = [
+        () => Response.json([]),
+        () => Response.json([pull(8, "o/fork")]),
+        () => Response.json({ message: "lookup broke" }, { status: 500 }),
+      ];
+      for (const lookup of lookups) {
+        const { result, calls } = await create("trunk", 422, lookup);
+        expect(result).toMatchObject(refused(422));
+        expect(calls.at(-1)).toBe(LOOKUP);
+      }
+    });
+
+    test("another creation error fails without a lookup", async () => {
+      for (const status of [403, 409, 500]) {
+        const { result, calls } = await create("trunk", status, () => Response.json([pull(7, "o/r")]));
+        expect(result).toMatchObject(refused(status));
+        expect(calls).toEqual(["POST https://gh.test/repos/o/r/pulls"]);
+      }
+    });
+  });
+
   test("rpc.call over the session replies with rpc.result on the same link", async () => {
     const deps = testDeps({ credentials: new PatCredentials("ghp_secret") });
     addRunner(deps, "r2");

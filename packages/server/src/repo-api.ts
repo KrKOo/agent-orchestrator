@@ -112,6 +112,24 @@ function giteaRepoApi(deps: Pick<AppDeps, "config" | "gitea">, repo: string): Re
   };
 }
 
+/**
+ * `createPullRequest`, except that an open pull request from the same head into the same base is returned as it is
+ * instead of failing: a run retried from its first step has opened its own already.
+ */
+export async function ensurePullRequest(api: RepoApi, pr: Parameters<RepoApi["createPullRequest"]>[0]): Promise<CreatePullRequestResult> {
+  // Resolved here, not by the client, so creation and lookup use the same base for a single request.
+  const base = pr.base ?? (await api.getDefaultBranch());
+  try {
+    return await api.createPullRequest({ ...pr, base });
+  } catch (err) {
+    // GitHub's 422 also stands for other validation errors, so only a pull request that is found makes it a duplicate.
+    const maybeDuplicate = (err instanceof GitHubError && err.status === 422) || (err instanceof GiteaError && err.status === 409);
+    const open = maybeDuplicate ? await api.findOpenPull(pr.head, base).catch(() => null) : null;
+    if (open) return open;
+    throw err;
+  }
+}
+
 /** The host refused a merge: 405 for an unmergeable pull request, 409 for a conflict or a head that moved. */
 export function isMergeRefusal(err: unknown): err is GitHubError | GiteaError {
   return (err instanceof GitHubError || err instanceof GiteaError) && (err.status === 405 || err.status === 409);

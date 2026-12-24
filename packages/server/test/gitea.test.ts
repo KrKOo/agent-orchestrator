@@ -637,6 +637,63 @@ describe("gitea runner RPCs", () => {
     expect(gitea.calls.at(-1)!.body).toMatchObject({ base: "trunk" });
   });
 
+  describe("createPullRequest when creation fails", () => {
+    const R = `${URL_BASE}/api/v1/repos/orch/app`;
+    /** Gitea's own links, built from a ROOT_URL other than the configured URL. */
+    const pull = (number: number, headRepo: string, base = "trunk") => ({
+      id: number,
+      number,
+      html_url: `http://gitea.internal:3000/orch/app/pulls/${number}`,
+      head: { ref: "orch/abc", repo: { full_name: headRepo } },
+      base: { ref: base },
+    });
+    /** Creation answers `status`, the lookup `lookup()`. */
+    async function create(base: string | null, status: number, lookup: () => Response) {
+      const gitea = fakeGitea((method, url) => {
+        if (method === "POST") return Response.json({ message: "creation refused" }, { status });
+        return url === R ? Response.json(REPO) : lookup();
+      });
+      const deps = testDeps({ config: { gitea: GITEA }, giteaFetch: gitea.fetch });
+      const call = prCall(addRun(deps, { ...held, definition: def() }));
+      if (call.method !== "gitea.createPullRequest") throw new Error("unexpected call");
+      const result = await handleRunnerRpc(deps, "r1", { ...call, params: { ...call.params, base } });
+      return { result, calls: gitea.calls.map((c) => `${c.method} ${c.url}`) };
+    }
+    const refused = (status: number) => ({ ok: false, error: `Gitea POST /repos/orch/app/pulls → ${status}: creation refused` });
+    const LOOKUP = `GET ${R}/pulls?state=open&page=1&limit=50`;
+
+    test("a duplicate returns the open pull request on the configured URL, also for a null base", async () => {
+      for (const base of ["trunk", null]) {
+        const { result, calls } = await create(base, 409, () =>
+          Response.json([pull(8, "bob/app"), pull(6, "orch/app", "other"), pull(7, "orch/app")]),
+        );
+        expect(result).toEqual({ t: "rpc.result", rpcId: "c", ok: true, result: { url: `${URL_BASE}/orch/app/pulls/7`, number: 7 } });
+        expect(calls).toEqual([...(base === null ? [`GET ${R}`] : []), `POST ${R}/pulls`, LOOKUP]);
+      }
+    });
+
+    test("a 409 without an open pull request of its own, or with a failed lookup, keeps the creation error", async () => {
+      const lookups = [
+        () => Response.json([]),
+        () => Response.json([pull(8, "bob/app")]),
+        () => Response.json({ message: "lookup broke" }, { status: 500 }),
+      ];
+      for (const lookup of lookups) {
+        const { result, calls } = await create("trunk", 409, lookup);
+        expect(result).toMatchObject(refused(409));
+        expect(calls).toContain(LOOKUP);
+      }
+    });
+
+    test("another creation error fails without a lookup", async () => {
+      for (const status of [403, 422, 500]) {
+        const { result, calls } = await create("trunk", status, () => Response.json([pull(7, "orch/app")]));
+        expect(result).toMatchObject(refused(status));
+        expect(calls).toEqual([`POST ${R}/pulls`]);
+      }
+    });
+  });
+
   test("everything outside that scope is forbidden", async () => {
     const { deps, gitea } = setup();
     const own = addRun(deps, { ...held, definition: def() });
