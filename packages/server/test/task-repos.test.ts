@@ -330,8 +330,8 @@ describe("repository checks", () => {
     }
     storeFlow(deps, "own", flow(repoWs("acme/app")));
     storeFlow(deps, "own-local", flow({ kind: "local_path", path: "/srv/local/pkg" }));
-    const listed = (await tool({ name: "list_flows", args: {} })) as { flowId: string }[];
-    expect(listed.map((f) => f.flowId).sort()).toEqual(["own", "own-local"]);
+    const listed = (await tool({ name: "list_flows", args: {} })) as { flows: { flowId: string; origin: string }[] };
+    expect(listed.flows.filter((f) => f.origin === "user").map((f) => f.flowId).sort()).toEqual(["own", "own-local"]);
     expect(workers(deps, taskId)).toEqual([]);
     expect(github.writes).toEqual([]);
   });

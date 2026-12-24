@@ -20,8 +20,10 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 13: manager runs on a read-only `github_repo` workspace (an older runner rejects them).
  * 14: task repositories on Gitea: manager tools take `host` (an older runner drops it, so a manager could not name a
  *     repository both hosts have).
+ * 15: manager tool `update_flow`, and `repo`/`host` of `start_run` (an older runner offers neither: it registers the
+ *     tools and drops unknown arguments by its own schemas, so the manager's prompt would name a tool it lacks).
  */
-export const WIRE_PROTOCOL = 14;
+export const WIRE_PROTOCOL = 15;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;

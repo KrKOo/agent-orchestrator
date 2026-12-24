@@ -161,13 +161,13 @@ export const TaskSettings = z.object({
   /** Let the manager merge PRs into the default branch (the final PR). Off: the user merges it. */
   autoMergeFinal: z.boolean().default(false),
   /**
-   * Models of the manager agent (also used by the built-in resolve-conflicts flow). Checked like a flow's
+   * Models of the manager agent, and the default models of the built-in flows it starts. Checked like a flow's
    * `harness` models here, so invalid roles are a 400 on the task, not a failure to start its manager.
    */
   managerModels: HarnessModels.superRefine((models, ctx) => {
     for (const message of harnessModelErrors(models, "")) ctx.addIssue({ code: "custom", message });
   }),
-  /** Network modes flows the manager creates may use. */
+  /** Network modes the built-in flows and the flows the manager creates may use. */
   allowNetworkModes: z.array(NetworkMode).min(1).default(["gateway_only", "allowlist"]),
   /** Child runs of the task that may be non-terminal at once. */
   maxParallelRuns: z.number().int().min(1).max(20).default(3),
@@ -314,8 +314,8 @@ export function fetchedBranchRef(branch: string): string {
 }
 
 /**
- * Flow ids of the server's built-in flows (`builtin:manager`, `builtin:resolve-conflicts`): built per run, never
- * stored in `flows`, so there is no flow page to link to.
+ * Flow ids of the server's built-in flows (`builtin:manager`, `builtin:resolve-conflicts`, `builtin:implement`,
+ * `builtin:investigate`): built per run, never stored in `flows`, so there is no flow page to link to.
  */
 export function isBuiltinFlowId(flowId: string): boolean {
   return flowId.startsWith("builtin:");
@@ -362,6 +362,10 @@ export const MANAGER_TOOL_ARGS = {
   get_flow: z.object({ flowId: z.string().min(1) }),
   validate_flow: z.object({ definition: z.record(z.string(), z.unknown()).describe("Flow definition JSON") }),
   create_flow: z.object({ definition: z.record(z.string(), z.unknown()).describe("Flow definition JSON") }),
+  update_flow: z.object({
+    flowId: z.string().min(1),
+    definition: z.record(z.string(), z.unknown()).describe("Complete new flow definition JSON; it replaces the old one"),
+  }),
   start_run: z.object({
     flowId: z.string().min(1),
     inputs: z
@@ -376,6 +380,8 @@ export const MANAGER_TOOL_ARGS = {
       .describe(
         "Branch code runs start from and open PRs into: the task integration branch or the default branch; copies of an upstream always use the integration branch",
       ),
+    repo: REPO_ARGS.repo.optional().describe("Built-in flows only: the task repository to work on; needed when the task has several"),
+    host: REPO_ARGS.host,
   }),
   list_runs: z.object({}),
   get_run: z.object({ runId: z.string().min(1) }),
@@ -411,20 +417,25 @@ export type ManagerToolName = keyof typeof MANAGER_TOOL_ARGS;
 export const MANAGER_TOOL_NAMES = Object.keys(MANAGER_TOOL_ARGS) as ManagerToolName[];
 
 export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
-  list_flows: "List the flows you can start: the user's flows and the ones this task created (id, name, inputs, workspace).",
-  get_flow: "Get one flow's full definition.",
+  list_flows:
+    "List what you can start, as { flows, models }. flows: the user's flows (origin user), built-in flows (origin builtin, with a description and the task repositories they work on in repos) and the ones this task created (origin manager). Each input has its type, default, select options and, in sets, the flow fields it replaces with the current value an empty input keeps. models: the model ids online runners offer, for model inputs.",
+  get_flow: "Get one flow's full definition. A built-in flow (builtin:implement, builtin:investigate) is shown as built for the task's first repository.",
   validate_flow: "Validate a flow definition without saving it; returns the errors.",
   create_flow:
-    "Save a new flow for this task. Its workspace must be the one your brief lists for a task repository (kind local_path inside its local clone, or kind github_repo when the runner clones it), or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
+    "Save a new flow for this task. Its workspace must be the one your brief lists for a task repository (kind local_path inside its local clone, or kind github_repo when the runner clones it), or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger. Make it reusable: name the kind of work and take the task text, issue, models and limits as inputs. Returns warnings (the flow is saved anyway) when it opens a pull request without a loop step before it that stops on a value or an answer, and when it has no inputs.",
+  update_flow:
+    "Replace the definition of a flow this task created, with the same checks and warnings as create_flow; its version goes up. Runs already started keep their own copy. User flows, built-in flows and other tasks' flows cannot be changed.",
   start_run:
-    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+    "Start a child run of a flow from list_flows. A built-in flow works on the task repository in repo (and host), needed only when the task has several; stored flows refuse repo, their workspace names the repository. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
   list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
-  get_run: "Get one child run with its step statuses, (truncated) outputs and pushed scratch branch.",
+  get_run:
+    "Get one child run with its step statuses, outputs, submitted results and pushed scratch branch. output is all text of a step, narration included, cut after 4000 characters; structured holds the fields the step submitted, each cut on its own: read results there. The run_finished event quotes only the start of outputs.",
   respond_intervention:
     "Answer a child run's intervention: message (chat with a session), continue (with choice on gates with choices), repeat (ask loops) or cancel.",
   respond_permission: "Answer a child run's permission request with one of its option ids (null rejects).",
   cancel_run: "Cancel a child run.",
-  retry_run: "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId.",
+  retry_run:
+    "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId. A retry past the first step keeps the workspace with all changes made so far, and loops count their rounds from 1 again; from the first step the run starts over.",
   create_scratch_repo:
     "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
   import_repo:
@@ -448,6 +459,7 @@ export const ManagerToolCall = z.discriminatedUnion("name", [
   z.object({ name: z.literal("get_flow"), args: MANAGER_TOOL_ARGS.get_flow }),
   z.object({ name: z.literal("validate_flow"), args: MANAGER_TOOL_ARGS.validate_flow }),
   z.object({ name: z.literal("create_flow"), args: MANAGER_TOOL_ARGS.create_flow }),
+  z.object({ name: z.literal("update_flow"), args: MANAGER_TOOL_ARGS.update_flow }),
   z.object({ name: z.literal("start_run"), args: MANAGER_TOOL_ARGS.start_run }),
   z.object({ name: z.literal("list_runs"), args: MANAGER_TOOL_ARGS.list_runs }),
   z.object({ name: z.literal("get_run"), args: MANAGER_TOOL_ARGS.get_run }),

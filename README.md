@@ -257,7 +257,7 @@ or manual — publish a check run on the PR head with progress and finding annot
 ## Tasks (manager agent)
 
 The **Tasks** page is a chat with a long-lived **manager agent**. Describe what you want; the manager plans it, creates
-issues, starts child runs of your flows (or flows it creates for the task), answers their interventions, merges
+issues, starts child runs of your flows (or built-in flows, or flows it creates for the task), answers their interventions, merges
 their pull requests and finally opens one pull request for you to review. It never implements anything itself: it runs in
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
@@ -285,7 +285,24 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
 - `merge`: `auto` (default: code runs use the integration branch unless the manager picks the default branch for a
   single-change task), `integration`, or `direct` (worker PRs go straight to the default branch).
 - `autoMergeFinal` (default off): let the manager merge into the default branch. Off, you merge the final PR.
-- `managerModels`, `allowNetworkModes` (network modes of flows the manager creates), `maxParallelRuns` (default 3).
+- `managerModels` (also the default models of the built-in flows), `allowNetworkModes` (network modes of the built-in
+  flows and the flows the manager creates), `maxParallelRuns` (default 3).
+
+**Flows.** The manager prefers a fitting flow of yours, then a built-in one, then one it already created for the task, and
+creates a new one only when none fits. Two built-in flows work on every task repository, need no setup and are not
+listed on the Flows page:
+
+- `builtin:implement`: implement → review → triage → fix, repeated until the triage approves, then commit, push and pull
+  request. After `max_rounds` rounds (default 5) without approval the run fails and opens no pull request; a retry from
+  the `review` step keeps the changes and allows as many rounds again. Inputs: `task`, `issue`, `plan_approval` (plan
+  first and wait for approval), `model`, `smol_model`, `review_model`, `max_rounds`, `network_mode`, `allowed_domains`.
+- `builtin:investigate`: answers or analyses `task` on a read-only workspace and submits a report
+  (`structured.report`). Inputs: `task`, `model`, `smol_model`, `network_mode`, `allowed_domains`.
+
+Empty model inputs keep the task's `managerModels`. Flows the manager creates belong to the task; it can change them later
+(`update_flow`; runs already started keep their copy) and you can promote them to flows of your own. When one opens a pull
+request without a review loop, or has no inputs, the manager gets a warning. A review loop here is a `loop` step before the
+PR step that stops on a value or an answer, not after a fixed count.
 
 The manager's tools (`repo` arguments take a `host` when the name alone is ambiguous):
 

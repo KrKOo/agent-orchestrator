@@ -1384,6 +1384,33 @@ describe("runJob", () => {
       expect(finishedOf(events, "again").at(-1)).toEqual({ status: "failed", error });
     });
 
+    // The manager is told this about `builtin:implement` runs whose review rounds ran out.
+    test.each([
+      ["the body's first step allows all rounds again", "check", ["check", "again", "check", "again"]],
+      ["the loop step itself allows one round less", "again", ["again", "check", "again"]],
+    ])("a retry of an exhausted loop keeps the workspace; from %s", async (_name, from, started) => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      const run = withWorktree(
+        resumed(
+          {
+            steps: [
+              { kind: "shell", id: "done", name: "Done", command: "true" },
+              { kind: "shell", id: "check", name: "Check", command: "cat kept >&2 && printf no" },
+              { kind: "loop", id: "again", name: "Again", to: "check", maxIterations: 2, stop: { when: "value", ref: "check.output", is: "truthy" }, onExhausted: "fail" },
+            ],
+          },
+          from,
+          ["check"],
+        ),
+      );
+      // `cat` fails the step when attempt 1's uncommitted file is gone.
+      writeFileSync(join(config.dataDir, "worktrees", run.runId, "kept"), "attempt 1\n");
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(ofType(events, "step.started").map((e) => e.stepId)).toEqual(started);
+      expect(sent.at(-1)).toMatchObject({ status: "failed", error: expect.stringContaining("reached maxIterations (2)") });
+    });
+
     test("nested: an outer repeat restarts the inner loop's counter", async () => {
       const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
       const run = assigned({
