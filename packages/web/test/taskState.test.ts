@@ -15,7 +15,7 @@ const task = (over: Partial<TaskRow> = {}): TaskRow => ({
   status: "active",
   createdBy: "octocat",
   settings: {
-    repos: [{ github: "acme/widget", localPath: "/repos/widget" }],
+    repos: [{ host: "github", github: "acme/widget", localPath: "/repos/widget" }],
     interventions: "manager",
     merge: "auto",
     autoMergeFinal: false,

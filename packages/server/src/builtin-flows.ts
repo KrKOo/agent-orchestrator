@@ -1,9 +1,20 @@
-import { validateFlow, type FlowDefinition, type HarnessModels } from "@orch/protocol";
+import { validateFlow, type FlowDefinition, type FlowDefinitionInput, type HarnessModels, type TaskRepo } from "@orch/protocol";
 
 export const RESOLVE_CONFLICTS_FLOW_ID = "builtin:resolve-conflicts";
 
 /**
- * Owner run on the task repo clone: no untrusted preamble. `{{inputs.onto}}` is the host-fetched
+ * The workspace task runs use for `repo`: its local clone (a worktree for `rw`, mounted directly for `ro`), or a
+ * `github_repo` one the runner clones when it has no `localPath`.
+ */
+export function taskRepoWorkspace(repo: TaskRepo, access: "ro" | "rw"): FlowDefinitionInput["workspace"] {
+  if (repo.localPath === undefined) {
+    return { kind: "github_repo", host: repo.host === "gitea" ? "gitea" : "github", repo: repo.github, access };
+  }
+  return { kind: "local_path", path: repo.localPath, isolation: access === "rw" ? "worktree" : "direct", access };
+}
+
+/**
+ * Owner run on the task repo: no untrusted preamble. `{{inputs.onto}}` is the host-fetched
  * `fetchedBranchRef(base)` ref, so the rebase needs no network; the push happens in the following
  * `git_push` step, never by the agent.
  */
@@ -20,12 +31,12 @@ After the rebase completes:
 Then submit: summary — what you rebased onto, how you resolved each conflict, and what you changed; checks — the outcome of the tests and linters you ran, or that none were available.`;
 
 /**
- * Definition for a run on the task repo clone at `localPath` (workspace local_path, isolation worktree).
- * Not stored in the flows table (its workspace path is per task); runs use `RESOLVE_CONFLICTS_FLOW_ID`.
+ * Definition for a run on task repository `repo`, in the kind of workspace its other runs use.
+ * Not stored in the flows table (its workspace is per task); runs use `RESOLVE_CONFLICTS_FLOW_ID`.
  * The server starts it with overrides `{ baseBranch: head, fetchBranches: [base], pushBranch: head,
- * forcePush: true }`, so the worktree starts from the PR head and the push step force-updates it.
+ * forcePush: true }`, so the run branch starts from the PR head and the push step force-updates it.
  */
-export function resolveConflictsDefinition(localPath: string, models: HarnessModels): FlowDefinition {
+export function resolveConflictsDefinition(repo: TaskRepo, models: HarnessModels): FlowDefinition {
   const v = validateFlow({
     name: "Resolve conflicts",
     inputs: [
@@ -34,7 +45,7 @@ export function resolveConflictsDefinition(localPath: string, models: HarnessMod
       { key: "base", label: "PR base branch", type: "text" },
       { key: "onto", label: "Ref to rebase onto", type: "text" },
     ],
-    workspace: { kind: "local_path", path: localPath, isolation: "worktree", access: "rw" },
+    workspace: taskRepoWorkspace(repo, "rw"),
     harness: { id: "omp", ...models },
     steps: [
       {

@@ -210,12 +210,14 @@ describe("resolveConflictsDefinition", () => {
   const MODELS = { model: "anthropic/claude-sonnet-4-5" };
 
   test("has the contract id, inputs and step sequence", () => {
-    const def = resolveConflictsDefinition("/repos/task", MODELS);
+    const def = resolveConflictsDefinition({ host: "github", github: "o/r", localPath: "/repos/task" }, MODELS);
     expect(RESOLVE_CONFLICTS_FLOW_ID).toBe("builtin:resolve-conflicts");
     expect(def.name).toBe("Resolve conflicts");
     expect(def.inputs.map((i) => i.key)).toEqual(["pr_url", "head", "base", "onto"]);
     for (const input of def.inputs) expect(input.required).toBe(true);
     expect(def.workspace).toEqual({ kind: "local_path", path: "/repos/task", isolation: "worktree", access: "rw", baseRef: "HEAD" });
+    const cloned = resolveConflictsDefinition({ host: "github", github: "o/r" }, MODELS);
+    expect(cloned.workspace).toEqual({ kind: "github_repo", host: "github", repo: "o/r", access: "rw" });
     expect(def.harness).toEqual({ id: "omp", ...MODELS });
     expect(def.steps.map((s) => s.kind)).toEqual(["prompt", "git_push"]);
     const first = def.steps[0]!;
@@ -225,7 +227,7 @@ describe("resolveConflictsDefinition", () => {
   });
 
   test("the prompt tells the agent the worktree, rebase target, checks, commit and no-push rules", () => {
-    const def = resolveConflictsDefinition("/repos/task", MODELS);
+    const def = resolveConflictsDefinition({ host: "github", github: "o/r", localPath: "/repos/task" }, MODELS);
     const first = def.steps[0]!;
     if (first.kind !== "prompt") throw new Error("first step must be a prompt");
     expect(first.timeoutSec).toBe(3600);

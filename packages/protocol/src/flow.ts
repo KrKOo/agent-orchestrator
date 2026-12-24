@@ -150,6 +150,21 @@ export type LocalPathWorkspace = z.infer<typeof LocalPathWorkspace>;
  */
 export const GitHubCheckoutWorkspace = z.object({ kind: z.literal("github_checkout") });
 
+/** Where a repository lives: github.com or the server's configured Gitea. Equal names on the two are different repositories. */
+export const RepoHost = z.enum(["github", "gitea"]);
+export type RepoHost = z.infer<typeof RepoHost>;
+
+/** A repository by host and `owner/name`. No `host` means GitHub: definitions stored before Gitea support lack it. */
+export interface RepoRef {
+  host?: RepoHost;
+  repo: string;
+}
+
+/** The one repository comparison: same host, and the same name case-insensitively (as on GitHub and Gitea). */
+export function sameRepo(a: RepoRef, b: RepoRef): boolean {
+  return (a.host === "gitea") === (b.host === "gitea") && a.repo.toLowerCase() === b.repo.toLowerCase();
+}
+
 /** `owner/name` that is safe as two path segments (the runner's repo cache dir): no `.` or `..` segment. */
 export const GitHubRepoName = z
   .string()
@@ -168,7 +183,7 @@ export const GitHubRepoWorkspace = z.object({
    * Where `repo` lives; not bindable. Stored definitions are read back unparsed and older ones lack it, so test
    * `host === "gitea"`, never `host !== "github"`.
    */
-  host: z.enum(["github", "gitea"]).default("github"),
+  host: RepoHost.default("github"),
   repo: GitHubRepoName,
   /** Branch the run starts from; default: the repository's default branch, resolved by the runner. */
   baseRef: BranchName.optional(),

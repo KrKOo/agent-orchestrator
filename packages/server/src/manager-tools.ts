@@ -4,17 +4,23 @@
 import {
   fetchedBranchRef,
   integrationBranch,
+  integrationKey,
   isGitHubInput,
   isSafeBranch,
+  isWritableWorktree,
   materializeFlow,
   ORCH_BRANCH_PREFIX,
+  sameRepo,
   scratchRepoName,
+  taskRepoRef,
   validateFlow,
   wrapUntrustedData,
   type FlowDefinition,
   type ManagerToolCall,
   type RunOverrides,
+  type TaskRepo,
   type TaskScratchRepo,
+  type WorkspaceSpec,
 } from "@orch/protocol";
 import { and, asc, eq } from "drizzle-orm";
 import { posix } from "node:path";
@@ -51,11 +57,6 @@ export type ManagerToolDeps = AppDeps;
 
 type TaskRecord = typeof schema.tasks.$inferSelect;
 type RunRecord = typeof runs.$inferSelect;
-
-/** Repo key comparison: GitHub owners and repo names are case-insensitive. */
-function sameRepo(a: string, b: string): boolean {
-  return a.toLowerCase() === b.toLowerCase();
-}
 
 /**
  * True when `path` equals `root` or lies below it after normalisation (trailing slashes ignored). A path with a
@@ -124,28 +125,38 @@ function childRun(deps: ManagerToolDeps, scope: ManagerScope, runId: string): Ru
   return child;
 }
 
-/** The task repo whose local clone contains `path`, or null. */
-function repoForPath(task: TaskRecord, path: string): TaskRecord["settings"]["repos"][number] | null {
-  return task.settings.repos.find((r) => underPath(path, r.localPath)) ?? null;
+/**
+ * The task repo a run in `ws` works on, or null. A repo has one mode: with a `localPath` only `local_path` workspaces
+ * inside that clone are it, without one only the `github_repo` workspace of the same host and name. `ws` must be the
+ * materialized workspace when a run is judged, since inputs can set it.
+ */
+function repoForWorkspace(task: TaskRecord, ws: WorkspaceSpec): TaskRepo | null {
+  const { repos } = task.settings;
+  switch (ws.kind) {
+    case "local_path":
+      return repos.find((r) => r.localPath !== undefined && underPath(ws.path, r.localPath)) ?? null;
+    case "github_repo":
+      return repos.find((r) => r.localPath === undefined && sameRepo(taskRepoRef(r), ws)) ?? null;
+    case "github_checkout":
+      return null;
+  }
+}
+
+/** Whether two settings entries are the same repository in the same mode (and clone). */
+function sameTaskRepo(a: TaskRepo | null, b: TaskRepo | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.localPath === b.localPath && sameRepo(taskRepoRef(a), taskRepoRef(b));
 }
 
 /**
- * Flows the manager may see (`list_flows`, `get_flow`): its own and user flows (not other tasks'), whose
- * `local_path` workspace lies in a task repo; PR-checkout flows have no host path. Of the `github_repo` flows only
- * those on the task's scratch repository show: everything else a task run works on is a local repository.
+ * Flows the manager may see (`list_flows`, `get_flow`): its own and user flows (not other tasks') whose workspace is a
+ * task repo (`repoForWorkspace`) or the task's scratch repository. PR-checkout flows name no repository: it comes from
+ * their PR input, checked when a run starts.
  */
 function flowInScope(task: TaskRecord, flow: typeof flows.$inferSelect): boolean {
   if (flow.taskId !== null && flow.taskId !== task.id) return false;
   const ws = flow.definition.workspace;
-  if (ws.kind === "github_repo") return isTaskScratchWorkspace(task, ws);
-  return ws.kind !== "local_path" || repoForPath(task, ws.path) !== null;
-}
-
-/** The task repo `owner/name`, or forbidden. */
-function assertTaskRepo(task: TaskRecord, repo: string): void {
-  if (!task.settings.repos.some((r) => sameRepo(r.github, repo))) {
-    throw new ManagerToolError(`repository ${repo} is not part of this task`);
-  }
+  return ws.kind === "github_checkout" || repoForWorkspace(task, ws) !== null || isTaskScratchWorkspace(task, ws);
 }
 
 /** Truncates one step output quoted in `get_run`. */
@@ -164,19 +175,24 @@ function runText(run: RunRecord, text: string): string {
 }
 
 /**
- * A `local_path` workspace must be (inside) one of the task's repos; returns that repo. A writable one must be
- * a worktree: `direct` + `rw` would let the child change the user's live clone with no branch and no PR to
- * review, outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed. A `github_repo`
- * one must be the task's scratch repository; it has no local clone (null), so its runs get no overrides.
+ * The workspace must be one of the task's repos (`repoForWorkspace`), which is returned, or its scratch repository.
+ * That one (like a PR checkout) returns null, so its runs get no overrides. A writable `local_path` one must be a
+ * worktree: `direct` + `rw` would let the child change the user's live clone with no branch and no PR to review,
+ * outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed.
  */
-function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRecord["settings"]["repos"][number] | null {
-  if (def.workspace.kind === "github_repo" && !isTaskScratchWorkspace(task, def.workspace)) {
-    throw new ManagerToolError("task runs use the task's local repositories or its Gitea scratch repository (create_scratch_repo)");
+function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRepo | null {
+  const ws = def.workspace;
+  if (ws.kind === "github_checkout" || isTaskScratchWorkspace(task, ws)) return null;
+  const repo = repoForWorkspace(task, ws);
+  if (repo === null) {
+    if (ws.kind === "local_path") throw new ManagerToolError(`workspace ${ws.path} is not inside a task repository`);
+    const local = task.settings.repos.find((r) => sameRepo(taskRepoRef(r), ws))?.localPath;
+    if (local !== undefined) throw new ManagerToolError(`task repository ${ws.repo} has a local clone: use a local_path workspace inside ${local}`);
+    throw new ManagerToolError(
+      `workspace repository ${ws.repo} (host ${ws.host ?? "github"}) is neither a repository of this task nor its Gitea scratch repository`,
+    );
   }
-  if (def.workspace.kind !== "local_path") return null;
-  const repo = repoForPath(task, def.workspace.path);
-  if (repo === null) throw new ManagerToolError(`workspace ${def.workspace.path} is not inside a task repository`);
-  if (def.workspace.access === "rw" && def.workspace.isolation !== "worktree") {
+  if (ws.kind === "local_path" && ws.access === "rw" && ws.isolation !== "worktree") {
     throw new ManagerToolError('a writable workspace needs isolation "worktree" (or use access "ro" for a direct mount)');
   }
   return repo;
@@ -185,7 +201,7 @@ function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRecord["sett
 /** Manager-created flows: a task repo or scratch repo workspace, a manual trigger and an allowed network mode. */
 function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   if (def.workspace.kind === "github_checkout") {
-    throw new ManagerToolError("the flow workspace must be a local_path inside a task repository or the task's scratch repository");
+    throw new ManagerToolError("the flow workspace must be a task repository or the task's scratch repository");
   }
   checkWorkspace(task, def);
   if (def.trigger.kind !== "manual") throw new ManagerToolError("manager-created flows cannot have a GitHub trigger");
@@ -220,7 +236,7 @@ function checkGitHubInputs(task: TaskRecord, def: FlowDefinition, inputs: Record
     if (!value || !isGitHubInput(input)) continue;
     const ref = input.type === "github_issue" ? parseIssueUrl(value) : parsePullUrl(value);
     // An unparsable URL is reported by input resolution itself.
-    if (ref) assertTaskRepo(task, ref.repo);
+    if (ref) taskRepo(task, ref.repo);
   }
 }
 
@@ -262,9 +278,10 @@ async function childOverrides(
   deps: ManagerToolDeps,
   runId: string,
   task: TaskRecord,
-  repo: string,
+  entry: TaskRepo,
   base: "integration" | "default" | undefined,
 ): Promise<RunOverrides> {
+  const repo = entry.github;
   const effective = codeRunBase(task, base);
   const t = await deps.credentials.tokenFor(repo, "write");
   if (effective === "default") {
@@ -281,15 +298,15 @@ async function childOverrides(
     if (codeRunBase(taskBeforeWrite(deps, runId, repo), base) !== "integration") throw new ManagerToolError(MERGE_MODE_CHANGED);
     await deps.github.createBranch(t, repo, branch, sha);
   }
-  deps.tasks.noteIntegration(task.id, repo, { branch });
+  deps.tasks.noteIntegration(task.id, integrationKey(entry), { branch });
   return { baseBranch: branch, prBase: branch };
 }
 
 /**
- * Starts one child run. Every `local_path` workspace must be inside a task repo (sent along as
- * `workspaceRoot` for the runner's realpath check), a `github_repo` one must be the task's scratch repository (no
- * overrides: no integration branch there), and issue/PR inputs must point into the task's repos. Code
- * runs (writable worktrees) get branch overrides: `merge === "auto"` defaults to the integration branch (picking
+ * Starts one child run. Its workspace must be a task repo (`checkWorkspace`; a local clone is sent along as
+ * `workspaceRoot` for the runner's realpath check) or the task's scratch repository (no overrides: no integration
+ * branch there), and issue/PR inputs must point into the task's repos. Code runs (writable worktrees and `github_repo`
+ * workspaces of a task repo) get branch overrides: `merge === "auto"` defaults to the integration branch (picking
  * `base: "default"` for a single-change task is the manager's call). Starts of one task are serialized, so the
  * `maxParallelRuns` check and the insert cannot interleave with another start. The checks apply to the flow with
  * the inputs' bindings applied (`runDefinition`), which is also what the run stores.
@@ -317,8 +334,6 @@ async function startChildRun(
     return repo;
   };
   checkScope(task);
-  const ws = definition.workspace;
-  const isCodeRun = ws.kind === "local_path" && ws.isolation === "worktree" && ws.access === "rw";
   const liveScope = () => {
     const live = authorizeScope(deps, scope.run.id).task;
     return { live, repo: checkScope(live) };
@@ -327,11 +342,12 @@ async function startChildRun(
     const { live, repo } = liveScope();
     assertChildCapacity(deps, live);
     // The base the overrides are built for; the final check below compares it against the task as it is then.
-    const base = isCodeRun ? codeRunBase(live, opts.base) : null;
-    const overrides: RunOverrides | undefined =
-      repo === null
-        ? undefined
-        : { workspaceRoot: repo.localPath, ...(isCodeRun ? await childOverrides(deps, scope.run.id, live, repo.github, opts.base) : {}) };
+    const codeRepo = isWritableWorktree(definition.workspace) ? repo : null;
+    const base = codeRepo ? codeRunBase(live, opts.base) : null;
+    const overrides: RunOverrides = {
+      ...(repo?.localPath !== undefined ? { workspaceRoot: repo.localPath } : {}),
+      ...(codeRepo ? await childOverrides(deps, scope.run.id, live, codeRepo, opts.base) : {}),
+    };
     const started = await startRun(
       deps,
       { id: flow.id, version: flow.version, definition },
@@ -343,12 +359,12 @@ async function startChildRun(
           taskId: live.id,
           role: "worker",
           interventionHandler: opts.interventions ?? live.settings.interventions,
-          ...(overrides !== undefined ? { overrides } : {}),
-          // Again after awaiting GitHub (overrides, inputs), right before the run exists: `workspaceRoot` must still
-          // be the clone of a repo of the task, and a code run's base still the one its merge mode allows.
+          ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+          // Again after awaiting GitHub (overrides, inputs), right before the run exists: the workspace must still
+          // be the same repo of the task, and a code run's base still the one its merge mode allows.
           authorize: () => {
             const now = liveScope();
-            if (now.repo?.localPath !== repo?.localPath) {
+            if (!sameTaskRepo(now.repo, repo)) {
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
             if (base !== null && codeRunBase(now.live, opts.base) !== base) throw new ManagerToolError(MERGE_MODE_CHANGED);
@@ -403,9 +419,12 @@ async function pullStatus(deps: ManagerToolDeps, repo: string, number: number) {
   return deps.github.getPullStatus(t, repo, number);
 }
 
-/** The task's entry for repo `owner/name` (its canonical casing keys `tasks.integration`), or forbidden. */
-function taskRepo(task: TaskRecord, repo: string): TaskRecord["settings"]["repos"][number] {
-  const entry = task.settings.repos.find((r) => sameRepo(r.github, repo));
+/**
+ * The task's entry for GitHub repo `owner/name` (its `integrationKey` keys `tasks.integration`), or forbidden. The
+ * tools and inputs naming a repo reach the GitHub API, so a Gitea repo of the same name is not it.
+ */
+function taskRepo(task: TaskRecord, repo: string): TaskRepo {
+  const entry = task.settings.repos.find((r) => sameRepo(taskRepoRef(r), { host: "github", repo }));
   if (!entry) throw new ManagerToolError(`repository ${repo} is not part of this task`);
   return entry;
 }
@@ -416,12 +435,13 @@ function taskRepo(task: TaskRecord, repo: string): TaskRecord["settings"]["repos
  */
 async function mergePr(deps: ManagerToolDeps, scope: ManagerScope, repo: string, number: number): Promise<unknown> {
   const { task } = scope;
-  const { github } = taskRepo(task, repo);
+  const entry = taskRepo(task, repo);
+  const { github } = entry;
   const pr = await pullStatus(deps, github, number);
-  if (!isOrchBranch(pr.head.ref) || pr.head.repo === null || !sameRepo(pr.head.repo, github)) {
+  if (!isOwnOrchHead(pr.head, entry)) {
     throw new ManagerToolError("only orchestrator PRs (head branch orch/*) can be merged");
   }
-  assertTaskPr(deps, task, github, number);
+  assertTaskPr(deps, task, entry, number);
   const t = await deps.credentials.tokenFor(github, "write");
   const integration = integrationBranch(task.id);
   const defaultBranch = await deps.github.getDefaultBranch(t, github);
@@ -452,16 +472,16 @@ async function mergePr(deps: ManagerToolDeps, scope: ManagerScope, repo: string,
  * worker runs opened. `orch/*` alone is not enough: every task (and the user) shares that prefix in a repo, and
  * merging or force-pushing (resolve-conflicts) another task's PR would reach outside this task.
  */
-function assertTaskPr(deps: ManagerToolDeps, task: TaskRecord, repo: string, number: number): void {
-  if (task.integration[repo]?.finalPr?.number === number) return;
+function assertTaskPr(deps: ManagerToolDeps, task: TaskRecord, entry: TaskRepo, number: number): void {
+  if (task.integration[integrationKey(entry)]?.finalPr?.number === number) return;
   const workers = deps.tasks.db.select().from(runs).where(and(eq(runs.taskId, task.id), eq(runs.role, "worker"))).all();
   for (const w of workers) {
     for (const url of childPrUrls(deps.tasks.db, w, ["github_pr"])) {
       const ref = parsePullUrl(url);
-      if (ref !== null && sameRepo(ref.repo, repo) && ref.number === number) return;
+      if (ref !== null && sameRepo({ host: "github", repo: ref.repo }, taskRepoRef(entry)) && ref.number === number) return;
     }
   }
-  throw new ManagerToolError(`PR ${repo}#${number} was not opened by this task`);
+  throw new ManagerToolError(`PR ${entry.github}#${number} was not opened by this task`);
 }
 
 /** Starts the built-in resolve-conflicts run on one orchestrator PR (head `orch/*` in the same repo). */
@@ -469,18 +489,18 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, repo
   const { task } = scope;
   const entry = taskRepo(task, repo);
   const pr = await pullStatus(deps, entry.github, number);
-  if (!isOrchBranch(pr.head.ref) || pr.head.repo === null || !sameRepo(pr.head.repo, entry.github)) {
+  if (!isOwnOrchHead(pr.head, entry)) {
     throw new ManagerToolError("only orchestrator PRs (head branch orch/*) can be resolved");
   }
   if (pr.state !== "open" || pr.merged) throw new ManagerToolError(`PR ${entry.github}#${number} is not open`);
-  assertTaskPr(deps, task, entry.github, number);
-  const definition = resolveConflictsDefinition(entry.localPath, task.settings.managerModels);
+  assertTaskPr(deps, task, entry, number);
+  const definition = resolveConflictsDefinition(entry, task.settings.managerModels);
   const head = overrideBranch(pr.head.ref, "PR head branch");
   const base = overrideBranch(pr.base.ref, "PR base branch");
-  // The worktree starts from the PR head, the base is fetched to rebase onto, and the push goes back to the
+  // The run branch starts from the PR head, the base is fetched to rebase onto, and the push goes back to the
   // head branch with a lease on the fetched head (`orch/*` only, re-checked by the runner).
   const overrides: RunOverrides = {
-    workspaceRoot: entry.localPath,
+    ...(entry.localPath !== undefined ? { workspaceRoot: entry.localPath } : {}),
     baseBranch: head,
     fetchBranches: [base],
     pushBranch: head,
@@ -504,7 +524,7 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, repo
           overrides,
           authorize: () => {
             const now = authorizeScope(deps, scope.run.id).task;
-            if (taskRepo(now, entry.github).localPath !== entry.localPath) {
+            if (!sameTaskRepo(taskRepo(now, entry.github), entry)) {
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
           },
@@ -531,19 +551,21 @@ async function openFinalPr(
   closes: number[],
 ): Promise<unknown> {
   const { task } = scope;
-  const { github } = taskRepo(task, repo);
-  const integration = task.integration[github];
+  const entry = taskRepo(task, repo);
+  const { github } = entry;
+  const key = integrationKey(entry);
+  const integration = task.integration[key];
   if (!integration) throw new ManagerToolError(`${github} has no integration branch yet: no code run started there`);
   if (integration.finalPr) return integration.finalPr;
   const t = await deps.credentials.tokenFor(github, "write");
   const def = await deps.github.getDefaultBranch(t, github);
   const open = await deps.github.findOpenPull(t, github, integration.branch, def);
   if (open) {
-    deps.tasks.noteIntegration(task.id, github, { branch: integration.branch, finalPr: open });
+    deps.tasks.noteIntegration(task.id, key, { branch: integration.branch, finalPr: open });
     return open;
   }
   // After the GitHub reads, right before the PR is opened: the task as it is now (another call may have opened it).
-  const recorded = taskBeforeWrite(deps, scope.run.id, github).integration[github]?.finalPr;
+  const recorded = taskBeforeWrite(deps, scope.run.id, github).integration[key]?.finalPr;
   if (recorded) return recorded;
   const closesLines = [...new Set(closes)].map((n) => `Closes #${n}`).join("\n");
   const created = await deps.github.createPullRequest(t, {
@@ -554,7 +576,7 @@ async function openFinalPr(
     body: neutralizeMentions(closesLines ? `${body}\n\n${closesLines}` : body, GH_BODY_MAX),
     draft: false,
   });
-  deps.tasks.noteIntegration(task.id, github, { branch: integration.branch, finalPr: created });
+  deps.tasks.noteIntegration(task.id, key, { branch: integration.branch, finalPr: created });
   console.log(`[manager] task ${task.id}: opened final PR ${github}#${created.number}`);
   return created;
 }
@@ -690,7 +712,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         // Re-authorized inside the queue (see `startChildRun`): a finished or archived task takes no more runs.
         const live = authorizeScope(deps, scope.run.id).task;
         assertChildCapacity(deps, live);
-        // The retry reuses the stored definition and overrides: its workspace must still be inside a repo of the
+        // The retry reuses the stored definition and overrides: its workspace must still be a repo of the
         // task (or its scratch repository), and the clone it mounts (`workspaceRoot`) still that repo's. A read-only
         // child asks for no GitHub token, so nothing else would stop it from mounting a repo the user removed.
         const repo = checkWorkspace(live, child.definition);
@@ -707,7 +729,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
     }
     // ---- GitHub ----------------------------------------------------------------------------------
     case "create_issue": {
-      assertTaskRepo(task, call.args.repo);
+      taskRepo(task, call.args.repo);
       const t = await deps.credentials.tokenFor(call.args.repo, "comment");
       taskBeforeWrite(deps, scope.run.id, call.args.repo);
       const issue = await deps.github.createIssue(t, call.args.repo, {
@@ -717,7 +739,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
       return { url: issue.url, number: issue.number };
     }
     case "get_issue": {
-      assertTaskRepo(task, call.args.repo);
+      taskRepo(task, call.args.repo);
       const t = await deps.credentials.tokenFor(call.args.repo, "read");
       const ref = parseIssueUrl(`https://github.com/${call.args.repo}/issues/${call.args.number}`);
       if (!ref) throw new ManagerToolError(`invalid issue ${call.args.repo}#${call.args.number}`);
@@ -772,7 +794,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
   }
 }
 
-/** The branch name is an orchestrator branch (`orch/*`). */
-function isOrchBranch(ref: string): boolean {
-  return ref.startsWith(ORCH_BRANCH_PREFIX);
+/** A GitHub PR head that is an orchestrator branch (`orch/*`) of `repo` itself, not of a fork. */
+function isOwnOrchHead(head: { ref: string; repo: string | null }, repo: TaskRepo): boolean {
+  return head.ref.startsWith(ORCH_BRANCH_PREFIX) && head.repo !== null && sameRepo({ host: "github", repo: head.repo }, taskRepoRef(repo));
 }

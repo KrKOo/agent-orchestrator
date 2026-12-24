@@ -132,6 +132,7 @@ describe("matrix config", () => {
     const cfg = parseServerConfig({ matrix: { ...MATRIX, taskSettings } }, "/");
     expect(cfg.matrix?.taskSettings).toEqual({
       ...taskSettings,
+      repos: [{ host: "github", github: "o/r", localPath: "/src/r" }],
       interventions: "manager",
       merge: "auto",
       autoMergeFinal: false,

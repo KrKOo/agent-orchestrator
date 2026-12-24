@@ -3,7 +3,9 @@ import {
   RunnerMessage,
   type RpcResult,
   type RunnerRpcCall,
+  sameRepo,
   type ServerMessage,
+  taskRepoRef,
 } from "@orch/protocol";
 import { and, eq, inArray, max } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -85,14 +87,14 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
   if (!run || run.runnerId !== runnerId || isTerminal(run.status)) return forbidden;
   const gh = run.github;
   // Null for runs outside any task; a task that is gone leaves no repo allowed.
-  const taskRepos =
-    run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos.map((r) => r.github.toLowerCase()) ?? []);
-  const repoAllowed = (repo: string) => taskRepos === null || taskRepos.includes(repo.toLowerCase());
+  const taskRepos = run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos ?? []);
+  // `repo` is a GitHub name in every call below: a Gitea task repository of the same name allows nothing here.
+  const repoAllowed = (repo: string) => taskRepos === null || taskRepos.some((r) => sameRepo(taskRepoRef(r), { host: "github", repo }));
   const ws = run.definition.workspace;
   // A `github_repo` run works on one repository: GitHub tokens and PRs for any other are out of its scope, and so is
   // the GitHub repository that happens to share its Gitea repository's name.
   const workspaceRepoAllowed = (repo: string) =>
-    ws.kind !== "github_repo" || (ws.host !== "gitea" && repo.toLowerCase() === ws.repo.toLowerCase());
+    ws.kind !== "github_repo" || sameRepo(ws, { host: "github", repo });
   try {
     switch (call.method) {
       case "manager.tool": {

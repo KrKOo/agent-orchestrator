@@ -256,11 +256,19 @@ GitHub issues, starts child runs of your flows (or flows it creates for the task
 their pull requests and finally opens one pull request for you to review. It never implements anything itself: it runs in
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
-flows whose workspace lies inside a task repository or is the task's scratch repository).
+flows whose workspace is a task repository or the task's scratch repository).
 
 Task settings (New task form, or `PATCH /api/tasks/:id`):
 
-- `repos`: `{github: "owner/name", localPath}` pairs; `localPath` is the clone on your runner (under its `allowedRoots`).
+- `repos`: `{github: "owner/name", localPath?}` entries (`host` defaults to `github`; `gitea` is not supported yet). Each
+  repository is used in one of two ways:
+  - with `localPath`, the absolute path of a clone on your runner (under its `allowedRoots`): the manager reads that clone,
+    and flows use a `local_path` workspace inside it;
+  - without it, the runner clones the repository from GitHub, so it needs no clone and no `allowedRoots`: the manager reads
+    the default branch as it was when the manager started, and flows use a `github_repo` workspace with that `repo`.
+
+  The manager's brief lists the workspace to use for each repository. A flow with the other kind is refused. Only the first
+  repository is mounted for the manager.
 - `interventions`: who answers child runs' interventions and permission requests by default, `manager` or `user`. A run
   the manager handles shows "The manager is handling this run's requests" with a **Take over** button; the "Needs you"
   count only includes runs you handle.
@@ -269,11 +277,12 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
 - `autoMergeFinal` (default off): let the manager merge into the default branch. Off, you merge the final PR.
 - `managerModels`, `allowNetworkModes` (network modes of flows the manager creates), `maxParallelRuns` (default 3).
 
-**Merging.** Each task gets an integration branch `orch/task-<id>` per repository. Code runs (writable worktree flows)
-start from it and open their PRs into it (per-run overrides; flow definitions stay unchanged). The manager squash-merges
-those PRs one at a time; a conflicting PR goes to the built-in **resolve-conflicts** run, which rebases the PR branch onto
-its base, resolves the conflicts, runs the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever
-force-pushed or merged). Finally the manager opens one PR from the integration branch to the default branch with a
+**Merging.** Each task gets an integration branch `orch/task-<id>` per repository. Code runs (flows on a
+writable worktree of the local clone, or on a writable `github_repo` workspace) start from it and open their PRs into it
+(per-run overrides; flow definitions stay unchanged). The manager squash-merges those PRs one at a time; a conflicting PR
+goes to the built-in **resolve-conflicts** run, which rebases the PR branch onto its base, resolves the conflicts, runs
+the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever force-pushed or merged). Finally the manager
+opens one PR from the integration branch to the default branch with a
 `Closes #n` line per issue — merges into a non-default branch close no issues.
 
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
@@ -303,7 +312,7 @@ or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.js
     "allowedUsers": ["@me:example.org"],
     "notifyRuns": false,
     "taskSettings": {
-      "repos": [{ "github": "acme/app", "localPath": "/srv/repos/app" }],
+      "repos": [{ "github": "acme/app" }],
       "managerModels": { "model": "anthropic/claude-sonnet-4-5" }
     }
   }
@@ -382,8 +391,9 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   e.g. `[permission] GHJKMNPQ permission <request id> — <tool call> — options: allow_once (Allow), reject_once (Reject) →
   !allow GHJKMNPQ#<request> allow_once · !deny GHJKMNPQ#<request>`. Permission requests of runs the user handles raise no
   task event, so they show up only in `!requests`.
-- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). Without it, Matrix can only
-  attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
+- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). As there, a repository without
+  `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. Without `taskSettings`,
+  Matrix can only attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
 single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR

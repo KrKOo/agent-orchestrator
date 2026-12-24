@@ -1,4 +1,4 @@
-import type { TaskScratchRepo, WorkspaceSpec } from "@orch/protocol";
+import { sameRepo, type TaskScratchRepo, type WorkspaceSpec } from "@orch/protocol";
 import type { GiteaConfig } from "../config";
 
 export const GITEA_NOT_CONFIGURED = 'Gitea is not configured on this server (server config "gitea")';
@@ -17,10 +17,10 @@ export function giteaWorkspaceError(config: GiteaConfig | null, ws: WorkspaceSpe
 }
 
 /**
- * True when `ws` is the scratch repository of `task`: the only `github_repo` workspace a task run may use. `ws` must be
- * the materialized workspace when a run is judged, since an input can set its repository.
+ * True when `ws` is the scratch repository of `task`: the only Gitea workspace a task run may use. `ws` must be the
+ * materialized workspace when a run is judged, since an input can set its repository.
  */
 export function isTaskScratchWorkspace(task: { scratchRepo: TaskScratchRepo | null }, ws: WorkspaceSpec): boolean {
-  if (task.scratchRepo === null || ws.kind !== "github_repo" || ws.host !== "gitea") return false;
-  return ws.repo.toLowerCase() === task.scratchRepo.repo.toLowerCase();
+  if (task.scratchRepo === null || ws.kind !== "github_repo") return false;
+  return sameRepo(ws, { host: "gitea", repo: task.scratchRepo.repo });
 }

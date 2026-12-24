@@ -529,12 +529,14 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
   } else if (def.workspace.kind === "github_checkout") {
     return "github_checkout requires a pull request run";
   }
-  // Manager runs: owner trust only, a read-only direct mount, and exactly one prompt step — the manager
-  // never implements anything; every change goes through the manager tools. `direct` matters: a worktree
-  // mounts the worktree and the shared `.git` writable whatever `access` says.
+  // Manager runs: owner trust only, a read-only workspace, and exactly one prompt step — the manager
+  // never implements anything; every change goes through the manager tools. A local clone must be mounted
+  // `direct`: a worktree mounts the worktree and the shared `.git` writable whatever `access` says. An `ro`
+  // `github_repo` run repo is mounted read-only as a whole, `.git` included.
   if (run.manager) {
     if (run.trust !== "owner") return "Manager runs require owner trust";
-    if (def.workspace.kind !== "local_path" || def.workspace.isolation !== "direct" || def.workspace.access !== "ro") {
+    const ws = def.workspace;
+    if (ws.kind === "github_checkout" || ws.access !== "ro" || (ws.kind === "local_path" && ws.isolation !== "direct")) {
       return "Manager runs need a read-only workspace";
     }
     if (def.steps.length !== 1 || def.steps[0]!.kind !== "prompt" || def.steps[0]!.id !== "manager") {
@@ -1743,6 +1745,12 @@ export async function runJob(
     if (def.workspace.kind === "github_checkout") {
       await rm(checkoutDir(deps.config, runId), { recursive: true, force: true }).catch((err) =>
         console.error(`[job ${runId}] checkout cleanup: ${errorText(err)}`),
+      );
+    }
+    // Other run repos stay for a retry; a manager is never retried, and its task starts a new one after every idle exit.
+    if (run.manager && def.workspace.kind === "github_repo") {
+      await rm(join(deps.config.dataDir, "worktrees", runId), { recursive: true, force: true }).catch((err) =>
+        console.error(`[job ${runId}] manager run repo cleanup: ${errorText(err)}`),
       );
     }
   }

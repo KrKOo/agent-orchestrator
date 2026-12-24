@@ -11,6 +11,9 @@ import {
   InterventionChoice,
   interventionMessageValid,
   REPO_RE,
+  RepoHost,
+  type RepoRef,
+  sameRepo,
   wrapUntrustedText,
 } from "./flow";
 
@@ -40,19 +43,55 @@ export function scratchRepoName(taskId: string): string {
   return `scratch-${taskId.toLowerCase()}`;
 }
 
+/**
+ * One repository of a task. Its runs work on it in exactly one way: in the local clone at `localPath`, or, without
+ * one, in a `github_repo` workspace the runner clones itself.
+ */
 export const TaskRepo = z.object({
-  /** GitHub repository `owner/name`. */
-  github: z.string().regex(REPO_RE, 'github must be "owner/name"'),
+  /** Where the repository lives. Stored settings are read back unparsed and older ones lack it: compare with `sameRepo`. */
+  host: RepoHost.default("github"),
+  /** Repository `owner/name` on `host`; the field predates `host` and keeps its name. */
+  github: z
+    .string()
+    .regex(REPO_RE, 'github must be "owner/name"')
+    .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository"),
   /** Absolute host path of the local clone on the task owner's runner (must be under its `allowedRoots`). */
-  localPath: z.string().refine((p) => p.startsWith("/"), "localPath must be absolute"),
+  localPath: z
+    .string()
+    .refine((p) => p.startsWith("/"), "localPath must be absolute")
+    .optional(),
 });
 export type TaskRepo = z.infer<typeof TaskRepo>;
+
+export function taskRepoRef(repo: TaskRepo): RepoRef {
+  return { host: repo.host === "gitea" ? "gitea" : "github", repo: repo.github };
+}
+
+/**
+ * Key of `repo` in `TaskIntegration`: the plain `owner/name` for GitHub, as stored before tasks knew hosts, and
+ * `gitea:owner/name` for Gitea (`:` is not possible in a name).
+ */
+export function integrationKey(repo: TaskRepo): string {
+  return repo.host === "gitea" ? `gitea:${repo.github}` : repo.github;
+}
 
 export const NetworkMode = z.enum(["gateway_only", "allowlist", "open"]);
 
 export const TaskSettings = z.object({
   /** Repositories the task may touch; the first one is the manager's (read-only) workspace. */
-  repos: z.array(TaskRepo).min(1, "list at least one repository").max(10),
+  repos: z
+    .array(TaskRepo)
+    .min(1, "list at least one repository")
+    .max(10)
+    .superRefine((repos, ctx) => {
+      // Two entries of one repository could give it two modes. Several local clones of one were always accepted.
+      for (const [i, repo] of repos.entries()) {
+        if (repo.localPath !== undefined) continue;
+        if (repos.some((other, j) => j !== i && sameRepo(taskRepoRef(other), taskRepoRef(repo)))) {
+          ctx.addIssue({ code: "custom", path: [i], message: `${repo.github} is listed more than once; a repository without localPath can only be listed once` });
+        }
+      }
+    }),
   /** Who answers child runs' interventions and permission requests by default. */
   interventions: z.enum(["manager", "user"]).default("manager"),
   /**
@@ -77,7 +116,7 @@ export const TaskSettings = z.object({
 export type TaskSettings = z.infer<typeof TaskSettings>;
 export type TaskSettingsInput = z.input<typeof TaskSettings>;
 
-/** Per task repo (`owner/name`): its integration branch once created, and the final PR once opened. */
+/** Per task repo (`integrationKey`): its integration branch once created, and the final PR once opened. */
 export const TaskIntegration = z.record(
   z.string(),
   z.object({ branch: z.string(), finalPr: z.object({ number: z.number().int(), url: z.string() }).optional() }),
@@ -257,9 +296,9 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   get_flow: "Get one flow's full definition.",
   validate_flow: "Validate a flow definition without saving it; returns the errors.",
   create_flow:
-    "Save a new flow for this task. Its workspace must be one of the task repositories, or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
+    "Save a new flow for this task. Its workspace must be the one your brief lists for a task repository (kind local_path inside its local clone, or kind github_repo when the runner clones it), or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
   start_run:
-    "Start a child run of a flow. Code-changing runs (worktree workspaces) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default). Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
   list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
   get_run: "Get one child run with its step statuses, (truncated) outputs and pushed scratch branch.",
   respond_intervention:

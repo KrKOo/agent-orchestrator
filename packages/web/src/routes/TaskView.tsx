@@ -1,6 +1,6 @@
 // TaskView: the task chat (manager messages, event notices, ask_user buttons) plus a live "Manager
 // working" strip and a side pane with the task's child runs, settings and actions.
-import { TASK_MESSAGE_MAX, type TaskMessage, type TaskStreamItem } from "@orch/protocol";
+import { integrationKey, TASK_MESSAGE_MAX, type TaskMessage, type TaskStreamItem } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, CheckCircle2, RotateCcw, SendHorizonal } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -348,10 +348,11 @@ function TaskViewInner({ taskId }: { taskId: string }) {
             <h4>Repositories</h4>
             <ul className="task-facts small">
               {task.settings.repos.map((repo) => {
-                const integration = task.integration[repo.github];
+                const integration = task.integration[integrationKey(repo)];
                 return (
-                  <li key={repo.github}>
+                  <li key={`${integrationKey(repo)} ${repo.localPath ?? ""}`}>
                     <span className="mono">{repo.github}</span>
+                    <div className="small muted">{repo.localPath ?? "cloned by the runner"}</div>
                     {integration && (
                       <div className="small muted">
                         integration <span className="mono">{integration.branch}</span>
