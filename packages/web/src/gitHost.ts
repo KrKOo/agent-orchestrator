@@ -1,5 +1,5 @@
 // Pure helpers for where a flow's repository lives: GitHub or the server's own Gitea.
-import { type FlowDefinition, type GiteaInfo, type GitHubRepoWorkspace, STEP_KINDS, type StepKind } from "@orch/protocol";
+import { type FlowDefinition, type GiteaInfo, type GitHubRepoWorkspace, type RepoHost, STEP_KINDS, type StepKind, type TaskRepo } from "@orch/protocol";
 
 type Workspace = FlowDefinition["workspace"];
 type GiteaWorkspace = GitHubRepoWorkspace & { host: "gitea" };
@@ -58,6 +58,13 @@ export function convertPrSteps(before: FlowDefinition, after: FlowDefinition): F
       return step.kind === "gitea_pr" ? { ...step, kind: "github_pr" } : step;
     }),
   };
+}
+
+/** `repo` moved to `host`. A local clone only works for GitHub (the server refuses one on Gitea), so its path goes. */
+export function withRepoHost(repo: TaskRepo, host: RepoHost): TaskRepo {
+  if (host !== "gitea") return { ...repo, host };
+  const { localPath: _, ...rest } = repo;
+  return { ...rest, host };
 }
 
 /** `url` when a browser may open it as a link (http(s)), else null: never a `javascript:` href. */

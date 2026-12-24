@@ -18,6 +18,16 @@ export function StatusChip({ status }: { status: string }) {
   return <span className={`chip chip-${status}`}>{status.replaceAll("_", " ")}</span>;
 }
 
+/** Text that is a link once its target is known. */
+export function MaybeLink({ href, children }: { href: string | null; children: ReactNode }) {
+  if (href === null) return children;
+  return (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  );
+}
+
 /** `owner/name#123` linked to the pull request, plus the short head sha. */
 export function PrLink({ github }: { github: RunGitHubInfo }) {
   return (

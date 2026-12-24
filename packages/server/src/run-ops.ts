@@ -17,8 +17,10 @@ import { and, eq } from "drizzle-orm";
 import { initialPullRunStatus, insertRun, pullRequestInput } from "./createRun";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
+import { GiteaError } from "./gitea/api";
 import { giteaWorkspaceError } from "./gitea/workspace";
-import { GitHubError, parseIssueUrl, parsePullUrl } from "./github/api";
+import { GitHubError, parsePullUrl } from "./github/api";
+import { parseIssueRef, repoApi } from "./repo-api";
 import { isTerminal } from "./runs";
 
 const { runs, runSteps } = schema;
@@ -83,11 +85,11 @@ export function checkRawInputs(
 
 /**
  * Checks raw string inputs against the flow's `InputDef`s (`checkRawInputs`), then resolves `github_issue` and
- * `github_pull_request` URLs (empty: `null`). `untrustedPullSource` reports a fork or first-time-contributor pull
- * request input.
+ * `github_pull_request` URLs (empty: `null`). An issue may also be one on the configured Gitea, in its organization;
+ * pull requests are GitHub only. `untrustedPullSource` reports a fork or first-time-contributor pull request input.
  */
 export async function resolveInputs(
-  deps: Pick<AppDeps, "credentials" | "github">,
+  deps: Pick<AppDeps, "config" | "credentials" | "github" | "gitea">,
   defs: InputDef[],
   raw: Record<string, string>,
 ): Promise<InputResolution> {
@@ -105,11 +107,11 @@ export async function resolveInputs(
     }
     try {
       const resolved = await fetchGitHubInput(deps, d.type, value);
+      if (!resolved) return { ok: false, status: 400, body: { error: invalidUrl(d.type, deps.gitea !== null) } };
       inputs[d.key] = resolved.value;
       untrustedPullSource ||= resolved.untrustedSource;
     } catch (err) {
-      if (!(err instanceof GitHubError)) throw err;
-      if (err.message === INVALID_URL[d.type]) return { ok: false, status: 400, body: { error: err.message } };
+      if (!(err instanceof GitHubError || err instanceof GiteaError)) throw err;
       const clientSide = err.status >= 400 && err.status < 500;
       return { ok: false, status: clientSide ? 400 : 502, body: { error: `inputs.${d.key}: ${err.message}` } };
     }
@@ -117,15 +119,24 @@ export async function resolveInputs(
   return { ok: true, inputs: Object.fromEntries(defs.map((d) => [d.key, inputs[d.key]])), untrustedPullSource };
 }
 
-const INVALID_URL = { github_issue: "Invalid GitHub issue URL", github_pull_request: "Invalid GitHub pull request URL" } as const;
+function invalidUrl(type: "github_issue" | "github_pull_request", gitea: boolean): string {
+  if (type === "github_pull_request") return "Invalid GitHub pull request URL";
+  return gitea ? "Invalid GitHub or Gitea issue URL" : "Invalid GitHub issue URL";
+}
 
+/** The issue or pull request at `url`, or null when it is not the URL of one. */
 async function fetchGitHubInput(
-  deps: Pick<AppDeps, "credentials" | "github">,
+  deps: Pick<AppDeps, "config" | "credentials" | "github" | "gitea">,
   type: "github_issue" | "github_pull_request",
   url: string,
-): Promise<{ value: GitHubIssueInput | PullRequestInput; untrustedSource: boolean }> {
-  const ref = type === "github_issue" ? parseIssueUrl(url) : parsePullUrl(url);
-  if (!ref) throw new GitHubError(INVALID_URL[type], 0);
+): Promise<{ value: GitHubIssueInput | PullRequestInput; untrustedSource: boolean } | null> {
+  const ref = type === "github_issue" ? parseIssueRef(deps.config.gitea, url) : parsePullUrl(url);
+  if (!ref) return null;
+  if (ref.host === "gitea") {
+    const issue = await (await repoApi(deps, ref, "read")).getIssue(ref.number);
+    const value: GitHubIssueInput = { host: "gitea", url: issue.url, repo: ref.repo, number: issue.number, title: issue.title, body: issue.body };
+    return { value, untrustedSource: false };
+  }
   // A repo the App cannot access is a 4xx GitHubError (an input problem); other credential failures are server errors.
   const token = deps.credentials.configured ? await deps.credentials.tokenFor(ref.repo, "read") : null;
   if (type === "github_issue") return { value: await deps.github.getIssue(ref, token), untrustedSource: false };

@@ -44,6 +44,8 @@ export interface DepsOptions {
   matrixFetch?: typeof fetch;
   /** `fetch` of the Gitea API client; tests inject a fake. */
   giteaFetch?: typeof fetch;
+  /** Pause between the Gitea client's re-reads of an unsettled pull request; tests set 0. */
+  giteaRecheckMs?: number;
 }
 
 /**
@@ -59,7 +61,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   // The task service starts manager runs through the whole deps object, which does not exist yet at
   // construction time; the closure reads it lazily on the first call.
   const deps = {} as AppDeps;
-  const tasks = new TaskService({ db, hub, startManagerRun: (task) => startManagerRun(deps, task) });
+  const tasks = new TaskService({ db, hub, gitea: config.gitea, startManagerRun: (task) => startManagerRun(deps, task) });
   const manager = new ManagerService(tasks);
   deps.config = config;
   deps.db = db;
@@ -71,7 +73,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.credentials = opts.credentials ?? credentialsFromConfig(gh);
   deps.github = opts.github ?? (gh ? new GitHubApi(fetch, gh.apiBaseUrl, gh.webBaseUrl) : new GitHubApi());
   deps.webhooks = gh?.kind === "app" ? new Webhooks({ secret: gh.webhookSecret }) : null;
-  deps.gitea = config.gitea ? new GiteaApi(config.gitea.url, config.gitea.token, opts.giteaFetch) : null;
+  deps.gitea = config.gitea ? new GiteaApi(config.gitea.url, config.gitea.token, opts.giteaFetch, opts.giteaRecheckMs) : null;
   deps.webDist = opts.webDist ?? DEFAULT_WEB_DIST;
   deps.themes = new ThemeStore(opts.builtinThemesDir ?? DEFAULT_THEMES_DIR, config.ui.themesDir);
   deps.tasks = tasks;

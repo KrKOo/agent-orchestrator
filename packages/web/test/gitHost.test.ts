@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type FlowDefinition, FlowDefinition as FlowDefinitionSchema, type FlowDefinitionInput, STEP_KINDS } from "@orch/protocol";
 import { withTrigger, withWorkspaceKind } from "../src/components/InputsPanel";
-import { branchUrl, hostOptions, httpUrl, isGitea, pullNumber, pullUrl, repoUrl, stepKindsFor, workspaceLabel } from "../src/gitHost";
+import { branchUrl, hostOptions, httpUrl, isGitea, pullNumber, pullUrl, repoUrl, stepKindsFor, withRepoHost, workspaceLabel } from "../src/gitHost";
 
 const GITEA = { url: "https://git.test/prefix", org: "orch" };
 
@@ -83,6 +83,12 @@ describe("switching the workspace", () => {
     const wrong = { ...flow("gitea"), steps: flow("github").steps };
     expect(withWorkspaceKind(wrong, "gitea")).toBe(wrong);
   });
+});
+
+test("withRepoHost drops the local clone on Gitea, where the server refuses one", () => {
+  const local = { host: "github", github: "orch/app", localPath: "/src/app" } as const;
+  expect(withRepoHost(local, "gitea")).toStrictEqual({ host: "gitea", github: "orch/app" });
+  expect(withRepoHost(local, "github")).toStrictEqual(local);
 });
 
 describe("Gitea links", () => {

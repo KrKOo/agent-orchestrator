@@ -3,6 +3,9 @@
 // rows with `seq > inboxAckedSeq` are unconsumed. The manager itself is a run (`runs.role = "manager"`).
 import {
   integrationBranch,
+  sameRepo,
+  scratchRepoName,
+  taskRepoRef,
   validateFlow,
   UNTRUSTED_PREAMBLE,
   wrapUntrustedData,
@@ -25,8 +28,10 @@ import {
 import { and, asc, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskRepoWorkspace } from "./builtin-flows";
+import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
 import { schema, type Db, type Tx } from "./db";
+import { GITEA_NOT_CONFIGURED, giteaRepoError } from "./gitea/workspace";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
@@ -107,7 +112,7 @@ export function appendTaskMessage(db: Db, values: Omit<typeof taskMessages.$infe
  * The manager's system prompt: its step prompt. The runner renders the brief after it on the first
  * turn, so this explains role and rules; the brief carries the current state.
  */
-export const MANAGER_SYSTEM_PROMPT = `You are the manager agent of an orchestrator task: you plan the work, split it into child runs and GitHub issues, and drive those runs to completion. You never implement anything yourself: your workspace is read-only, and every change you make goes through your tools.
+export const MANAGER_SYSTEM_PROMPT = `You are the manager agent of an orchestrator task: you plan the work, split it into child runs and issues, and drive those runs to completion. You never implement anything yourself: your workspace is read-only, and every change you make goes through your tools.
 
 Rules:
 - Plan first, then start child runs with \`start_run\`. Watch them with \`list_runs\`/\`get_run\`; answer their questions with \`respond_intervention\`/\`respond_permission\`; cancel or retry with \`cancel_run\`/\`retry_run\`.
@@ -139,10 +144,21 @@ export function managerDefinition(task: TaskRecord): FlowDefinition {
   return v.flow;
 }
 
-/** Settings this server cannot run yet, as a `TaskError`; checked wherever settings are set, not where they are read. */
-function assertSupportedRepos(settings: TaskSettings): void {
-  const gitea = settings.repos.find((r) => r.host === "gitea");
-  if (gitea) throw new TaskError(`Repository ${gitea.github}: task repositories on Gitea (host "gitea") are not supported yet; use a GitHub repository`);
+/**
+ * Gitea repositories this server cannot use for task `taskId`, as a `TaskError`; checked wherever settings are set. Runs
+ * are checked again on their materialized workspace, since the server config may change later. The task's own scratch
+ * repository is refused: its runs get no integration branch, so it cannot be a project repository too.
+ */
+function assertUsableRepos(settings: TaskSettings, taskId: string, gitea: GiteaConfig | null): void {
+  for (const repo of settings.repos) {
+    if (repo.host !== "gitea") continue;
+    if (!gitea) throw new TaskError(`Repository ${repo.github}: ${GITEA_NOT_CONFIGURED}`);
+    const orgError = giteaRepoError(gitea, repo.github);
+    if (orgError !== null) throw new TaskError(`Repository ${orgError}`);
+    if (sameRepo(taskRepoRef(repo), { host: "gitea", repo: `${gitea.org}/${scratchRepoName(taskId)}` })) {
+      throw new TaskError(`Repository ${repo.github} is this task's scratch repository; it cannot be a task repository too`);
+    }
+  }
 }
 
 /** The wrapper `wrapUntrustedData` puts around untrusted text (it escapes any such tag inside the text). */
@@ -183,8 +199,8 @@ function inboxBatches(items: TaskMessage[]): TaskMessage[][] {
 
 /**
  * The PR URLs a child run's PR steps produced (each step's output is its PR URL), in step order. A flow may open
- * several PRs, so every step counts, not just the first. Callers that act on the PRs through GitHub pass
- * `["github_pr"]`: a Gitea PR URL can look exactly like a GitHub one.
+ * several PRs, so every step counts, not just the first. Callers that act on the PRs ask for one step kind at a time:
+ * only the kind tells the host, a Gitea PR URL can look exactly like a GitHub one.
  */
 export function childPrUrls(db: Db, run: RunRecord, kinds: readonly ("github_pr" | "gitea_pr")[] = ["github_pr", "gitea_pr"]): string[] {
   const ids = run.definition.steps.filter((s) => kinds.some((kind) => kind === s.kind)).map((s) => s.id);
@@ -229,8 +245,15 @@ function reposBrief(repos: TaskRepo[]): string {
     first.localPath === undefined
       ? `Your own workspace is a read-only checkout of ${first.github}'s default branch as it was when you started; it does not follow later merges.`
       : `Your own workspace is the local clone of ${first.github}, read-only.`;
+  const gitea = repos.some((r) => r.host === "gitea")
+    ? `
+On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same fields as \`github_pr\`). Closing keywords there depend on the base of the worker pull request. Into the integration branch: leave \`Closes #n\` out (Gitea would close the issue on that merge already, so the server disables it) and pass the issues to \`open_final_pr\` as \`closes\`. Into the default branch (direct mode, or \`base: "default"\`): there is no final pull request, so tell the worker to put one \`Closes #n\` line per issue it completes into the pull request body. Run \`resolve_conflicts\` there only when a pull request is \`dirty\` or \`behind\`, or when \`merge_pr\` was refused and it is \`unknown\` with \`outdated: true\` (its base may require up-to-date branches). Never for \`blocked\`: a rebase supplies no missing approval or check, so wait for the checks or ask the user.`
+    : "";
+  const twins = repos.some((r) => r.host === "gitea" && repos.some((o) => o.host !== "gitea" && o.github.toLowerCase() === r.github.toLowerCase()))
+    ? "\nTwo of them have the same name on GitHub and Gitea: pass `host` to every tool that takes `repo`."
+    : "";
   return `${lines.join("\n")}
-${own}${repos.length > 1 ? " The other repositories are not mounted: read them through read-only runs." : ""}`;
+${own}${repos.length > 1 ? " The other repositories are not mounted: read them through read-only runs." : ""}${gitea}${twins}`;
 }
 
 /**
@@ -240,9 +263,10 @@ ${own}${repos.length > 1 ? " The other repositories are not mounted: read them t
  */
 export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[], giteaConfigured: boolean): string {
   const s = task.settings;
-  const integration = Object.entries(task.integration).map(([repo, e]) => {
+  const integration = Object.entries(task.integration).map(([key, e]) => {
     const pr = e.finalPr ? `; final PR #${e.finalPr.number}: ${e.finalPr.url}` : "";
-    return `- ${repo}: branch ${e.branch}${pr}`;
+    // The manager copies the name into tool calls, which take `owner/name` (see `integrationKey`).
+    return `- ${key.startsWith("gitea:") ? `${key.slice("gitea:".length)} (Gitea)` : key}: branch ${e.branch}${pr}`;
   });
   const ledger = childRuns.map((r) => {
     const prs = childPrUrls(db, r);
@@ -331,6 +355,8 @@ export function startManagerRun(deps: AppDeps, task: TaskRecord): void {
 export interface TaskServiceDeps {
   db: Db;
   hub: Hub;
+  /** The configured Gitea; task repositories on it must be in its organization. */
+  gitea: GiteaConfig | null;
   startManagerRun: (task: TaskRecord) => void;
 }
 
@@ -463,10 +489,11 @@ export class TaskService {
    * dedupe and room binding) commits or rolls back together with it.
    */
   create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
-    assertSupportedRepos(body.settings);
     const now = Date.now();
+    const id = ulid();
+    assertUsableRepos(body.settings, id, this.deps.gitea);
     const task: TaskRecord = {
-      id: ulid(),
+      id,
       title: body.title,
       status: "active",
       createdBy,
@@ -499,7 +526,7 @@ export class TaskService {
     const task = this.get(id);
     if (!task) return null;
     if (body.settings !== undefined) {
-      assertSupportedRepos(body.settings);
+      assertUsableRepos(body.settings, id, this.deps.gitea);
       managerDefinition({ ...task, settings: body.settings });
     }
     const set: Partial<typeof tasks.$inferInsert> = { updatedAt: Date.now() };

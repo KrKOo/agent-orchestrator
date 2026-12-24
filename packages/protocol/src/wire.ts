@@ -18,8 +18,10 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  *     `gitea.token` and `gitea.createPullRequest` RPCs.
  * 12: `run.pushed` events and `AssignedRun.pushedHead` (a step-0 retry on another runner can replace the run's branch).
  * 13: manager runs on a read-only `github_repo` workspace (an older runner rejects them).
+ * 14: task repositories on Gitea: manager tools take `host` (an older runner drops it, so a manager could not name a
+ *     repository both hosts have).
  */
-export const WIRE_PROTOCOL = 13;
+export const WIRE_PROTOCOL = 14;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;

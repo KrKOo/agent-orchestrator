@@ -1,5 +1,5 @@
 // Tasks: a chat with a manager agent that plans work and drives child runs. List + "New task" form.
-import type { TaskRepo, TaskSettings } from "@orch/protocol";
+import type { GiteaInfo, RepoHost, TaskRepo, TaskSettings } from "@orch/protocol";
 import { TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessagesSquare, Plus, Trash2 } from "lucide-react";
@@ -9,15 +9,21 @@ import { ApiRequestError, api, errorMessage } from "../api";
 import { PathPicker } from "../components/PathPicker";
 import { HarnessModelPickers } from "../components/ModelPickers";
 import { useToast } from "../components/Toast";
+import { withRepoHost } from "../gitHost";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
 
-/** One repo row of the form: GitHub `owner/name` and, optionally, the host path of a local clone. */
+/**
+ * One repo row of the form: `owner/name` and, on GitHub, optionally the host path of a local clone. The host select
+ * only shows when the server has a Gitea.
+ */
 function RepoRow({
   repo,
+  gitea,
   onChange,
   onRemove,
 }: {
   repo: TaskRepo;
+  gitea: GiteaInfo | null | undefined;
   onChange: (repo: TaskRepo) => void;
   onRemove: () => void;
 }) {
@@ -29,25 +35,37 @@ function RepoRow({
   };
   return (
     <div className="row gap wrap">
+      {gitea && (
+        <select aria-label="Repository host" value={repo.host} onChange={(e) => onChange(withRepoHost(repo, e.target.value as RepoHost))}>
+          <option value="github">GitHub</option>
+          <option value="gitea">Gitea</option>
+        </select>
+      )}
       <input
         type="text"
-        placeholder="owner/name"
-        aria-label="GitHub repository"
+        placeholder={repo.host === "gitea" ? `${gitea?.org ?? "organization"}/name` : "owner/name"}
+        aria-label={repo.host === "gitea" ? "Gitea repository" : "GitHub repository"}
         className="mono"
         value={repo.github}
         onChange={(e) => onChange({ ...repo, github: e.target.value })}
       />
-      <input
-        type="text"
-        placeholder="/absolute/path/to/clone (optional)"
-        aria-label="Local clone path (optional)"
-        className="mono grow"
-        value={repo.localPath ?? ""}
-        onChange={(e) => setLocalPath(e.target.value)}
-      />
-      <button type="button" className="btn small" onClick={() => setPicking(true)}>
-        Browse…
-      </button>
+      {repo.host === "gitea" ? (
+        <span className="grow small muted">cloned by the runner</span>
+      ) : (
+        <>
+          <input
+            type="text"
+            placeholder="/absolute/path/to/clone (optional)"
+            aria-label="Local clone path (optional)"
+            className="mono grow"
+            value={repo.localPath ?? ""}
+            onChange={(e) => setLocalPath(e.target.value)}
+          />
+          <button type="button" className="btn small" onClick={() => setPicking(true)}>
+            Browse…
+          </button>
+        </>
+      )}
       <button type="button" className="icon-btn" aria-label="Remove repository" onClick={onRemove}>
         <Trash2 size={14} aria-hidden />
       </button>
@@ -85,6 +103,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const toast = useToast();
   const navigate = useNavigate();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: api.catalog });
+  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea });
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
   const [settings, setSettings] = useState<TaskSettings>(defaultSettings);
@@ -155,11 +174,20 @@ function NewTask({ onClose }: { onClose: () => void }) {
         </label>
         <div className="field">
           <span>Repositories (the first one is the manager's read-only workspace)</span>
-          <p className="small muted">Without a local path the runner clones the repository from GitHub.</p>
+          <p className="small muted">
+            Without a local path the runner clones the repository.
+            {gitea.data && (
+              <>
+                {" "}
+                Gitea repositories must be in the organization <span className="mono">{gitea.data.org}</span>.
+              </>
+            )}
+          </p>
           {settings.repos.map((repo, i) => (
             <RepoRow
               key={i}
               repo={repo}
+              gitea={gitea.data}
               onChange={(next) =>
                 setSettings({ ...settings, repos: settings.repos.map((r, j) => (j === i ? next : r)) })
               }
@@ -313,7 +341,7 @@ export function Tasks() {
                 </Link>
               </div>
               <div role="cell" className="cell-meta small muted">
-                {t.settings.repos.map((r) => r.github).join(", ")}
+                {t.settings.repos.map((r) => (r.host === "gitea" ? `gitea: ${r.github}` : r.github)).join(", ")}
               </div>
               <div role="cell" className="cell-created">
                 <RelativeTime ts={t.updatedAt} />

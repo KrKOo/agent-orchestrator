@@ -147,15 +147,19 @@ Accounts → orch-bot), or rotate it by generating a new one first.
 
 ```sh
 $gc exec gitea gitea --config /etc/gitea/app.ini admin user generate-access-token \
-  --username orch-bot --token-name orch-server --scopes write:repository,write:organization --raw
+  --username orch-bot --token-name orch-server --scopes write:repository,write:issue,write:organization --raw
 ```
 
+`write:issue` is for tasks on Gitea repositories (the manager reads, creates and comments on issues) and for runs with a
+Gitea issue as input; a token created without it needs replacing.
 `write:organization` and the team's right to create repositories are for the task scratch repositories
 (`scratch-<task id>`); without them the manager's `create_scratch_repo` fails, with Gitea's error. Scratch repositories
 are never deleted automatically.
 
 These scopes follow Gitea's documentation and have not been checked against a live instance. Before relying on them, run
-one flow that pushes and opens a pull request, and one task that creates a scratch repository.
+one flow that pushes and opens a pull request, one task that creates a scratch repository, and one task on a Gitea
+repository that creates an issue and merges a pull request. The bot's team needs the repository's issues and pull
+requests units with Write, and must be allowed to merge into `orch/task-*` branches.
 
 ### Manual pushes from a runner host (optional)
 
