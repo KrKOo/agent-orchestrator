@@ -323,8 +323,8 @@ the issue scope: see [Server token](deploy/gitea/README.md#server-token).
 work on a private copy of that public GitHub repository, `<org>/copy-<task id>-<name>-<hash>`. The server clones the
 upstream without credentials and pushes its branches and tags there; pull request refs and Git LFS objects are not copied,
 and later upstream commits do not arrive. The setting is stored as `{host: "gitea", github: "<the copy>", upstream:
-"owner/name"}`; send it back like that when you change the settings. There is no field for it in the New task form: use the
-API or `matrix.taskSettings`, or ask the manager in the chat to work on the repository, which adds the copy with `import_repo`.
+"owner/name"}`; send it back like that when you change the settings. In the New task form, tick **Work in a private copy** on
+a GitHub repository, or ask the manager in the chat to work on the repository, which adds the copy with `import_repo`.
 
 - None of the task's own runs starts on a copy before it is complete. If it is the first repository, the manager waits for
   it too. Flows you start yourself are not checked: do not point one at an unfinished copy, since the server overwrites the
@@ -352,6 +352,17 @@ The handoff over the API (`upstream` in any casing; also for done and archived t
 
 Both need a session (`401`) and answer errors as `{error}`. If you merge the final PR and the work goes on, the patch does not
 include the later commits.
+
+**Take to GitHub.** Once a copy has a final pull request, the task page shows **Take to GitHub** next to it, also on done and
+archived tasks. It leads you through opening the pull request on GitHub yourself:
+
+1. Review the final pull request on Gitea.
+2. Download the patch.
+3. Apply it to your own fork with the commands shown, for `gh` or plain `git`. The patch applies to the commit that was
+   copied, so it also works when the upstream has moved since. Rebasing onto the latest upstream before you push is optional.
+4. Open the pull request with the prefilled link. A text too long for the link is left out: copy it from the dialog.
+
+The dialog keeps your GitHub name in this browser only.
 
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
 private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through
