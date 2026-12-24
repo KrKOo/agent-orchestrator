@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, normalize, sep } from "node:path";
-import { THEME_COOKIE, type MeResponse, type ThemesResponse } from "@orch/protocol";
+import { THEME_COOKIE, type GiteaInfo, type MeResponse, type ThemesResponse } from "@orch/protocol";
 import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
@@ -168,6 +168,12 @@ export function createApp(deps: AppDeps): Hono {
       // A configured theme whose file is gone is served as the built-in default; say so.
       defaultTheme: theme !== null && deps.themes.resolve(theme) !== null ? theme : null,
     };
+    return c.json(res);
+  });
+  app.get("/api/gitea", (c) => {
+    const { gitea } = deps.config;
+    // Field by field: the config object also holds the token.
+    const res: GiteaInfo | null = gitea ? { url: gitea.url, org: gitea.org } : null;
     return c.json(res);
   });
 

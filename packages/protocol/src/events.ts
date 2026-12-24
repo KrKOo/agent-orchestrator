@@ -74,7 +74,7 @@ export const RunEvent = z.discriminatedUnion("type", [
     payload: z.object({
       status: RunStatus,
       error: z.string().optional(),
-      /** Set on `running`: host workspace (worktree or direct path), orchestrator branch, and GitHub origin repo if any. */
+      /** Set on `running`: host workspace (worktree or direct path), orchestrator branch, and origin repo if any. */
       workspace: z.object({ path: z.string(), branch: z.string().optional(), repo: z.string().optional() }).optional(),
       /** Set on the server's retry `queued` event: steps from this one on were reset to pending. */
       resumeFromStepId: z.string().optional(),

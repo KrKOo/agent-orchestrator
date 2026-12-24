@@ -1,7 +1,7 @@
-import { type HarnessModels, isAgentStep, isBuiltinFlowId, loopRanges, RETRYABLE_STATUSES, type RunStatus, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
+import { type HarnessModels, isAgentStep, isBuiltinFlowId, loopRanges, type PushedHead, RETRYABLE_STATUSES, type RunStatus, shellQuote, TERMINAL_STATUSES, type Finding, type RunDetail, type WorkspaceInfo } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis, ListOrdered, PanelRight, RotateCcw, UserRound, X } from "lucide-react";
-import { type RefObject, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { ElicitationPanel } from "../components/ElicitationPanel";
@@ -13,6 +13,7 @@ import { KIND_LABEL } from "../components/StepPanel";
 import { SubagentTranscript } from "../components/Subagents";
 import { StepResult, Transcript } from "../components/Transcript";
 import { useToast } from "../components/Toast";
+import { branchUrl, isGitea, pullNumber, pullUrl, repoUrl, workspaceLabel } from "../gitHost";
 import { applyRunEvents, initialRunViewState, type LogLine, type StepView, type SubagentView } from "../runState";
 import { pendingRequest } from "../runRequests";
 import {
@@ -292,6 +293,17 @@ function RunViewInner({ runId }: { runId: string }) {
   const selectedRow = selectedId !== null ? stepRows.get(selectedId) : undefined;
   // Live stream first; a reloaded (or already terminal) run falls back to the persisted workspace.
   const workspace = state.workspace ?? run.workspace ?? undefined;
+  // Live stream first here too; the row also has a push whose event was dropped as a duplicate.
+  const pushedHead = state.pushedHead ?? run.pushedHead ?? undefined;
+  /** Numbers of the pull requests the run's `gitea_pr` steps opened; a second step may report the same open one. */
+  const giteaPulls = [
+    ...new Set(
+      steps.flatMap((s) => {
+        if (s.kind !== "gitea_pr" || stepStatus(s.id) !== "succeeded") return [];
+        return pullNumber(state.steps[s.id]?.output ?? stepRows.get(s.id)?.output ?? "") ?? [];
+      }),
+    ),
+  ];
   // Step index → counter of its innermost enclosing loop that has repeated (nested bodies shrink, so smaller
   // ends are inner), or undefined while none has. Same rule as the runner's `step.started` iteration dividers.
   const ranges = loopRanges(run.definition);
@@ -706,6 +718,8 @@ function RunViewInner({ runId }: { runId: string }) {
           run={run}
           status={status ?? run.status}
           workspace={workspace}
+          pushedHead={pushedHead}
+          giteaPulls={giteaPulls}
           onClose={() => setDetailsOpen(false)}
         />
       </div>
@@ -761,6 +775,8 @@ function RunDetails({
   run,
   status,
   workspace,
+  pushedHead,
+  giteaPulls,
   onClose,
 }: {
   open: boolean;
@@ -771,12 +787,21 @@ function RunDetails({
   /** Live status (the event stream's, else the fetched run's). */
   status: RunStatus;
   workspace: WorkspaceInfo | undefined;
+  pushedHead: PushedHead | undefined;
+  giteaPulls: number[];
   onClose: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const refs = useRef([panelRef, toggleRef]).current;
   useDismiss(open && dismissable, onClose, refs);
+  const repoWs = run.definition.workspace.kind === "github_repo" ? run.definition.workspace : undefined;
+  const onGitea = repoWs !== undefined && isGitea(repoWs);
+  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea, enabled: open && onGitea });
   if (!open) return null;
+  const giteaRepoUrl = onGitea ? repoUrl(gitea.data, repoWs.repo) : null;
+  // The branch is only on Gitea once the run pushed it.
+  const giteaBranchUrl = onGitea && pushedHead ? branchUrl(gitea.data, repoWs.repo, pushedHead.branch) : null;
+  const giteaRemote = giteaRepoUrl !== null && pushedHead ? { url: `${giteaRepoUrl}.git`, branch: pushedHead.branch } : null;
   return (
     <aside ref={panelRef} className="run-details" aria-label="Run details">
       <div className="run-details-head">
@@ -800,15 +825,22 @@ function RunDetails({
               </span>
               {workspace.branch && (
                 <span className="mono tag" title="Branch the run created">
-                  {workspace.branch}
+                  <MaybeLink href={giteaBranchUrl}>{workspace.branch}</MaybeLink>
                 </span>
               )}
               {workspace.repo && (
-                <span className="mono tag" title="GitHub origin repo">
-                  {workspace.repo}
+                <span className="mono tag" title={onGitea ? "Gitea repository" : "GitHub origin repo"}>
+                  <MaybeLink href={giteaRepoUrl}>{repoWs ? workspaceLabel(repoWs) : workspace.repo}</MaybeLink>
                 </span>
               )}
-              <CopyButton value={checkoutCommand(workspace)} title="Copy a git command that checks this branch out locally" />
+              <CopyButton
+                value={checkoutCommand(workspace, onGitea ? giteaRemote : undefined)}
+                title={
+                  onGitea && !giteaRemote
+                    ? "Copy a command that opens the workspace on the runner (nothing to fetch from Gitea yet)"
+                    : "Copy a git command that checks this branch out locally"
+                }
+              />
             </div>
           ) : (
             <span className="muted">preparing…</span>
@@ -824,13 +856,21 @@ function RunDetails({
             const refs = githubRefsOf(run);
             // The PR the run is attached to is already linked in the header; list the rest here.
             const others = refs.filter((ref) => !(run.github && ref.kind === "pull_request" && ref.repo === run.github.repo && ref.number === run.github.number));
-            if (!run.github && others.length === 0) return <span className="muted">none</span>;
+            if (!run.github && others.length === 0 && giteaPulls.length === 0) return <span className="muted">none</span>;
             return (
               <div className="row gap wrap">
                 {run.github && <PrLink github={run.github} />}
                 {others.map((ref) => (
                   <IssueLink key={ref.url} githubRef={ref} />
                 ))}
+                {onGitea &&
+                  giteaPulls.map((n) => (
+                    <span key={n} className="pr-link">
+                      <MaybeLink href={pullUrl(gitea.data, repoWs.repo, n)}>
+                        {repoWs.repo}#{n}
+                      </MaybeLink>
+                    </span>
+                  ))}
               </div>
             );
           })()}
@@ -860,6 +900,16 @@ function RunDetails({
         </div>
       </div>
     </aside>
+  );
+}
+
+/** Text that is a link once its target is known. */
+function MaybeLink({ href, children }: { href: string | null; children: ReactNode }) {
+  if (href === null) return children;
+  return (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
   );
 }
 
@@ -967,9 +1017,16 @@ function SandboxLog({ logs }: { logs: LogLine[] }) {
 }
 
 /** A single command that reproduces the run's workspace locally: for worktrees, a checkout of
- * the orchestrator branch; otherwise a plain `cd` into the (shared) workspace path. */
-export function checkoutCommand(ws: WorkspaceInfo): string {
-  if (ws.branch && ws.repo) {
+ * the orchestrator branch; otherwise a plain `cd` into the (shared) workspace path.
+ *
+ * `gitea` is set for runs on a Gitea repository, null while there is nothing to fetch (no push yet, or no known
+ * URL). It is fetched by URL because the reader's `origin` is usually a GitHub clone; the URL carries no credentials. */
+export function checkoutCommand(ws: WorkspaceInfo, gitea?: { url: string; branch: string } | null): string {
+  if (gitea) {
+    const branch = shellQuote(gitea.branch);
+    return `git fetch ${shellQuote(gitea.url)} ${branch} && git checkout -b ${branch} FETCH_HEAD`;
+  }
+  if (gitea === undefined && ws.branch && ws.repo) {
     return `git fetch origin ${ws.branch} && git checkout ${ws.branch}`;
   }
   return `cd ${ws.path}`;

@@ -40,6 +40,12 @@ export function renderTemplate(tpl: string, ctx: TemplateContext): string {
   });
 }
 
+/** `value` as one single-quoted shell word: no character in it is interpreted. */
+export function shellQuote(value: string): string {
+  // `'\''` closes the single quote, an escaped literal quote, and reopens: safe inside single quotes.
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
 /**
  * Renders a `shell` step's command so its template values reach bash as data, never code: every
  * `{{…}}` is rewritten to `${ORCH_REF_n}` and each value is passed as an exported environment
@@ -57,8 +63,7 @@ export function renderShellCommand(tpl: string, ctx: TemplateContext): string {
       const value = typeof resolved === "string" ? resolved : resolved !== null && typeof resolved === "object" ? JSON.stringify(resolved) : String(resolved);
       name = `ORCH_REF_${names.size}`;
       names.set(path, name);
-      // `'\''` closes the single quote, an escaped literal quote, and reopens: safe inside single quotes.
-      exports.push(`export ${name}='${value.replaceAll("'", `'\\''`)}'`);
+      exports.push(`export ${name}=${shellQuote(value)}`);
     }
     return `\${${name}}`;
   });

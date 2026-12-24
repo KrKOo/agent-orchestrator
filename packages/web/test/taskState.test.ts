@@ -65,6 +65,7 @@ const run = (over: Partial<RunRow> = {}): RunRow => ({
   taskId: "t1",
   role: "manager",
   interventionHandler: null,
+  pushedHead: null,
   ...over,
 });
 

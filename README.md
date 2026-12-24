@@ -131,6 +131,22 @@ See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOM
 
 A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (`gitea.*` in the Helm chart `deploy/helm/agent-orchestrator/`, off by default): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
+**Gitea repositories.** To run flows on them, add the instance to the server config, with the token in the config or in
+`ORCH_GITEA_TOKEN`:
+
+```json
+"gitea": { "url": "https://git.example.com", "org": "orch", "token": "<access token of a dedicated bot user>" }
+```
+
+- `url` is used by the server, the runners and your browser, so it must be the public address. `org` is the only
+  accepted repository owner.
+- The flow editor's workspace select then offers "Gitea repository", with `gitea_pr` as the pull request step. The run
+  view links the repository, the pushed branch and the pull request; its checkout command fetches the branch with your
+  own Gitea access. A task's sidebar links its scratch repository.
+- The token stays on the server and in host-side git of the runners, never in sandboxes or the browser. It is not
+  limited to one repository: see [Agent credentials](deploy/gitea/README.md#agent-credentials) for the bot's rights and
+  the token scopes.
+
 **Password login.** Without a GitHub App, protect the UI and API with one username and password
 ([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
 
@@ -263,7 +279,7 @@ force-pushed or merged). Finally the manager opens one PR from the integration b
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
 private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through
 the task repositories. Child runs on it push their own branch `orch/<run id>`, and a later run continues from there with
-`workspace.baseRef`. Nothing deletes the repository.
+`workspace.baseRef`. The task page links it. Nothing deletes the repository, and there is no button to create one.
 
 **Lifecycle.** The manager is a run of its own (`builtin:manager`); it stops after 30 minutes without messages and is
 restarted on the next one with a summary of the task, its child runs and the chat so far. If it fails, the task shows
