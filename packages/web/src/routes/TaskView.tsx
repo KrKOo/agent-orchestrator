@@ -1,14 +1,25 @@
 // TaskView: the task chat (manager messages, event notices, ask_user buttons) plus a live "Manager
 // working" strip and a side pane with the task's child runs, settings and actions.
-import { integrationKey, storedIntegrationKey, TASK_MESSAGE_MAX, type TaskMessage, type TaskStreamItem } from "@orch/protocol";
+import {
+  copyKey,
+  type GiteaInfo,
+  integrationKey,
+  storedIntegrationKey,
+  TASK_MESSAGE_MAX,
+  type TaskMessage,
+  type TaskRepo,
+  type TaskRow,
+  type TaskStreamItem,
+} from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, CheckCircle2, RotateCcw, SendHorizonal } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { LongText } from "../components/LongText";
+import { TakeToGitHub } from "../components/TakeToGitHub";
 import { useToast } from "../components/Toast";
-import { pullUrl, repoUrl } from "../gitHost";
+import { githubRepoUrl, pullUrl, repoUrl } from "../gitHost";
 import { applyTaskItems, childRuns, childRunsOf, initialTaskState, managerTail, type TaskState } from "../taskState";
 import {
   Collapsible,
@@ -113,6 +124,90 @@ function ManagerStrip({ state, runId }: { state: TaskState; runId: string | null
   );
 }
 
+/** State of the private copy of `upstream`; nothing for a task stored without a record of it. */
+function CopyState({ task, upstream, first }: { task: TaskRow; upstream: string; first: boolean }) {
+  // Tasks stored before copies existed may lack the field.
+  const copy = task.copies?.[copyKey(upstream)];
+  if (!copy) return null;
+  if (copy.status === "ready") return <div className="muted">Ready</div>;
+  if (copy.status === "copying") {
+    return (
+      <div className="muted">
+        Copying from GitHub…{first && " The manager starts when the copy is ready."}
+      </div>
+    );
+  }
+  return (
+    <>
+      {/* May quote git and the hosts: plain text only. */}
+      <div className="error pre-wrap">Copying failed{copy.error && `: ${copy.error}`}</div>
+      <div className="muted">
+        {task.status === "archived" ? "Reopen the task to try again." : "Send a message to try again."}
+      </div>
+    </>
+  );
+}
+
+/** One repository of the task: its links, its copy's state, the integration branch and the final pull request. */
+function RepoEntry({
+  task,
+  repo,
+  first,
+  gitea,
+  onTakeToGitHub,
+}: {
+  task: TaskRow;
+  repo: TaskRepo;
+  /** The manager's own workspace. */
+  first: boolean;
+  gitea: GiteaInfo | null | undefined;
+  onTakeToGitHub: (upstream: string) => void;
+}) {
+  const { upstream } = repo;
+  const integration = task.integration[storedIntegrationKey(task.integration, repo)];
+  const onGitea = repo.host === "gitea";
+  const finalPr = integration?.finalPr;
+  const name = (
+    <MaybeLink href={onGitea ? repoUrl(gitea, repo.github) : null}>
+      <span className="mono">{repo.github}</span>
+    </MaybeLink>
+  );
+  return (
+    <li>
+      {upstream === undefined ? (
+        <>
+          {name}
+          <div className="muted">{repo.localPath ?? (onGitea ? "on Gitea, cloned by the runner" : "cloned by the runner")}</div>
+        </>
+      ) : (
+        <>
+          <MaybeLink href={githubRepoUrl(upstream)}>
+            <span className="mono">{upstream}</span>
+          </MaybeLink>
+          <div className="muted">private copy on Gitea: {name}</div>
+          <CopyState task={task} upstream={upstream} first={first} />
+        </>
+      )}
+      {integration && (
+        <div className="muted">
+          integration <span className="mono">{integration.branch}</span>
+          {finalPr && (
+            <>
+              {" "}
+              · final <MaybeLink href={onGitea ? pullUrl(gitea, repo.github, finalPr.number) : finalPr.url}>#{finalPr.number}</MaybeLink>
+            </>
+          )}
+        </div>
+      )}
+      {upstream !== undefined && finalPr && (
+        <button type="button" className="btn small" onClick={() => onTakeToGitHub(upstream)}>
+          Take to GitHub
+        </button>
+      )}
+    </li>
+  );
+}
+
 function TaskViewInner({ taskId }: { taskId: string }) {
   const qc = useQueryClient();
   const toast = useToast();
@@ -124,6 +219,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
   const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea, enabled: usesGitea });
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  /** Upstream of the copy whose "Take to GitHub" panel is open. */
+  const [handoffOf, setHandoffOf] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   /** Whether the chat log is scrolled to (near) its end; only then do new messages scroll it. */
   const atBottom = useRef(true);
@@ -213,6 +310,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
     lastQuestion && !messages.some((m) => m.role === "user" && m.seq > lastQuestion.seq) ? lastQuestion.seq : null;
   // Built from the configured URL: the stored one is Gitea's own ROOT_URL, which browsers may not reach.
   const scratchUrl = scratchRepo && repoUrl(gitea.data, scratchRepo.repo);
+  const handoffRepo = handoffOf === null ? undefined : task.settings.repos.find((r) => r.upstream === handoffOf);
+  const handoffPr = handoffRepo && task.integration[storedIntegrationKey(task.integration, handoffRepo)]?.finalPr;
 
   return (
     <div className="task-view">
@@ -349,38 +448,23 @@ function TaskViewInner({ taskId }: { taskId: string }) {
           </section>
           <section>
             <h4>Repositories</h4>
-            <ul className="task-facts small">
-              {task.settings.repos.map((repo) => {
-                const integration = task.integration[storedIntegrationKey(task.integration, repo)];
-                const onGitea = repo.host === "gitea";
-                const finalPr = integration?.finalPr;
-                return (
-                  <li key={`${integrationKey(repo)} ${repo.localPath ?? ""}`}>
-                    <MaybeLink href={onGitea ? repoUrl(gitea.data, repo.github) : null}>
-                      <span className="mono">{repo.github}</span>
-                    </MaybeLink>
-                    <div className="small muted">{repo.localPath ?? (onGitea ? "on Gitea, cloned by the runner" : "cloned by the runner")}</div>
-                    {integration && (
-                      <div className="small muted">
-                        integration <span className="mono">{integration.branch}</span>
-                        {finalPr && (
-                          <>
-                            {" "}
-                            · final{" "}
-                            <MaybeLink href={onGitea ? pullUrl(gitea.data, repo.github, finalPr.number) : finalPr.url}>#{finalPr.number}</MaybeLink>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
+            <ul className="task-repos small">
+              {task.settings.repos.map((repo, i) => (
+                <RepoEntry
+                  key={`${integrationKey(repo)} ${repo.localPath ?? ""}`}
+                  task={task}
+                  repo={repo}
+                  first={i === 0}
+                  gitea={gitea.data}
+                  onTakeToGitHub={setHandoffOf}
+                />
+              ))}
               {scratchRepo && (
                 <li>
                   <MaybeLink href={scratchUrl}>
                     <span className="mono">{scratchRepo.repo}</span>
                   </MaybeLink>
-                  <div className="small muted">scratch repository on Gitea</div>
+                  <div className="muted">scratch repository on Gitea</div>
                 </li>
               )}
             </ul>
@@ -392,6 +476,16 @@ function TaskViewInner({ taskId }: { taskId: string }) {
           )}
         </aside>
       </div>
+      {handoffOf !== null && handoffRepo && handoffPr && (
+        <TakeToGitHub
+          taskId={taskId}
+          upstream={handoffOf}
+          repo={handoffRepo.github}
+          prNumber={handoffPr.number}
+          gitea={gitea.data}
+          onClose={() => setHandoffOf(null)}
+        />
+      )}
     </div>
   );
 }
