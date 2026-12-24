@@ -475,7 +475,7 @@ draft. A room has at most one draft; a second `!new` shows the open one. While i
   | Field | Values |
   |---|---|
   | `title`, `description` | Text; replaces the current one |
-  | `repo` | One to ten, separated by spaces or commas: numbers from the list `!set repo` shows, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks; a known one keeps its `localPath`. Another task's copy is offered as a new copy of the same upstream |
+  | `repo` | One to ten, separated by spaces or commas: numbers from the list `!set repo` shows, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks. A known one keeps its `localPath` from `taskSettings` or from a task with the owner the new task gets; the local clone of another user's task is never used, the runner clones the repository instead. Another task's copy is offered as a new copy of the same upstream |
   | `model` | The manager's main model: a number from the list `!set model` shows, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
   | `merge` | `auto`, `integration`, `direct` |
   | `answers` | Who answers the runs' questions and permission requests: `manager` or `me` |
@@ -523,6 +523,42 @@ Runs: 1 running · id 01MAMZ3K
 Titles, names, errors and tool calls are shown as text on one line: they create no formatting, and an invisible character
 breaks up URLs and Matrix ids in them, so clients do not turn them into links or mentions.
 
+**Dashboard.** `!dashboard` posts one message with all tasks that are neither done nor archived, those that need you first:
+what each is doing, its active runs with status, current step and age, and how many runs ended. The bot keeps editing that
+message as tasks and runs change:
+
+```
+Dashboard
+2 active tasks · 1 needs you
+
+Improve login · id 01MAMXYE
+❗ needs you: a run waits for you
+Next: !requests 01MAMXYE
+• Fix form: ✋ waiting for you · started 12 min ago · Step 2 of 4: Implement
+• Add tests: ▶️ running for 3 min · Step 1 of 4: Plan
+Ended runs: 3 finished · 1 failed
+
+Update the docs · id 01MAMZ3K
+🟢 active: working
+• Rewrite the guide: ⏳ queued · created 1 min ago
+
+Last updated: 2026-01-31 14:03Z (UTC). Times above are as of then.
+```
+
+- **Only the newest dashboard is live, one for the whole bot over all rooms.** A new `!dashboard` replaces the previous one,
+  whose last edit says that it is no longer updated.
+- Changes are collected for a second, and the bot looks for something to edit at most every 10 seconds; the last change
+  always ends up shown. Ages alone cause no edit, so they are as of the time in the last line. Edits notify nobody and
+  never hold up replies.
+- It shows at most 10 tasks and 5 active runs of each, fewer tasks when the text would not fit into one message, and says
+  how many more there are.
+- It goes on after a server restart. When its message was removed, or the bot left the room or may not write there
+  anymore, the bot stops updating it; send `!dashboard` again.
+- A dashboard whose posting got no clear answer (a timeout, a server restart) is sent again with the same transaction id
+  until the homeserver accepts or refuses it. The previous one stays live until then. Homeservers know such an id only for
+  a limited time and for the same login: after that a second message is posted, and if the first one had arrived after
+  all, it stays behind, no longer updated and without saying so.
+
 **History.** `!history` posts the newest page of the room's task's chat: user and manager messages (questions with their
 choices) and run events as one-line summaries, without their details or any child-run output. A page holds at most 20
 entries and about 10,000 characters; a message over 1,500 characters is cut, with a note that the web UI has the full
@@ -535,6 +571,7 @@ page right after binding. Reading history never posts to the task or wakes its m
 |---|---|
 | `!help` | The commands, in groups |
 | `!tasks` (`!managers`) | Lists non-archived tasks: number, title, what is happening, the command to send if the task needs you, runs by status, short id. Tasks that need you come first, then open ones, then done ones; the numbers follow this order |
+| `!dashboard` | Posts an overview of all active tasks and their runs, and keeps it up to date by editing it. Only the newest one is live, over all rooms |
 | `!status [n\|id]` | What the task is doing, whether it needs you and with which command, its manager, its runs by status, and per repository the integration branch and final pull request once they exist |
 | `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
 | `!new [title]` | Opens a draft of a new task; nothing is created before `!create` |
@@ -592,9 +629,12 @@ redacted from homeserver error messages.
 **Rate limits and failures.** On a 429 the bot waits at least the requested `retry_after` before its next sync or send.
 A send that fails with a 429, a 5xx, a network error or a timeout is retried with backoff (same transaction id, so the
 homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped. Later messages to that room
-wait for the retries, so they keep their order. Joining an invited room is retried the same way (up to 10 tries over a
-few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and skipped. Every request to the
-homeserver has a timeout.
+wait for the retries, so they keep their order. Edits of the dashboard are not part of that queue: they respect
+`retry_after` too, also that of a reply, and are retried until they work or the homeserver refuses them for good: with a
+4xx that has a Matrix error code, except a 401 (the access token), a 408, a 429 and a homeserver over its resource limit
+(`M_RESOURCE_LIMIT_EXCEEDED`). A proxy's error page is not final either. Joining an invited room is retried the same way
+(up to 10 tries over a few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and
+skipped. Every request to the homeserver has a timeout.
 
 **Restarts.** The sync position is stored only after a batch of events is handled, so a crash mid-batch delivers the
 batch again rather than losing it. Every handled event is recorded, a task change in the same database transaction as

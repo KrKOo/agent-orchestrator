@@ -4,11 +4,21 @@ import type { TaskRow } from "@orch/protocol";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
-import type { RunOverview, RunState, TaskOverview } from "./matrix-view";
+import {
+  activeRuns,
+  DASHBOARD_RUNS_MAX,
+  DASHBOARD_TASKS_MAX,
+  type DashboardDetail,
+  orderTasks,
+  type RunOverview,
+  type RunState,
+  type TaskOverview,
+  taskSelector,
+} from "./matrix-view";
 import { isTerminal } from "./runs";
-import { repoCopy } from "./tasks";
+import { OPEN_TASK_STATUSES, repoCopy } from "./tasks";
 
-const { runs, runSteps, taskMessages } = schema;
+const { runs, runSteps, taskMessages, tasks } = schema;
 
 type Deps = Pick<AppDeps, "db" | "manager">;
 type TaskFields = Pick<TaskRow, "id" | "title" | "status" | "settings" | "copies" | "managerRunId" | "inboxAckedSeq">;
@@ -177,4 +187,32 @@ export function runOverviews(deps: Deps, states: readonly RunState[]): RunOvervi
       pullRequests: own.flatMap((s) => (s.url !== null && /^https?:\/\/\S+$/.test(s.url.trim()) ? [s.url.trim()] : [])),
     };
   });
+}
+
+/** What `dashboardView` shows: all open tasks, those needing the user first, and the details of the first ones. */
+export function dashboardData(deps: Deps): { tasks: TaskOverview[]; details: DashboardDetail[] } {
+  const open = deps.db
+    .select({
+      id: tasks.id,
+      title: tasks.title,
+      status: tasks.status,
+      settings: tasks.settings,
+      copies: tasks.copies,
+      managerRunId: tasks.managerRunId,
+      inboxAckedSeq: tasks.inboxAckedSeq,
+    })
+    .from(tasks)
+    .where(inArray(tasks.status, [...OPEN_TASK_STATUSES]))
+    // Not by `updatedAt`, as `!tasks` does: every chat message would then move tasks around in the message.
+    .orderBy(desc(tasks.createdAt), desc(tasks.id))
+    .all();
+  const ordered = orderTasks(taskOverviews(deps, open));
+  const shown = ordered.slice(0, DASHBOARD_TASKS_MAX).map((t) => ({ id: t.id, runs: activeRuns(t).slice(0, DASHBOARD_RUNS_MAX) }));
+  const overviews = new Map(runOverviews(deps, shown.flatMap((t) => t.runs)).map((r) => [r.id, r] as const));
+  // Closed tasks too: commands take the start of any task's id.
+  const ids = deps.db.select({ id: tasks.id }).from(tasks).all().map((t) => t.id);
+  return {
+    tasks: ordered,
+    details: shown.map((t) => ({ selector: taskSelector(t.id, ids), runs: t.runs.flatMap((r) => overviews.get(r.id) ?? []) })),
+  };
 }

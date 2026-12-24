@@ -371,6 +371,69 @@ describe("!set", () => {
     expect((await say("!set repo 31"))[0]).toContain("no number 31");
   });
 
+  test.each([
+    ["none", null, "password"],
+    ["password", "password", null],
+  ])("with auth %s only the local clones of tasks with the new task's owner are used", async (mode, owner, other) => {
+    const auth = mode === "none" ? {} : { auth: { mode, username: "admin", password: "correct horse battery", sessionSecret: "s".repeat(32) } };
+    const { deps, say } = setup({ taskSettings }, auth);
+    const repo = (name: string, localPath?: string) => ({ host: "github" as const, github: `acme/${name}`, ...(localPath ? { localPath } : {}) });
+    withRepos(deps, [repo("shared", "/other/shared"), repo("foreign", "/other/foreign")], { createdBy: other, updatedAt: 5 });
+    withRepos(deps, [repo("shared")], { createdBy: owner, updatedAt: 4 });
+    withRepos(deps, [repo("shared", "/own/shared")], { createdBy: owner, updatedAt: 3 });
+    withRepos(deps, [repo("shared", "/own/older"), repo("app", "/own/app")], { createdBy: owner, updatedAt: 2 });
+    await say("!new X");
+    const [list] = await say("!set repo");
+    expect(list).toContain("2. acme/shared – GitHub, local clone /own/shared\n3. acme/foreign – GitHub, cloned by the runner\n");
+    expect(list).not.toContain("/other/");
+    await say("!set repo acme/shared acme/foreign acme/app");
+    // What `taskSettings` says about a repository stands, whatever the tasks have.
+    expect(stored(deps)!.repos).toEqual([repo("shared", "/own/shared"), repo("foreign"), repo("app", "/Users/me/Documents/repo")]);
+  });
+
+  test("a number of a saved list means the repository, not the local clone saved with it", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const repo = (name: string, localPath?: string) => ({ host: "github" as const, github: `acme/${name}`, ...(localPath ? { localPath } : {}) });
+    withRepos(deps, [repo("foreign", "/other/foreign"), repo("shared", "/other/shared")], { createdBy: "password" });
+    withRepos(deps, [repo("shared", "/own/shared")], { createdBy: null });
+    await say("!new X");
+    // As a server that still offered every task's clones saved it; no task has "gone" anymore.
+    const repoList = [repo("foreign", "/other/foreign"), repo("shared", "/other/shared"), repo("gone", "/other/gone"), repo("app", "/Users/me/Documents/repo")];
+    putDraft(deps, JSON.stringify({ ...stored(deps), repoList }));
+    await say("!set repo 1 2 3 4");
+    expect(stored(deps)!.repos).toEqual([repo("foreign"), repo("shared", "/own/shared"), repo("gone"), repo("app", "/Users/me/Documents/repo")]);
+  });
+
+  test("a stored draft loses another owner's local clone, and keeps one that is still usable", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const repo = (name: string, localPath?: string) => ({ host: "github" as const, github: `acme/${name}`, ...(localPath ? { localPath } : {}) });
+    withRepos(deps, [repo("foreign", "/other/foreign"), repo("shared", "/other/shared")], { createdBy: "password", updatedAt: 5 });
+    withRepos(deps, [repo("shared", "/own/shared"), repo("mine", "/own/newer")], { createdBy: null, updatedAt: 4 });
+    withRepos(deps, [repo("mine", "/own/older")], { createdBy: null, updatedAt: 3 });
+    await say("!new X");
+    const repos = [repo("foreign", "/other/foreign"), repo("shared", "/other/shared"), repo("mine", "/own/older"), repo("app", "/Users/me/Documents/repo")];
+    putDraft(deps, JSON.stringify({ ...stored(deps), repos }));
+    const [card] = await say("!set");
+    expect(card).not.toContain("/other/");
+    expect(card).toContain("acme/foreign – GitHub, cloned by the runner");
+    const before = new Set(deps.tasks.list(true).map((t) => t.id));
+    await say("!create");
+    const created = deps.tasks.list(true).find((t) => !before.has(t.id))!;
+    expect(created.settings.repos).toEqual([repo("foreign"), repo("shared", "/own/shared"), repo("mine", "/own/older"), repo("app", "/Users/me/Documents/repo")]);
+  });
+
+  test("replies show commands and names as code and break up links in prose, as the listings do", async () => {
+    const { say, sent } = setup({ taskSettings });
+    await say("!new See https://evil.test\nask @bob:ex.org");
+    const card = sent.at(-1)!;
+    expect(card.formatted_body).toContain("Repo: <code>acme/app</code> – GitHub, local clone <code>/Users/me/Documents/repo</code>");
+    expect(card.formatted_body).toContain("<code>!create</code> – create the task");
+    for (const text of [card.body, card.formatted_body!]) expect(text).not.toMatch(/https:\/\/evil|@bob:/);
+    // A name is copied into commands: nothing invisible may be in it.
+    await say("!set repo acme/site.js");
+    expect(sent.at(-1)!.body).toContain("Repo: acme/site.js – GitHub");
+  });
+
   test("two clones of one repository in taskSettings stay in the draft and reach the task", async () => {
     const repos = ["/c/one", "/c/two"].map((localPath) => ({ host: "github" as const, github: "acme/app", localPath }));
     const { deps, say } = setup({ taskSettings: { ...taskSettings, repos } });

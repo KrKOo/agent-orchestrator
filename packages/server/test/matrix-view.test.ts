@@ -171,7 +171,7 @@ describe("tasks", () => {
   });
 
   test("an empty listing suggests !new only where it works", () => {
-    expect(body(tasksView([], undefined, true))).toBe("There are no tasks. Create one with !new <title>.");
+    expect(body(tasksView([], undefined, true))).toBe("There are no tasks. !new [title] opens a draft of a new one.");
     expect(body(tasksView([], undefined, false))).toBe("There are no tasks. Create one in the web UI.");
   });
 
@@ -376,7 +376,7 @@ describe("arbitrary text", () => {
   test("help shows placeholders literally", () => {
     expect(body(HELP_VIEW)).toContain("!allow <run>[#request] [option] — allow a tool call");
     expect(html(HELP_VIEW)).toContain("<code>!allow &lt;run&gt;[#request] [option]</code>");
-    for (const name of "tasks managers use leave new set create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve help".split(" ")) {
+    for (const name of "tasks dashboard managers use leave new set create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve help".split(" ")) {
       expect(body(HELP_VIEW)).toMatch(new RegExp(`!${name}\\b`));
     }
   });

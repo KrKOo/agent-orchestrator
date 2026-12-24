@@ -219,6 +219,7 @@ export function approveRun(deps: Pick<AppDeps, "db" | "runs" | "scheduler">, run
     return { ok: false, status: 409, body: { error: `Run is ${run.status}, not awaiting approval` } };
   }
   console.log(`[runs] run ${runId} approved by ${by}`);
+  deps.runs.hub.publishRunChange(runId);
   deps.scheduler.kick();
   return { ok: true };
 }

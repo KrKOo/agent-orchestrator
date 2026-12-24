@@ -4,12 +4,14 @@ import { z } from "zod";
 export class MatrixError extends Error {
   /**
    * `status` is the homeserver's HTTP status, or 0 for network failures and timeouts. `retryAfterMs`: on a 429, the
-   * wait the homeserver asked for (`retry_after_ms` or `Retry-After`, the larger one).
+   * wait the homeserver asked for (`retry_after_ms` or `Retry-After`, the larger one). `errcode`: the Matrix error code
+   * of the body; without one the answer may come from a proxy in front of the homeserver.
    */
   constructor(
     message: string,
     readonly status: number,
     readonly retryAfterMs?: number,
+    readonly errcode?: string,
   ) {
     super(message);
     this.name = "MatrixError";
@@ -23,6 +25,16 @@ export interface MatrixMessage {
   sender: string;
   body: string;
   msgtype: "m.text";
+}
+
+export function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** How long to wait after `err`: `backoffMs`, or a 429's `retryAfterMs` when that is longer, so no request comes before the homeserver allows it. */
+export function reconnectDelayMs(err: unknown, backoffMs: number): number {
+  if (err instanceof MatrixError && err.status === 429 && err.retryAfterMs !== undefined) return Math.max(err.retryAfterMs, backoffMs);
+  return backoffMs;
 }
 
 export interface MatrixInvite {
@@ -39,6 +51,8 @@ export interface MatrixSync {
    */
   messages: MatrixMessage[];
   invites: MatrixInvite[];
+  /** Events that were redacted (removed), whatever they were. */
+  redacted: { roomId: string; eventId: string }[];
   /** Rooms whose gap was too long to fetch completely: their oldest missed messages are not in `messages`. */
   truncated: string[];
 }
@@ -66,8 +80,8 @@ const REQUEST_TIMEOUT_MS = 30_000;
 
 /** Per joined room: the newest timeline events only; lazy-loaded members keep large rooms cheap. */
 const SYNC_FILTER = JSON.stringify({ room: { timeline: { limit: 20 }, state: { lazy_load_members: true } } });
-/** Backfill of a limited timeline: messages only, this many per `/messages` page, at most this many pages per room. */
-const MESSAGES_FILTER = JSON.stringify({ types: ["m.room.message"], lazy_load_members: true });
+/** Backfill of a limited timeline: messages and redactions only, this many per `/messages` page, at most this many pages per room. */
+const MESSAGES_FILTER = JSON.stringify({ types: ["m.room.message", "m.room.redaction"], lazy_load_members: true });
 const BACKFILL_PAGE = 100;
 const BACKFILL_MAX_PAGES = 10;
 
@@ -78,6 +92,8 @@ const RoomEvent = z.object({
   content: z.record(z.string(), z.unknown()),
   event_id: z.string().optional(),
   state_key: z.string().optional(),
+  /** Redactions: the event removed, in room versions before 11 (later ones have it in `content`). */
+  redacts: z.string().optional().catch(undefined),
 });
 type RoomEvent = z.infer<typeof RoomEvent>;
 
@@ -149,6 +165,13 @@ function textMessage(roomId: string, e: RoomEvent): MatrixMessage | null {
   return { roomId, eventId: e.event_id, sender: e.sender, body, msgtype: "m.text" };
 }
 
+function redactedEvent(e: RoomEvent): string | null {
+  if (e.type !== "m.room.redaction") return null;
+  // The top-level field first: where it is the real target (room versions before 11), `content` is up to the sender.
+  const target = e.redacts ?? e.content.redacts;
+  return typeof target === "string" ? target : null;
+}
+
 /** Minimal Matrix client-server API client (v3) for the bot: whoami, long-poll sync, send, join. */
 export class MatrixClient {
   private readonly baseUrl: string;
@@ -204,7 +227,7 @@ export class MatrixClient {
     } catch (err) {
       if (opts.signal?.aborted) throw err;
       if (deadline.aborted) throw new MatrixError(`${what} timed out`, 0);
-      throw new MatrixError(`${what} failed: ${this.redact(err instanceof Error ? err.message : String(err))}`, 0);
+      throw new MatrixError(`${what} failed: ${this.redact(errorText(err))}`, 0);
     }
     let json: unknown;
     try {
@@ -220,7 +243,7 @@ export class MatrixClient {
           ? [err.data.errcode, err.data.error].filter((s): s is string => !!s).map((s) => this.redact(s)).join(": ")
           : this.redact(text).slice(0, 200);
       const retry = res.status === 429 ? retryAfterMs(res, err.success ? err.data.retry_after_ms : undefined) : undefined;
-      throw new MatrixError(`${what} → ${res.status}${detail ? `: ${detail}` : ""}`, res.status, retry);
+      throw new MatrixError(`${what} → ${res.status}${detail ? `: ${detail}` : ""}`, res.status, retry, err.success ? err.data.errcode : undefined);
     }
     const parsed = opts.schema.safeParse(json);
     if (!parsed.success) throw new MatrixError(`${what}: malformed response`, res.status);
@@ -245,6 +268,7 @@ export class MatrixClient {
     const query = new URLSearchParams({ timeout: String(opts.timeoutMs), filter: SYNC_FILTER });
     if (opts.since !== undefined) query.set("since", opts.since);
     const messages: MatrixMessage[] = [];
+    const redacted: MatrixSync["redacted"] = [];
     const truncated: string[] = [];
     let res: z.infer<typeof SyncResponse>;
     try {
@@ -265,6 +289,8 @@ export class MatrixClient {
         for (const e of events) {
           const m = textMessage(roomId, e);
           if (m) messages.push(m);
+          const eventId = redactedEvent(e);
+          if (eventId !== null) redacted.push({ roomId, eventId });
         }
       }
     } catch (err) {
@@ -283,7 +309,7 @@ export class MatrixClient {
       if (member?.sender) invites.push({ roomId, inviter: member.sender });
     }
 
-    return { nextBatch: res.next_batch, messages, invites, truncated };
+    return { nextBatch: res.next_batch, messages, invites, redacted, truncated };
   }
 
   /**
@@ -313,24 +339,30 @@ export class MatrixClient {
    * Sends `body` (and `html` as its formatted variant); `notice` sends an `m.notice`, which bots must not answer.
    * A retry passes the same `txnId`, so the homeserver dedupes a send that did land before it failed locally.
    * An empty `m.mentions` mentions nobody: without it clients scan the text, and relayed agent or PR text containing
-   * `@room` or a user id would notify people.
+   * `@room` or a user id would notify people. `replaces` makes it an edit of that event of the bot: `m.new_content` is the
+   * new text, the outer one the fallback for clients without edits. Returns the id of the sent event.
    */
   async sendText(
     roomId: string,
-    msg: { body: string; html?: string; notice?: boolean },
+    msg: { body: string; html?: string; notice?: boolean; replaces?: string },
     opts: { txnId?: string; signal?: AbortSignal | undefined } = {},
-  ): Promise<void> {
+  ): Promise<string> {
     const txnId = opts.txnId ?? ulid();
-    await this.request("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(txnId)}`, {
-      body: {
-        msgtype: msg.notice ? "m.notice" : "m.text",
-        body: msg.body,
-        ...(msg.html === undefined ? {} : { format: "org.matrix.custom.html", formatted_body: msg.html }),
-        "m.mentions": { user_ids: [], room: false },
-      },
+    const content = (prefix = "") => ({
+      msgtype: msg.notice ? "m.notice" : "m.text",
+      body: prefix + msg.body,
+      ...(msg.html === undefined ? {} : { format: "org.matrix.custom.html", formatted_body: prefix + msg.html }),
+      "m.mentions": { user_ids: [], room: false },
+    });
+    const res = await this.request("PUT", `/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(txnId)}`, {
+      body:
+        msg.replaces === undefined
+          ? content()
+          : { ...content("* "), "m.new_content": content(), "m.relates_to": { rel_type: "m.replace", event_id: msg.replaces } },
       signal: opts.signal,
       schema: z.object({ event_id: z.string() }),
     });
+    return res.event_id;
   }
 
   async join(roomId: string, signal?: AbortSignal): Promise<void> {
