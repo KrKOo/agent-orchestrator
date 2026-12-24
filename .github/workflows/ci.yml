@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request: # any base branch, so PRs into orch/task-* integration branches are checked too
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only pull request runs share a group, to cancel the run they supersede. Every other run gets its own: GitHub keeps
+# one pending run per group, so a shared one would drop commits of main. Main runs may therefore overlap; the Push
+# step keeps an older commit off `latest`.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: "1.4.4"
+
+jobs:
+  test:
+    name: Typecheck, test, web build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # packages/runner/test/helm-chart.test.ts skips itself without helm; fail instead of testing less.
+      - name: Require helm
+        run: helm version
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build
+        working-directory: packages/web
+
+  lint:
+    name: Shellcheck, helm lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+      - name: helm lint
+        working-directory: deploy/helm/agent-orchestrator
+        run: |
+          helm lint . -f ci/example-values.yaml
+          helm lint . -f ci/gitea-values.yaml
+
+  images:
+    name: Image ${{ matrix.name }}
+    needs: [test, lint]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `image` is the argument of scripts/build-images.ts, `name` its default image name.
+          - { image: sandbox, name: sandbox-omp }
+          - { image: egress, name: egress }
+          - { image: runner, name: runner }
+          - { image: server, name: server }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # GHCR names must be lowercase, the repository owner need not be.
+      - name: Set image repository
+        run: echo "REPOSITORY=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Build
+        run: bun scripts/build-images.ts "${{ matrix.image }}" --repository "$REPOSITORY" --tag "$GITHUB_SHA" --platform linux/amd64
+      - name: Log in to ghcr.io
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # An older run may finish after a newer one (or be re-run), so `latest` moves only while this commit is still the
+      # tip of main. A newer commit needs minutes of checks and build, far longer than the push after this check.
+      - name: Push
+        env:
+          IMAGE: ${{ matrix.name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker push "$REPOSITORY/$IMAGE:$GITHUB_SHA"
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            docker tag "$REPOSITORY/$IMAGE:$GITHUB_SHA" "$REPOSITORY/$IMAGE:latest"
+            docker push "$REPOSITORY/$IMAGE:latest"
+          else
+            echo "main is at $tip: leaving latest to its run"
+          fi
