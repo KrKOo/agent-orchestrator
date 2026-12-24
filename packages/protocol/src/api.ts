@@ -208,6 +208,32 @@ export interface MeResponse {
   user: { id: string; login: string } | null;
 }
 
+export const MCP_TOKEN_NAME_MAX = 100;
+export const MCP_TOKEN_EXPIRY_DAYS_MAX = 3650;
+
+/** `GET /api/mcp-tokens`: the caller's MCP access tokens, newest first; never the token or its hash. */
+export const McpTokenRow = z.object({
+  id: z.string(),
+  name: z.string(),
+  createdAt: z.number(),
+  /** Written at most once a minute; null until the first use. */
+  lastUsedAt: z.number().nullable(),
+  /** Null: never expires. */
+  expiresAt: z.number().nullable(),
+});
+export type McpTokenRow = z.infer<typeof McpTokenRow>;
+
+/** `POST /api/mcp-tokens`; without `expiresInDays` the token never expires. */
+export const CreateMcpTokenBody = z.object({
+  name: z.string().trim().min(1).max(MCP_TOKEN_NAME_MAX),
+  expiresInDays: z.number().int().min(1).max(MCP_TOKEN_EXPIRY_DAYS_MAX).optional(),
+});
+export type CreateMcpTokenBody = z.infer<typeof CreateMcpTokenBody>;
+
+/** Answer to `POST /api/mcp-tokens`: the only time the server returns the plaintext `token`. */
+export const CreateMcpTokenResponse = McpTokenRow.extend({ token: z.string() });
+export type CreateMcpTokenResponse = z.infer<typeof CreateMcpTokenResponse>;
+
 /**
  * `GET /api/gitea`: the server's Gitea, null when none is configured. Only what the UI needs for links and the
  * workspace picker; the access token never leaves the server.

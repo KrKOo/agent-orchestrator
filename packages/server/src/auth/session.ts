@@ -57,10 +57,19 @@ export function loginAllowed(allowedLogins: string[], login: string): boolean {
   return allowedLogins.some((l) => l.toLowerCase() === login.toLowerCase());
 }
 
-/** Inserts or refreshes the user row; a stale row holding the same (renamed-away) login is dropped. */
+/**
+ * Inserts or refreshes the user row; a stale row holding the same (renamed-away) login is dropped. The password user
+ * keeps its id under every configured username, so unless its row already has this username its MCP tokens are deleted:
+ * `authenticateMcp` checks the row's login, and tokens of an earlier username must stay as invalid as its cookies. A
+ * GitHub id is one account whatever its login, so a renamed GitHub user keeps the tokens.
+ */
 export function upsertUser(deps: Pick<AppDeps, "db">, user: SessionUser): void {
-  const { users } = schema;
+  const { mcpTokens, users } = schema;
   deps.db.transaction((tx) => {
+    if (user.id === PASSWORD_USER_ID) {
+      const stored = tx.select({ login: users.login }).from(users).where(eq(users.id, user.id)).get();
+      if (stored?.login !== user.login) tx.delete(mcpTokens).where(eq(mcpTokens.userId, user.id)).run();
+    }
     tx.delete(users)
       .where(and(eq(users.login, user.login), ne(users.id, user.id)))
       .run();
@@ -72,25 +81,34 @@ export function upsertUser(deps: Pick<AppDeps, "db">, user: SessionUser): void {
 }
 
 /**
+ * Whether a user may still act under the current auth config: GitHub mode needs a still-allowed GitHub login (never
+ * the password user), password mode needs the password user under the configured username. False with
+ * `auth.mode === "none"`, which has no users. Sessions and MCP tokens both need it to hold for the stored user row, so
+ * whoever has a session can also use a token.
+ */
+export function userFitsAuth(auth: AppDeps["config"]["auth"], user: SessionUser): boolean {
+  if (auth.mode === "none") return false;
+  return auth.mode === "github"
+    ? user.id !== PASSWORD_USER_ID && loginAllowed(auth.allowedLogins, user.login)
+    : user.id === PASSWORD_USER_ID && user.login === auth.username;
+}
+
+/**
  * The logged-in user behind the request's `orch_session` cookie, or null when it is absent/invalid, the user row
- * is gone, or the user does not fit the auth mode: GitHub mode needs a still-allowed GitHub login (never the
- * password user), password mode needs the password user under the configured username (a renamed username
- * invalidates old cookies; a GitHub cookie signed with a reused secret is refused). Always null with
- * `auth.mode === "none"`.
+ * is gone, or the user does not fit the auth mode (`userFitsAuth`: a renamed username invalidates old cookies; a
+ * GitHub cookie signed with a reused secret is refused). The login of the user row must fit as well as the cookie's:
+ * a later login may have changed it to one that is no longer accepted. The two may differ, so a renamed GitHub user
+ * keeps older sessions while both logins are allowed. Always null with `auth.mode === "none"`.
  */
 export function sessionUser(deps: Pick<AppDeps, "config" | "db">, c: Context): SessionUser | null {
   const auth = deps.config.auth;
   if (auth.mode === "none") return null;
   const cookie = getCookie(c, SESSION_COOKIE);
   const user = cookie ? verifySession(auth.sessionSecret, cookie) : null;
-  if (!user) return null;
-  const fits =
-    auth.mode === "github"
-      ? user.id !== PASSWORD_USER_ID && loginAllowed(auth.allowedLogins, user.login)
-      : user.id === PASSWORD_USER_ID && user.login === auth.username;
-  if (!fits) return null;
-  const row = deps.db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.id, user.id)).get();
-  return row ? user : null;
+  if (!user || !userFitsAuth(auth, user)) return null;
+  const { users } = schema;
+  const row = deps.db.select({ id: users.id, login: users.login }).from(users).where(eq(users.id, user.id)).get();
+  return row && userFitsAuth(auth, row) ? user : null;
 }
 
 /** `/api/*` guard: with GitHub or password auth a valid session is required (401 otherwise); sets `c.var.user`. */
