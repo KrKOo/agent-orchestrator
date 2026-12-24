@@ -211,7 +211,10 @@ ${scratch ? `${scratch.repo} (default branch ${scratch.defaultBranch}): ${scratc
 For single-use scripts and outputs that belong to no project (analysis, reports, generated data), call \`create_scratch_repo\` and use flows on it with workspace \`{ "kind": "github_repo", "host": "gitea", "repo": "<its repo>" }\`. Project code NEVER goes there: it goes through the task repositories. Each run there pushes its own branch, shown by \`list_runs\`/\`get_run\`; to continue that work, start a flow with \`workspace.baseRef\` set to the branch. Its branches are not merged with \`merge_pr\` and are no part of the final PR.`;
 }
 
-/** The brief's repositories: the workspace flows must use for each, and what the manager itself sees. */
+/**
+ * The brief's repositories: the workspace flows must use for each, and what the manager itself sees. A directory inside
+ * a clone is offered for read-only runs only: the runner makes worktrees from a path that has its own `.git`.
+ */
 function reposBrief(repos: TaskRepo[]): string {
   const json = (repo: TaskRepo, access: "ro" | "rw") => `\`${JSON.stringify(taskRepoWorkspace(repo, access))}\``;
   const lines = repos.map((r) => {
@@ -219,7 +222,7 @@ function reposBrief(repos: TaskRepo[]): string {
     const workspaces = `code changes ${json(r, "rw")}, read-only ${json(r, "ro")}`;
     return r.localPath === undefined
       ? `- ${name}, cloned by the runner): ${workspaces}. Read-only runs see the default branch, or the branch in \`workspace.baseRef\`.`
-      : `- ${name}, local clone ${r.localPath}): ${workspaces}. The path may also be a directory inside the clone.`;
+      : `- ${name}, local clone ${r.localPath}): ${workspaces}. The path of a read-only one may also be a directory inside the clone; the path for code changes is always the clone itself.`;
   });
   const first = repos[0]!;
   const own =

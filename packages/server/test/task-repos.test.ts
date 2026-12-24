@@ -291,6 +291,14 @@ describe("repository checks", () => {
     expect(deps.runs.get(runId)!.status).toBe("queued");
   });
 
+  test("the brief offers directories inside a local clone to read-only runs only", () => {
+    const { deps } = setup();
+    const { taskId } = storedTask(deps, [LOCAL]);
+    // The runner refuses a worktree of a path without its own `.git`, so a code-changing flow on a subdirectory fails.
+    const line = deps.scheduler.managerContext!(taskId)!.brief.split("\n").find((l) => l.startsWith("- acme/local"));
+    expect(line).toContain("The path of a read-only one may also be a directory inside the clone; the path for code changes is always the clone itself.");
+  });
+
   test("settings and integration entries stored before hosts keep working", async () => {
     const { deps, github } = setup();
     const id = "01JTASKAAAAAAAAAAAAAAAAAAA";
