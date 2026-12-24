@@ -27,6 +27,13 @@ bun packages/server/src/main.ts runner-token create --name laptop   # prints run
 
 Other runner fields (defaults): `serverUrl` (`ws://127.0.0.1:7800/runner/ws`), `labels`, `maxConcurrentJobs` (2), `acceptUntrusted` (false), `dataDir` (`~/.agent-orchestrator/runner`), `skillDirs`, `commandDirs` (`~/.omp/agent/*`, `~/.claude/*`), `ports` (`mcp` 7802, `broker` 7803, `gateway` 7804), `hostBind` (`127.0.0.1`; docker bridge IP on Linux), `dockerRuntime` (e.g. `runsc`), `git.authorName/authorEmail`, `sandbox` (`{provider: "docker"}`; `{provider: "kubernetes", kubernetes: {…}}` for a runner inside a cluster, see [`deploy/kubernetes.md`](deploy/kubernetes.md)).
 
+`sandbox.resources` sets the CPU and memory of sandboxes whose flow leaves them unset, for both providers: `sandbox`
+(default `{cpu: "1", memory: "2Gi"}`) for all runs but managers, `manager` (`{cpu: "500m", memory: "1Gi"}`) for a task's
+manager. Every field falls back on its own. `egress` (`{cpu: "250m", memory: "512Mi"}`) sizes the squid pod of Kubernetes
+runners only; the Docker egress container has no limits. In a flow, `sandbox.cpus` and `sandbox.memoryMb` win over the
+runner's defaults, each on its own. Flows saved with values (2 CPUs and 4096 MB were stored by default) keep them until
+the fields are cleared in the flow editor. Quantities and quota sizing: [`deploy/kubernetes.md`](deploy/kubernetes.md#sandboxresources).
+
 ```sh
 bun run dev     # server :7800 (serves packages/web/dist), runner, vite :5173
 bun test
@@ -326,14 +333,16 @@ complete steps and prompts read-only; only tasks run them:
 - `builtin:implement`: implement → review → triage → fix, repeated until the triage approves, then commit, push and pull
   request. After `max_rounds` rounds (default 5) without approval the run fails and opens no pull request; a retry from
   the `review` step keeps the changes and allows as many rounds again. Inputs: `task`, `issue`, `plan_approval` (plan
-  first and wait for approval), `model`, `smol_model`, `review_model`, `max_rounds`, `network_mode`, `allowed_domains`.
+  first and wait for approval), `model`, `smol_model`, `review_model`, `max_rounds`, `network_mode`, `allowed_domains`,
+  `cpus`, `memory_mb`.
 - `builtin:investigate`: answers or analyses `task` on a read-only workspace and submits a report
-  (`structured.report`). Inputs: `task`, `model`, `smol_model`, `network_mode`, `allowed_domains`.
+  (`structured.report`). Inputs: `task`, `model`, `smol_model`, `network_mode`, `allowed_domains`, `cpus`, `memory_mb`.
 
-Empty model inputs keep the task's `managerModels`. Flows the manager creates belong to the task; it can change them later
-(`update_flow`; runs already started keep their copy) and you can promote them to flows of your own. When one opens a pull
-request without a review loop, or has no inputs, the manager gets a warning. A review loop here is a `loop` step before the
-PR step that stops on a value or an answer, not after a fixed count.
+Empty model inputs keep the task's `managerModels`; empty `cpus` and `memory_mb` leave the sandbox at the runner's default,
+and the manager is told to set them only for demanding work. Flows the manager creates belong to the task; it can change
+them later (`update_flow`; runs already started keep their copy) and you can promote them to flows of your own. When one opens
+a pull request without a review loop, or has no inputs, the manager gets a warning. A review loop here is a `loop` step
+before the PR step that stops on a value or an answer, not after a fixed count.
 
 The manager's tools (`repo` arguments take a `host` when the name alone is ambiguous):
 

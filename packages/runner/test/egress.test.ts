@@ -53,6 +53,17 @@ describe("renderSquidConf", () => {
     ]);
   });
 
+  test("every mode caps the descriptor tables and the memory cache", () => {
+    for (const mode of ["gateway_only", "allowlist", "open"] as const) {
+      const lines = renderSquidConf({ mode, allow: [] }, ports, DOCKER_HOST).split("\n");
+      expect(lines.filter((l) => /^(max_filedescriptors|cache_mem|cache) /.test(l)).sort()).toEqual([
+        "cache deny all",
+        "cache_mem 8 MB",
+        "max_filedescriptors 4096",
+      ]);
+    }
+  });
+
   test("rejects allow entries that are not domains", () => {
     expect(() => renderSquidConf({ mode: "allowlist", allow: ["example.com all"] }, ports, DOCKER_HOST)).toThrow("Invalid allow entry");
   });

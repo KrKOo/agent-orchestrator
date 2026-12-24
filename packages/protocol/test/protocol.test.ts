@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_SANDBOX_IMAGE,
   DOMAIN_RE,
   type FlowDefinition,
   flowBindings,
@@ -1362,7 +1363,8 @@ describe("input bindings", () => {
     if (!empty.ok) throw new Error(empty.errors.join("\n"));
     expect(empty.flow.workspace).toMatchObject({ path: "/repos/main" });
     expect(empty.flow.harness).toEqual({ id: "omp", model: "anthropic/claude-sonnet-4-5" });
-    expect(empty.flow.sandbox.cpus).toBe(2);
+    // Unset stays unset: the runner's default applies.
+    expect(empty.flow.sandbox).toEqual({ provider: "docker", image: DEFAULT_SANDBOX_IMAGE, network: { mode: "gateway_only", allow: [] } });
     expect(empty.flow.steps[0]).toMatchObject({ freshSession: false, timeoutSec: 1800 });
   });
 

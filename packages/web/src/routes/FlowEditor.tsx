@@ -35,8 +35,6 @@ const NEW_FLOW: FlowDefinition = {
     provider: "docker",
     image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
-    cpus: 2,
-    memoryMb: 4096,
   },
   harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
   approval: "auto",

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
 import { ulid } from "ulid";
 import type { RunnerConfig } from "../src/config";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import { pushBranch, remoteBranchSha } from "../src/git";
 import type { WorkspaceContext } from "../src/workspace";
 import { forcePushLease, prepareWorkspace, resolveWorkspacePath } from "../src/workspace";
@@ -74,7 +75,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: {},
-    sandbox: { provider: "docker" },
+    sandbox: { provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES },
   };
   // The local clone (a task repo localPath) with a GitHub-shaped origin, like job.test.ts sets up.
   repoPath = join(root, "repo");

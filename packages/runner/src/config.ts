@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { z } from "zod";
+import { RawSandboxResources, type SandboxResources } from "./resources";
 import { EGRESS_IMAGE } from "./sandbox/docker";
 
 export interface Toleration {
@@ -37,7 +38,10 @@ export interface KubernetesSandboxConfig {
   runnerPodLabels?: Record<string, string>;
 }
 
-export type SandboxConfig = { provider: "docker" } | { provider: "kubernetes"; kubernetes: KubernetesSandboxConfig };
+export type SandboxConfig = { resources: SandboxResources } & (
+  | { provider: "docker" }
+  | { provider: "kubernetes"; kubernetes: KubernetesSandboxConfig }
+);
 
 export interface RunnerConfig {
   serverUrl: string;
@@ -116,8 +120,12 @@ const RawConfig = z.object({
   dockerRuntime: z.string().min(1).optional(),
   git: z.object({ authorName: z.string().optional(), authorEmail: z.string().optional() }).default({}),
   sandbox: z
-    .object({ provider: z.enum(["docker", "kubernetes"]).default("docker"), kubernetes: RawKubernetes.optional() })
-    .default({ provider: "docker" }),
+    .object({
+      provider: z.enum(["docker", "kubernetes"]).default("docker"),
+      resources: RawSandboxResources,
+      kubernetes: RawKubernetes.optional(),
+    })
+    .prefault({}),
 });
 
 /** Expands a leading `~` and resolves to an absolute path. */
@@ -283,7 +291,8 @@ export async function loadConfig(
   // Realpath'd so bind-mount sources and in-container paths agree (e.g. macOS /tmp → /private/tmp).
   const dataDir = realpathSync(expandHome(raw.dataDir));
 
-  let sandbox: SandboxConfig = { provider: "docker" };
+  const { resources } = raw.sandbox;
+  let sandbox: SandboxConfig = { provider: "docker", resources };
   if (raw.sandbox.provider === "kubernetes") {
     const kubernetes = resolveKubernetesConfig(raw.sandbox.kubernetes ?? RawKubernetes.parse({}), configEnv);
     if (raw.dockerRuntime) throw new Error(`Invalid runner config ${configPath}: dockerRuntime applies to the docker provider only; use sandbox.kubernetes.runtimeClassName`);
@@ -298,7 +307,7 @@ export async function loadConfig(
     if (!kubernetes.nodeName) {
       console.warn("[config] NODE_NAME is not set: sandbox pods are not pinned; dataClaim must be ReadWriteMany");
     }
-    sandbox = { provider: "kubernetes", kubernetes };
+    sandbox = { provider: "kubernetes", resources, kubernetes };
   } else if (raw.sandbox.kubernetes) {
     console.warn('[config] sandbox.kubernetes is ignored: sandbox.provider is "docker"');
   }

@@ -28,6 +28,11 @@ export function renderSquidConf(policy: NetworkPolicy, ports: { mcp: number; gat
     // Operational settings for a single-purpose, cache-less container.
     "cache_log /dev/stderr",
     "cache deny all",
+    // Nothing is cached, so memory is only needed for objects in transit (the default is 256 MB).
+    "cache_mem 8 MB",
+    // Squid sizes its descriptor tables by the open-file limit, which container runtimes may set to 2^30: that would
+    // exhaust the egress pod's memory at startup. A tunnel takes two descriptors, so this is ample for one run.
+    "max_filedescriptors 4096",
     "pid_filename none",
     "shutdown_lifetime 0 seconds",
   );

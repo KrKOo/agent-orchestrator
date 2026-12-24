@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SECRET_ENV_NAMES } from "../../server/src/config";
 import { loadConfig } from "../src/config";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import { type KubeEnv, renderEgressObjects, renderSandboxObjects } from "../src/sandbox/kubernetes";
 
 // Renders deploy/helm/agent-orchestrator and checks it against the code it deploys: the runner's real config loader,
@@ -205,7 +206,15 @@ describe.skipIf(!helm)("helm chart", () => {
       expect(k8s.runnerPodLabels).toEqual(sts.spec!.template!.metadata!.labels!);
 
       // The provider's own pods, from this config, pass the same profile as the chart's.
-      const kubeEnv: KubeEnv = { runnerId: config.runnerId, dataDir: config.dataDir, ports: config.ports, k8s, uid: 1000, gid: 1000 };
+      const kubeEnv: KubeEnv = {
+        runnerId: config.runnerId,
+        dataDir: config.dataDir,
+        ports: config.ports,
+        k8s,
+        egressResources: config.sandbox.resources.egress,
+        uid: 1000,
+        gid: 1000,
+      };
       const runSpec = { runId: "01J0000000000000000000ABCD", network: { mode: "gateway_only" as const, allow: [] } };
       assertRestricted(renderEgressObjects(runSpec, kubeEnv).pod.spec, "egress pod");
       const sandbox = renderSandboxObjects({ ...runSpec, image: "orch/sandbox-omp:latest", env: {}, cpus: 1, memoryMb: 1024 }, kubeEnv, {
@@ -214,6 +223,67 @@ describe.skipIf(!helm)("helm chart", () => {
       });
       assertRestricted(sandbox.pod.spec, "sandbox pod");
     }
+  });
+
+  test("sandbox resources reach the runner config, overridable down to one field per runner, and roll its pod", async () => {
+    const runners = ["a", "b"].flatMap((name, i) => [
+      "--set", `runners.list[${i}].name=${name}`, "--set", `runners.list[${i}].id=R${i}`, "--set", `runners.list[${i}].token=t`,
+    ]);
+    /** Per runner: the resources the real loader reads, and the pod template. */
+    const load = async (...args: string[]) => {
+      const objs = render(...runners, ...args);
+      return Promise.all(
+        ["a", "b"].map(async (name) => {
+          const named = (o: Manifest) => o.metadata.name.endsWith(`-runner-${name}`);
+          const json = JSON.parse(one(objs, "ConfigMap", named).data!["runner.json"]!);
+          const path = join(root, `resources-${name}.json`);
+          writeFileSync(path, JSON.stringify({ ...json, dataDir: join(root, `resources-${name}`) }));
+          const { sandbox } = await loadConfig(path, { env: { POD_IP: "10.0.0.5", ORCH_RUNNER_TOKEN: "t", NODE_NAME: "n" }, readNamespace: () => "ns" });
+          return { rendered: json.sandbox.resources, resources: sandbox.resources, template: one(objs, "StatefulSet", named).spec!.template };
+        }),
+      );
+    };
+    const [a, b] = await load();
+    expect(a!.rendered).toEqual({
+      egress: { cpu: "250m", memory: "512Mi" },
+      sandbox: { cpu: "1", memory: "2Gi" },
+      manager: { cpu: "500m", memory: "1Gi" },
+    });
+    // The chart's defaults are the runner's own.
+    expect(a!.resources).toEqual(DEFAULT_SANDBOX_RESOURCES);
+    expect(b!.resources).toEqual(DEFAULT_SANDBOX_RESOURCES);
+
+    const defaultsChanged = await load("--set", "runners.defaults.sandbox.resources.egress.memory=256Mi");
+    for (const r of defaultsChanged) {
+      expect(r.resources).toEqual({ ...DEFAULT_SANDBOX_RESOURCES, egress: { cpus: 0.25, memoryMb: 256 } });
+      expect(r.template).not.toEqual(a!.template);
+    }
+
+    const [one_, other] = await load("--set", "runners.list[0].sandbox.resources.sandbox.memory=4Gi");
+    expect(one_!.resources).toEqual({ ...DEFAULT_SANDBOX_RESOURCES, sandbox: { cpus: 1, memoryMb: 4096 } });
+    expect(one_!.template).not.toEqual(a!.template);
+    expect(other).toEqual(b!);
+
+    // A null block, sub-block or field of a runner keeps the (changed) chart default, and the fields beside it count.
+    const defaults256 = ["--set", "runners.defaults.sandbox.resources.egress.memory=256Mi"];
+    const own = "runners.list[0].sandbox.resources";
+    for (const [json, expected] of [
+      [`${own}=null`, defaultsChanged[0]!.resources],
+      [`${own}={"egress":null,"manager":{"cpu":1}}`, { ...defaultsChanged[0]!.resources, manager: { cpus: 1, memoryMb: 1024 } }],
+      [`${own}={"egress":{"cpu":1,"memory":null}}`, { ...defaultsChanged[0]!.resources, egress: { cpus: 1, memoryMb: 256 } }],
+    ] as const) {
+      const [withNull] = await load(...defaults256, "--set-json", json);
+      expect(withNull!.resources, json).toEqual(expected);
+      expect(JSON.stringify(withNull!.rendered), json).not.toContain("null");
+    }
+    // In `runners.defaults`, helm removes the key: the runner's built-in default applies.
+    const [removed] = await load("--set-json", "runners.defaults.sandbox.resources.egress=null");
+    expect(removed!.rendered).not.toHaveProperty("egress");
+    expect(removed!.resources).toEqual(DEFAULT_SANDBOX_RESOURCES);
+
+    // The runner pod's own `resources` are a separate setting.
+    const [pod] = await load("--set", "runners.defaults.resources.requests.cpu=2");
+    expect(pod!.resources).toEqual(DEFAULT_SANDBOX_RESOURCES);
   });
 
   test("runner ingress admits only the runner's own egress pods, on MCP and gateway", () => {

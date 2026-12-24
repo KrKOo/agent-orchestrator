@@ -105,6 +105,7 @@ runners:
       # ReadWriteOnce (sandboxes are pinned to the runner's node) or ReadWriteMany. Not ReadWriteOncePod.
       accessMode: ReadWriteOnce
       existingClaim: ""
+    # The runner pod itself (standard requests/limits). The pods it starts per run: sandbox.resources below.
     resources: {}
     # Runner pod scheduling. nodeSelector/tolerations default to the sandbox ones: sandboxes are pinned to the
     # runner's node, so the runner must run where sandboxes can.
@@ -117,6 +118,16 @@ runners:
       tolerations: []
       # Added to images.pullSecrets for sandbox and egress pods.
       imagePullSecrets: []
+      # The pods started per run, not the runner pod (that is `resources` above). Each value is request and limit alike:
+      # cpu such as 1, "0.5" or 250m, memory with a unit such as 512Mi or 2Gi. Every run has two pods, its sandbox and
+      # its egress proxy (README.md, "Sandbox resources").
+      resources:
+        # Squid egress proxy of every run.
+        egress: { cpu: 250m, memory: 512Mi }
+        # Sandbox of every run except managers, unless the flow sets its own CPUs or memory.
+        sandbox: { cpu: "1", memory: 2Gi }
+        # Sandbox of task manager runs.
+        manager: { cpu: 500m, memory: 1Gi }
     extraEnv: []
     extraEnvFrom: []
   # One entry per runner:

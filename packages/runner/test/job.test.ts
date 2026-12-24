@@ -28,6 +28,7 @@ import { JobManager, JobModels, PendingRequests, plainText, runJob, type JobDeps
 import { Library } from "../src/library";
 import { type McpOutputServer, startMcpServer } from "../src/mcp-output";
 import { TRUNCATED_MARK } from "../src/outbox";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import type { CreateSandbox, Sandbox, SandboxFile, SandboxProvider } from "../src/sandbox/types";
 import { sinkToWritable } from "../src/sandbox/types";
 
@@ -205,7 +206,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: { authorName: "Orch Test", authorEmail: "orch@test" },
-    sandbox: { provider: "docker" },
+    sandbox: { provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES },
   };
   ghRoot = join(root, "gh");
   const work = join(root, "pr-work");
@@ -245,6 +246,24 @@ describe("plainText (commit message / PR title source)", () => {
 });
 
 describe("runJob", () => {
+  test("sandbox resources: each flow value wins on its own over the runner's default for worker runs", async () => {
+    for (const [sandbox, expected] of [
+      [{}, { cpus: 1.5, memoryMb: 3072 }],
+      [{ cpus: 4 }, { cpus: 4, memoryMb: 3072 }],
+      [{ memoryMb: 8192 }, { cpus: 1.5, memoryMb: 8192 }],
+    ] as const) {
+      const sandboxes = new FakeSandboxProvider();
+      const { deps } = harnessDeps(sandboxes);
+      deps.config = {
+        ...config,
+        sandbox: { provider: "docker", resources: { ...DEFAULT_SANDBOX_RESOURCES, sandbox: { cpus: 1.5, memoryMb: 3072 } } },
+      };
+      const run = assigned({ sandbox, steps: [{ kind: "shell", id: "s", name: "S", command: "true" }] });
+      await runJob(run, deps, new AbortController().signal);
+      expect(sandboxes.specs).toMatchObject([expected]);
+    }
+  });
+
   test("namePrompt emits run.name with the first reply line before step 1", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events } = harnessDeps(sandboxes);

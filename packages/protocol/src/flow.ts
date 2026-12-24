@@ -251,8 +251,13 @@ export const SandboxSpec = z.object({
   provider: z.literal("docker").default("docker"),
   image: z.string().min(1).default(DEFAULT_SANDBOX_IMAGE),
   network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }),
-  cpus: z.number().positive().default(2),
-  memoryMb: z.number().int().positive().default(4096),
+  /**
+   * Unset (here and in `memoryMb`): the default of the runner that takes the run (`sandbox.resources` in its config).
+   * No schema default, so stored flows do not freeze one. Older runners fill in their own schema default instead
+   * (2 CPUs, 4096 MB), so this needs no wire protocol bump.
+   */
+  cpus: z.number().positive().optional(),
+  memoryMb: z.number().int().positive().optional(),
 });
 export type SandboxSpec = z.infer<typeof SandboxSpec>;
 
@@ -777,8 +782,6 @@ export const FlowDefinition = z.object({
     provider: "docker",
     image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
-    cpus: 2,
-    memoryMb: 4096,
   }),
   harness: HarnessSpec,
   approval: z.enum(["auto", "ask"]).default("auto"),

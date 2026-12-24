@@ -42,7 +42,7 @@ const run = (over: Partial<RunRow> = {}): RunRow => ({
     name: "Manager",
     inputs: [],
     workspace: { kind: "local_path", path: "/repos/widget", isolation: "direct", baseRef: "HEAD", access: "ro" },
-    sandbox: { provider: "docker", image: "orch/sandbox-omp:latest", network: { mode: "gateway_only", allow: [] }, cpus: 2, memoryMb: 4096 },
+    sandbox: { provider: "docker", image: "orch/sandbox-omp:latest", network: { mode: "gateway_only", allow: [] } },
     harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
     approval: "auto",
     runnerLabels: [],

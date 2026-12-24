@@ -8,6 +8,7 @@ import { api, errorMessage } from "../api";
 import { builtinKindLabel, type Detail, fieldsSetBy, inputSummary, stepDetails } from "../builtinFlow";
 import { FlowCanvas, FlowSidePanel, type Selection } from "../components/FlowCanvas";
 import { KindIcon } from "../components/icons";
+import { sandboxResourcesText } from "../sandboxResources";
 import { Skeleton, usePageTitle } from "../ui";
 
 const SETTINGS_TITLE = "Inputs & Settings";
@@ -147,7 +148,8 @@ function Items({ items }: { items: { name: string; description: ReactNode }[] })
 
 function SettingsView({ flow, onSelect }: { flow: BuiltinFlowRow; onSelect: (selection: Selection) => void }) {
   const def = flow.definition;
-  const { image, cpus, memoryMb, network } = def.sandbox;
+  const { image, network } = def.sandbox;
+  const resourceInputs = ["sandbox.cpus", "sandbox.memoryMb"].flatMap((path) => def.bindings?.[path] ?? []);
   const modelInputs = Object.entries(def.bindings ?? {}).flatMap(([path, key]) => (path.startsWith("harness.") ? [key] : []));
   const networkInput = def.bindings?.["sandbox.network.mode"];
   return (
@@ -218,7 +220,8 @@ function SettingsView({ flow, onSelect }: { flow: BuiltinFlowRow; onSelect: (sel
         </Field>
         <Field label="Resources">
           <div className="flow-text">
-            {cpus} CPUs · {memoryMb} MB memory
+            {sandboxResourcesText(def.sandbox)}
+            {resourceInputs.length > 0 && `, unless the run sets others with ${resourceInputs.join(", ")}`}
           </div>
         </Field>
         <Field label="Tool approval">

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunnerConfig } from "../src/config";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import { ompVersion, startGateway } from "../src/gateway";
 
 const FAKE_OMP = join(import.meta.dir, "fixtures", "fake-omp.ts");
@@ -41,7 +42,7 @@ function config(hostBind: string, broker: number, gateway: number): RunnerConfig
     ports: { mcp: 7802, broker, gateway },
     hostBind,
     git: {},
-    sandbox: { provider: "docker" },
+    sandbox: { provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES },
   };
 }
 

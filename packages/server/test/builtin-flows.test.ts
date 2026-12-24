@@ -123,6 +123,21 @@ describe("start_run of built-in flows", () => {
     await expect(start({ flowId: IMPLEMENT_FLOW_ID })).rejects.toThrow("inputs.task: required");
   });
 
+  test("resource inputs reach the definition one by one; empty ones leave the field to the runner", async () => {
+    const { start } = setup();
+    for (const flowId of [IMPLEMENT_FLOW_ID, INVESTIGATE_FLOW_ID]) {
+      const sandbox = async (inputs: Record<string, string>) => {
+        const { cpus, memoryMb } = (await start({ flowId, inputs: { task: "x", ...inputs } })).definition.sandbox;
+        return { cpus, memoryMb };
+      };
+      expect(await sandbox({ cpus: "2.5", memory_mb: "8192" })).toEqual({ cpus: 2.5, memoryMb: 8192 });
+      expect(await sandbox({ memory_mb: "8192" })).toEqual({ cpus: undefined, memoryMb: 8192 });
+      expect(await sandbox({ cpus: "", memory_mb: " " })).toEqual({ cpus: undefined, memoryMb: undefined });
+      await expect(sandbox({ cpus: "0" })).rejects.toThrow("inputs.cpus: sandbox.cpus: ");
+      await expect(sandbox({ memory_mb: "0.5" })).rejects.toThrow("inputs.memory_mb: sandbox.memoryMb: ");
+    }
+  });
+
   test("every prompt renders with and without the optional issue", async () => {
     const { start } = setup();
     const steps = Object.fromEntries(
@@ -352,6 +367,7 @@ describe("list_flows and get_flow", () => {
     storeUserFlow(deps, "mine", {
       inputs: [{ key: "size", label: "Size", type: "select", options: [{ value: "2" }, { value: "4" }], default: "2", required: false }],
       bindings: { "sandbox.cpus": "size" },
+      sandbox: { cpus: 2 },
     });
     const { flows, models } = await tool({ name: "list_flows", args: {} });
     expect(models).toEqual(["p/a", "p/b"]);
@@ -366,6 +382,12 @@ describe("list_flows and get_flow", () => {
     expect(input("review_model").sets).toEqual([{ field: "harness.modelRoles.slow", current: "p/slow" }]);
     expect(input("max_rounds")).toMatchObject({ default: 5, sets: [{ field: "steps.review_loop.maxIterations", current: 5 }] });
     expect(input("plan_approval")).toMatchObject({ default: false });
+    // The bound fields are unset: there is no current value to show.
+    for (const { inputs } of flows.slice(1)) {
+      const sets = (key: string) => inputs.find((i: { key: string }) => i.key === key).sets;
+      expect(sets("cpus")).toEqual([{ field: "sandbox.cpus" }]);
+      expect(sets("memory_mb")).toEqual([{ field: "sandbox.memoryMb" }]);
+    }
   });
 
   test("get_flow returns a built-in definition", async () => {

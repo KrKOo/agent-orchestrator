@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import {
   EGRESS_GID,
   EGRESS_UID,
@@ -73,6 +74,7 @@ const kubeEnv = (over: Partial<KubernetesSandboxConfig> = {}, runnerId = "runner
   dataDir,
   ports: { mcp: 7802, gateway: 7804 },
   k8s: k8s(over),
+  egressResources: { cpus: 0.1, memoryMb: 256 },
   uid: 1000,
   gid: 1001,
 });
@@ -93,7 +95,11 @@ function runnerConfig(over: Partial<KubernetesSandboxConfig> = {}): RunnerConfig
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "0.0.0.0",
     git: {},
-    sandbox: { provider: "kubernetes", kubernetes: k8s(over) },
+    sandbox: {
+      provider: "kubernetes",
+      resources: { ...DEFAULT_SANDBOX_RESOURCES, egress: { cpus: 0.75, memoryMb: 768 } },
+      kubernetes: k8s(over),
+    },
   };
 }
 
@@ -197,7 +203,18 @@ describe("kubernetes manifests", () => {
 
   test("sandbox resources are requests = limits from cpus/memoryMb", () => {
     const resources = { cpu: "1.5", memory: "2048Mi" };
-    expect(sandboxPod().spec.containers[0]!.resources).toEqual({ requests: resources, limits: resources });
+    const { containers, initContainers } = sandboxPod().spec;
+    for (const c of [...containers, ...initContainers!]) expect(c.resources).toEqual({ requests: resources, limits: resources });
+  });
+
+  test("egress resources are requests = limits from the runner config, whatever the run asks for", async () => {
+    const resources = { cpu: "0.1", memory: "256Mi" };
+    expect(renderEgressObjects(spec(), kubeEnv()).pod.spec.containers[0]!.resources).toEqual({ requests: resources, limits: resources });
+
+    const kube = new FakeKube();
+    await provider(kube).create(spec());
+    const pod = kube.created.find((o) => o.kind === "Pod" && o.metadata.name === EGRESS_NAME) as PodManifest;
+    expect(pod.spec.containers[0]!.resources).toEqual({ requests: { cpu: "0.75", memory: "768Mi" }, limits: { cpu: "0.75", memory: "768Mi" } });
   });
 
   test("the sandbox keeps the image entrypoint, proxies through the Service IP, and reads its env from the Secret", () => {

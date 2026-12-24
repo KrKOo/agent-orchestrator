@@ -84,12 +84,17 @@ const RUN_INPUTS: NonNullable<FlowDefinitionInput["inputs"]> = [
     required: false,
   },
   { key: "allowed_domains", label: "Domains reachable with network_mode allowlist (comma separated)", type: "text", required: false },
+  // The built-in definitions set no resources, so an empty input leaves them to the runner.
+  { key: "cpus", label: "CPUs of the sandbox (empty: the runner's default)", type: "number", required: false },
+  { key: "memory_mb", label: "Memory of the sandbox in MB (empty: the runner's default)", type: "number", required: false },
 ];
 const RUN_BINDINGS: Record<string, string> = {
   "harness.model": "model",
   "harness.smolModel": "smol_model",
   "sandbox.network.mode": "network_mode",
   "sandbox.network.allow": "allowed_domains",
+  "sandbox.cpus": "cpus",
+  "sandbox.memoryMb": "memory_mb",
 };
 
 /**
@@ -312,7 +317,7 @@ export interface StartableBuiltinFlow {
 }
 
 /** Version runs of the built-in flows record; bump it when a definition changes. */
-export const BUILTIN_FLOW_VERSION = 1;
+export const BUILTIN_FLOW_VERSION = 2;
 
 /**
  * The retry advice follows the runner: a retry past the first step keeps the workspace, loop counters restart at 1,

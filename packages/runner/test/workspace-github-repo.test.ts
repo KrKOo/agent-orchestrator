@@ -9,6 +9,7 @@ import { ulid } from "ulid";
 import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
 import { PUSH_BUNDLE_FILE, pushBundle, type PushBundleOptions } from "../src/git";
 import { bundleInSandbox } from "../src/job";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import { mountToSubPath } from "../src/sandbox/kubernetes";
 import { type Mount, type Sandbox, sinkToWritable } from "../src/sandbox/types";
 import {
@@ -152,7 +153,7 @@ beforeAll(() => {
     ports: { mcp: 7802, broker: 7803, gateway: 7804 },
     hostBind: "127.0.0.1",
     git: { authorName: "Orch Test", authorEmail: "orch@test" },
-    sandbox: { provider: "docker" },
+    sandbox: { provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES },
   };
   ghRoot = join(root, "gh");
   mkdirSync(join(ghRoot, "acme"), { recursive: true });

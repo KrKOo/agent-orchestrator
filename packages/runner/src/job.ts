@@ -1508,6 +1508,7 @@ export async function runJob(
       }
       // Models switched while the sandbox starts land in `models.state.current`; `applyModels` below catches up.
       const initialModels = models.state.current;
+      const defaultResources = deps.config.sandbox.resources[run.manager ? "manager" : "sandbox"];
       sandbox = await deps.sandboxes.create({
         runId,
         image: def.sandbox.image,
@@ -1515,8 +1516,8 @@ export async function runJob(
         files: adapter.files(run, initialModels, gatewayModels),
         env: adapter.env({ token: deps.gateway.token }),
         network: def.sandbox.network,
-        cpus: def.sandbox.cpus,
-        memoryMb: def.sandbox.memoryMb,
+        cpus: def.sandbox.cpus ?? defaultResources.cpus,
+        memoryMb: def.sandbox.memoryMb ?? defaultResources.memoryMb,
         log: (text) => emit({ type: "sandbox.log", payload: { stream: "stderr", text: `${text}\n` } }),
       });
       if (workspace.branchMigration) {

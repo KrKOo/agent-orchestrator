@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ConfigEnv, loadConfig, resolveKubernetesConfig } from "../src/config";
 import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
+import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import { EGRESS_IMAGE } from "../src/sandbox/docker";
 
 let root: string;
@@ -57,16 +58,56 @@ describe("loadConfig token", () => {
   });
 });
 
+describe("loadConfig sandbox.resources", () => {
+  const egress = { cpus: 0.25, memoryMb: 512 };
+  const sandbox = { cpus: 1, memoryMb: 2048 };
+  const manager = { cpus: 0.5, memoryMb: 1024 };
+  const resources = async (block: unknown) => (await load({ sandbox: { resources: block } })).sandbox.resources;
+
+  test("every field falls back on its own, for both providers", async () => {
+    expect((await load({})).sandbox.resources).toEqual({ egress, sandbox, manager });
+    expect(await resources({})).toEqual({ egress, sandbox, manager });
+    const partial = { egress: {}, sandbox: { memory: "4Gi" }, manager: { cpu: 2 } };
+    const expected = { egress, sandbox: { cpus: 1, memoryMb: 4096 }, manager: { cpus: 2, memoryMb: 1024 } };
+    expect(await resources(partial)).toEqual(expected);
+    expect((await load(kube({ resources: partial }))).sandbox.resources).toEqual(expected);
+  });
+
+  test("CPU and memory quantities", async () => {
+    for (const [cpu, cpus] of [["250m", 0.25], ["1", 1], ["0.5", 0.5], ["1500m", 1.5], [0.1, 0.1], [2, 2], ["1.001", 1.001]] as const) {
+      expect((await resources({ sandbox: { cpu } })).sandbox).toEqual({ cpus, memoryMb: 2048 });
+    }
+    for (const [memory, memoryMb] of [["512Mi", 512], ["2Gi", 2048], ["1.5Gi", 1536], ["1Ti", 1048576], ["2048Ki", 2], ["1G", 953], ["512M", 488]] as const) {
+      expect((await resources({ sandbox: { memory } })).sandbox).toEqual({ cpus: 1, memoryMb });
+    }
+  });
+
+  test("invalid, zero and negative values are refused, naming the path", async () => {
+    for (const cpu of [0, "0", "0m", -1, "-250m", "", "1 ", "abc", "1cpu", "0.5m", "0.0001", "1e3", ".5", null, true]) {
+      await expect(resources({ egress: { cpu } }), String(cpu)).rejects.toThrow("sandbox.resources.egress.cpu: ");
+    }
+    for (const memory of [0, 512, "0", "0Mi", "512", "-1Gi", "512m", "512MB", "2gi", "2 Gi", "1023Ki", "", null, `${"9".repeat(400)}Gi`]) {
+      await expect(resources({ manager: { memory } }), String(memory)).rejects.toThrow("sandbox.resources.manager.memory: ");
+    }
+  });
+
+  test("misspelled and Kubernetes-shaped blocks are refused instead of ignored", async () => {
+    await expect(resources({ sandbox: { limits: { cpu: 1 } } })).rejects.toThrow('sandbox.resources.sandbox: Unrecognized key: "limits"');
+    await expect(resources({ worker: { cpu: 1 } })).rejects.toThrow('sandbox.resources: Unrecognized key: "worker"');
+  });
+});
+
 describe("loadConfig sandbox", () => {
   test("defaults to the docker provider", async () => {
     const config = await load({});
-    expect(config.sandbox).toEqual({ provider: "docker" });
+    expect(config.sandbox).toEqual({ provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES });
   });
 
   test("kubernetes takes namespace, sandboxHost and node from the pod environment", async () => {
     const config = await load(kube());
     expect(config.sandbox).toEqual({
       provider: "kubernetes",
+      resources: DEFAULT_SANDBOX_RESOURCES,
       kubernetes: {
         namespace: "orch",
         dataClaim: "orch-runner-data",
@@ -149,7 +190,7 @@ describe("loadConfig sandbox", () => {
   });
   test("a kubernetes block under the docker provider is ignored", async () => {
     const config = await load({ sandbox: { kubernetes: { namespace: "orch" } } });
-    expect(config.sandbox).toEqual({ provider: "docker" });
+    expect(config.sandbox).toEqual({ provider: "docker", resources: DEFAULT_SANDBOX_RESOURCES });
   });
 
   test("allowedRoots inside a runner-owned dir are dropped; dataDir, its parents and siblings stay", async () => {
