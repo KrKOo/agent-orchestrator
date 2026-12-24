@@ -412,7 +412,8 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
   server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
   another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
-  Matrix can only attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
+  Matrix can only attach to existing tasks. With password login, tasks created from Matrix belong to the password user and
+  need a runner owned by it; otherwise they have no owner (`createdBy` is null) and need a runner without one.
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
 single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR

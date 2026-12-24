@@ -16,6 +16,7 @@ import {
 import { and, eq, like, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
+import { PASSWORD_USER_ID } from "./auth/session";
 import type { MatrixConfig } from "./config";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
@@ -714,7 +715,10 @@ export class MatrixService {
     try {
       // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
       // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
-      createdId = this.deps.tasks.create(body.data, null, {
+      // Runners take only their owner's runs. Password login has a single user, so the task is theirs and runs on the
+      // same runners as their web tasks; otherwise a Matrix user maps to no account and the task has no owner.
+      const createdBy = this.deps.config.auth.mode === "password" ? PASSWORD_USER_ID : null;
+      createdId = this.deps.tasks.create(body.data, createdBy, {
         inTx: (tx, taskId) => {
           this.markProcessed(tx, roomId, eventId);
           prev = this.writeBinding(tx, roomId, taskId);

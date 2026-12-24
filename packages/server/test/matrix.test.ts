@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { CreateTaskBody } from "@orch/protocol";
 import { eq } from "drizzle-orm";
+import { PASSWORD_USER_ID } from "../src/auth/session";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixError } from "../src/matrix-client";
@@ -74,6 +75,16 @@ describe("MatrixService", () => {
     expect(await say("also check the logout")).toEqual([]);
     const messages = deps.tasks.messages(task!.id);
     expect(messages[1]).toMatchObject({ seq: 2, role: "user", text: "also check the logout" });
+  });
+
+  test("with password login a new task belongs to the password user, whose runners must take it", async () => {
+    const auth = { mode: "password", username: "admin", password: "correct horse battery", sessionSecret: "s".repeat(32) };
+    const { deps, say } = setup({ taskSettings }, { auth });
+    await say("!new Fix the login");
+    const [task] = deps.tasks.list(false);
+    expect(task!.createdBy).toBe(PASSWORD_USER_ID);
+    const [manager] = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, task!.id)).all();
+    expect(manager!.createdBy).toBe(PASSWORD_USER_ID);
   });
 
   test("!new without taskSettings explains why", async () => {
