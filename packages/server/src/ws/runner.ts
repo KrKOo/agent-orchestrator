@@ -1,5 +1,7 @@
 import {
   type GiteaTokenResult,
+  integrationBranch,
+  type RepoRef,
   RunnerMessage,
   type RpcResult,
   type RunnerRpcCall,
@@ -14,11 +16,11 @@ import { createHash } from "node:crypto";
 import { schema } from "../db";
 import type { GiteaConfig } from "../config";
 import type { AppDeps } from "../deps";
-import type { GiteaApi } from "../gitea/api";
 import { GITEA_NOT_CONFIGURED, giteaWorkspaceError, isTaskScratchWorkspace } from "../gitea/workspace";
 import { dispatchManagerTool, ManagerToolError } from "../manager-tools";
-import { neutralizeMentions } from "../github/sanitize";
+import { neutralizeClosingKeywords, neutralizeMentions } from "../github/sanitize";
 import type { RunnerLink } from "../hub";
+import { repoApi } from "../repo-api";
 import { isTerminal } from "../runs";
 import { ACTIVE_STATUSES } from "../scheduler";
 
@@ -40,29 +42,25 @@ export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: str
 }
 
 /**
- * The Gitea client and config for a live run that may access `repo` there, or null (forbidden): owner runs, only the
- * workspace's own repository inside the configured organization (for a task run, only when that is its own task's
- * scratch repository), and `write` only with workspace access `rw`. Throws when the run is entitled but the server has
- * no Gitea configured.
+ * The Gitea config for a live run that may access `repo` there, or null (forbidden): owner runs, only the workspace's
+ * own repository inside the configured organization (for a task run, only when that is one of its own task's Gitea
+ * repositories or the task's scratch repository), and `write` only with workspace access `rw`. Throws when the run is
+ * entitled but the server has no Gitea configured.
  */
-function giteaAccess(
-  deps: AppDeps,
-  run: typeof runs.$inferSelect,
-  repo: string,
-  access: "read" | "write",
-): { config: GiteaConfig; api: GiteaApi } | null {
+function giteaAccess(deps: AppDeps, run: typeof runs.$inferSelect, repo: string, access: "read" | "write"): GiteaConfig | null {
   const ws = run.definition.workspace;
   if (run.trust !== "owner") return null;
   if (ws.kind !== "github_repo" || ws.host !== "gitea" || repo.toLowerCase() !== ws.repo.toLowerCase()) return null;
   if (run.taskId !== null) {
     const task = deps.tasks.get(run.taskId);
-    if (!task || !isTaskScratchWorkspace(task, ws)) return null;
+    if (!task) return null;
+    if (!isTaskScratchWorkspace(task, ws) && !task.settings.repos.some((r) => sameRepo(taskRepoRef(r), ws))) return null;
   }
   if (access === "write" && ws.access !== "rw") return null;
   const config = deps.config.gitea;
   if (!config || !deps.gitea) throw new Error(GITEA_NOT_CONFIGURED);
   // Checked when the run was created too, but the server config may have changed since.
-  return giteaWorkspaceError(config, ws) === null ? { config, api: deps.gitea } : null;
+  return giteaWorkspaceError(config, ws) === null ? config : null;
 }
 
 /**
@@ -75,8 +73,9 @@ function giteaAccess(
  * - `github_repo` runs: `github.token` and `github.createPullRequest` only for the workspace's own repository, and
  *   no `write` token when its access is `ro`; neither at all when the workspace is on Gitea.
  * - `gitea.token` and `gitea.createPullRequest`: only for the Gitea workspace of the run, which for a task run must be
- *   its task's scratch repository (`giteaAccess`).
+ *   one of its task's repositories or the task's scratch repository (`giteaAccess`).
  * - `github.createComment`: a `github_comment` step of the run; the target issue/PR comes from the run's stored inputs.
+ *   An issue on Gitea takes an owner run.
  * - `manager.tool`: a manager run's tool call, authorized and dispatched by `manager-tools.ts`.
  * Everything else gets `forbidden`.
  */
@@ -88,8 +87,9 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
   const gh = run.github;
   // Null for runs outside any task; a task that is gone leaves no repo allowed.
   const taskRepos = run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos ?? []);
-  // `repo` is a GitHub name in every call below: a Gitea task repository of the same name allows nothing here.
-  const repoAllowed = (repo: string) => taskRepos === null || taskRepos.some((r) => sameRepo(taskRepoRef(r), { host: "github", repo }));
+  const taskAllows = (ref: RepoRef) => taskRepos === null || taskRepos.some((r) => sameRepo(taskRepoRef(r), ref));
+  // The `github.*` calls name a GitHub repository: a Gitea task repository of the same name allows nothing there.
+  const repoAllowed = (repo: string) => taskAllows({ host: "github", repo });
   const ws = run.definition.workspace;
   // A `github_repo` run works on one repository: GitHub tokens and PRs for any other are out of its scope, and so is
   // the GitHub repository that happens to share its Gitea repository's name.
@@ -128,14 +128,22 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         const step = run.definition.steps.find((s) => s.id === call.params.stepId);
         if (step?.kind !== "github_comment") return forbidden;
         const def = run.definition.inputs.find((i) => i.key === step.target);
-        const target = run.inputs[step.target] as { repo: string; number: number } | null | undefined;
+        const target = run.inputs[step.target] as (RepoRef & { number: number }) | null | undefined;
         if (!def || !target) throw new Error(`Input "${step.target}" has no issue or pull request`);
-        if (!repoAllowed(target.repo)) return forbidden;
+        if (!taskAllows(target)) return forbidden;
+        const text = call.params.body.trim();
+        if (target.host === "gitea") {
+          if (run.trust !== "owner") return forbidden;
+          const api = await repoApi(deps, target, "comment");
+          // The target may be a pull request, whose comments may close issues on its merge like its body does.
+          const body = neutralizeMentions(run.taskId !== null ? neutralizeClosingKeywords(text) : text, MAX_COMMENT_CHARS);
+          return { t: "rpc.result", rpcId, ok: true, result: await api.createIssueComment(target.number, body) };
+        }
+        const body = neutralizeMentions(text, MAX_COMMENT_CHARS);
         const ownRepo = gh !== null && target.repo.toLowerCase() === gh.repo.toLowerCase();
         // PR conversations take pull_requests write (the reporting token); issues need issues write.
         const access = def.type === "github_pull_request" ? "report" : "comment";
         const token = await deps.credentials.tokenFor(target.repo, access, ownRepo ? gh?.installationId : undefined);
-        const body = neutralizeMentions(call.params.body.trim(), MAX_COMMENT_CHARS);
         const result = await deps.github.createIssueComment(token, target.repo, target.number, body);
         return { t: "rpc.result", rpcId, ok: true, result };
       }
@@ -145,14 +153,17 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         if (!gitea) return forbidden;
         // Gitea tokens cannot be limited to a repository: this one reaches everything its Gitea user can, for `read`
         // calls too. Only the checks above tie it to the run, so the runner must keep it out of the sandbox.
-        const result: GiteaTokenResult = { token: gitea.config.token, url: gitea.config.url };
+        const result: GiteaTokenResult = { token: gitea.token, url: gitea.url };
         return { t: "rpc.result", rpcId, ok: true, result };
       }
       case "gitea.createPullRequest": {
         const { repo, head, base, title, body, draft } = call.params;
-        const gitea = giteaAccess(deps, run, repo, "write");
-        if (!gitea) return forbidden;
-        const result = await gitea.api.createPullRequest({ repo, head, base, title, body, draft });
+        if (!giteaAccess(deps, run, repo, "write")) return forbidden;
+        const api = await repoApi(deps, { host: "gitea", repo }, "write");
+        // Gitea closes the issues a pull request names on a merge into any branch: on the integration branch that is
+        // before the final pull request, which names them itself (`open_final_pr`), is reviewed.
+        const text = run.taskId !== null && base === integrationBranch(run.taskId) ? neutralizeClosingKeywords : (s: string) => s;
+        const result = await api.createPullRequest({ head, base, title: text(title), body: text(body), draft });
         return { t: "rpc.result", rpcId, ok: true, result };
       }
     }

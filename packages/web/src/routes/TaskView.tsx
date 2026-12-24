@@ -8,11 +8,12 @@ import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { LongText } from "../components/LongText";
 import { useToast } from "../components/Toast";
-import { repoUrl } from "../gitHost";
+import { pullUrl, repoUrl } from "../gitHost";
 import { applyTaskItems, childRuns, childRunsOf, initialTaskState, managerTail, type TaskState } from "../taskState";
 import {
   Collapsible,
   EmptyState,
+  MaybeLink,
   PageHeader,
   RelativeTime,
   Skeleton,
@@ -117,8 +118,10 @@ function TaskViewInner({ taskId }: { taskId: string }) {
   const toast = useToast();
   const detail = useQuery({ queryKey: ["task", taskId], queryFn: () => api.getTask(taskId) });
   const [state, setState] = useState<TaskState>(initialTaskState);
-  const scratchRepo = (state.task ?? detail.data?.task)?.scratchRepo ?? null;
-  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea, enabled: scratchRepo !== null });
+  const shownTask = state.task ?? detail.data?.task;
+  const scratchRepo = shownTask?.scratchRepo ?? null;
+  const usesGitea = scratchRepo !== null || (shownTask?.settings.repos.some((r) => r.host === "gitea") ?? false);
+  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea, enabled: usesGitea });
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -349,20 +352,22 @@ function TaskViewInner({ taskId }: { taskId: string }) {
             <ul className="task-facts small">
               {task.settings.repos.map((repo) => {
                 const integration = task.integration[integrationKey(repo)];
+                const onGitea = repo.host === "gitea";
+                const finalPr = integration?.finalPr;
                 return (
                   <li key={`${integrationKey(repo)} ${repo.localPath ?? ""}`}>
-                    <span className="mono">{repo.github}</span>
-                    <div className="small muted">{repo.localPath ?? "cloned by the runner"}</div>
+                    <MaybeLink href={onGitea ? repoUrl(gitea.data, repo.github) : null}>
+                      <span className="mono">{repo.github}</span>
+                    </MaybeLink>
+                    <div className="small muted">{repo.localPath ?? (onGitea ? "on Gitea, cloned by the runner" : "cloned by the runner")}</div>
                     {integration && (
                       <div className="small muted">
                         integration <span className="mono">{integration.branch}</span>
-                        {integration.finalPr && (
+                        {finalPr && (
                           <>
                             {" "}
                             · final{" "}
-                            <a href={integration.finalPr.url} target="_blank" rel="noreferrer">
-                              #{integration.finalPr.number}
-                            </a>
+                            <MaybeLink href={onGitea ? pullUrl(gitea.data, repo.github, finalPr.number) : finalPr.url}>#{finalPr.number}</MaybeLink>
                           </>
                         )}
                       </div>
@@ -372,13 +377,9 @@ function TaskViewInner({ taskId }: { taskId: string }) {
               })}
               {scratchRepo && (
                 <li>
-                  {scratchUrl ? (
-                    <a className="mono" href={scratchUrl} target="_blank" rel="noreferrer">
-                      {scratchRepo.repo}
-                    </a>
-                  ) : (
+                  <MaybeLink href={scratchUrl}>
                     <span className="mono">{scratchRepo.repo}</span>
-                  )}
+                  </MaybeLink>
                   <div className="small muted">scratch repository on Gitea</div>
                 </li>
               )}

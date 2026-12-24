@@ -25,6 +25,7 @@ import {
   githubRefsOf,
   IssueLink,
   LiveAnnouncer,
+  MaybeLink,
   Popover,
   PrLink,
   RelativeTime,
@@ -900,16 +901,6 @@ function RunDetails({
         </div>
       </div>
     </aside>
-  );
-}
-
-/** Text that is a link once its target is known. */
-function MaybeLink({ href, children }: { href: string | null; children: ReactNode }) {
-  if (href === null) return children;
-  return (
-    <a href={href} target="_blank" rel="noreferrer">
-      {children}
-    </a>
   );
 }
 

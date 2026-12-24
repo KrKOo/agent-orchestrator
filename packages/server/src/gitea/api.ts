@@ -11,6 +11,9 @@ const MAX_PAGES = 60;
 /** How often, and after which pause, `getPullStatus` re-reads a PR that is not mergeable (see there). */
 const MERGEABLE_RECHECKS = 2;
 const MERGEABLE_RECHECK_MS = 1_000;
+/** How often `getSettledPullStatus` re-reads a `dirty` PR, and how many recheck pauses it waits before each. */
+const DIRTY_RECHECKS = 2;
+const DIRTY_RECHECK_PAUSES = 3;
 /** Gitea has no draft flag: a title with one of its (default) work-in-progress prefixes marks the PR as a draft. */
 const WIP_TITLE = /^\s*(WIP:|\[WIP\])/i;
 
@@ -109,6 +112,11 @@ function encodeName(name: string, keepSlashes: boolean): string {
   const segments = keepSlashes ? name.split("/") : [name];
   if (segments.some((s) => s === "" || s === "." || s === "..")) throw new GiteaError(`Invalid Gitea ref name "${name}"`, 0);
   return segments.map(encodeURIComponent).join("/");
+}
+
+/** The head is known to lack commits of the base. */
+function isOutdated(pr: PullResponse): boolean {
+  return !!pr.merge_base && pr.base.sha !== "" && pr.merge_base !== pr.base.sha;
 }
 
 /** Same precedence as `GitHubApi.getPullStatus`. A state this client does not know counts as pending, never as passed. */
@@ -278,6 +286,7 @@ export class GiteaApi {
       // As on GitHub, about conflicts only: a blocked, outdated or unstable PR has none.
       mergeable: mergeableState === "dirty" ? false : mergeableState === "unknown" || mergeableState === "draft" ? null : true,
       mergeableState,
+      outdated: pr.state === "open" && isOutdated(pr),
       head: {
         // Once the head branch is deleted Gitea replaces `ref` with `refs/pull/<n>/head`; GitHub keeps the name.
         // Only for merged PRs: an open one without that branch has nothing to push to under the name.
@@ -288,6 +297,19 @@ export class GiteaApi {
       base: { ref: pr.base.ref, sha: pr.base.sha },
       checks,
     };
+  }
+
+  /**
+   * `getPullStatus` for a caller about to act on a conflict: a `dirty` PR is read again after longer pauses, since a
+   * slow conflict check reads as `dirty` too. A real conflict costs the whole wait.
+   */
+  async getSettledPullStatus(repo: string, number: number): Promise<PullStatus> {
+    let status = await this.getPullStatus(repo, number);
+    for (let i = 0; i < DIRTY_RECHECKS && status.mergeableState === "dirty"; i++) {
+      await Bun.sleep(this.recheckMs * DIRTY_RECHECK_PAUSES);
+      status = await this.getPullStatus(repo, number);
+    }
+    return status;
   }
 
   /**
@@ -347,7 +369,7 @@ export class GiteaApi {
   ): Promise<"clean" | "dirty" | "blocked" | "behind" | "unstable" | "unknown" | "draft"> {
     if (pr.state !== "open" || pr.head.sha === "" || pr.base.sha === "" || !pr.merge_base) return "unknown";
     if (isDraft(pr)) return "draft";
-    const outdated = pr.merge_base !== pr.base.sha;
+    const outdated = isOutdated(pr);
     if (!pr.mergeable) return outdated ? "dirty" : "unknown";
 
     // `mergeable` ignores the protection of the base branch.

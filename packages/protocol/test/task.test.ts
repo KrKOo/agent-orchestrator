@@ -90,6 +90,12 @@ describe("task repositories", () => {
     expect(repos({ github: "acme/app", localPath: "/a" }, { github: "acme/app", localPath: "/b" }).success).toBe(true);
   });
 
+  test("a Gitea repository takes no localPath", () => {
+    expect(repos({ host: "gitea", github: "acme/app" }).success).toBe(true);
+    const local = repos({ host: "gitea", github: "acme/app", localPath: "/src/app" });
+    expect(local.error?.issues[0]).toMatchObject({ path: ["repos", 0, "localPath"], message: expect.stringContaining("runner clones") });
+  });
+
   test("comparison and integration keys go by host and name; stored entries without a host are GitHub", () => {
     const stored = { github: "acme/app", localPath: "/src/app" } as TaskRepo;
     const gitea: TaskRepo = { host: "gitea", github: "acme/app" };

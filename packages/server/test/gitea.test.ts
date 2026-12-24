@@ -331,6 +331,7 @@ describe("GiteaApi task calls", () => {
       draft: false,
       mergeable: true,
       mergeableState: "clean",
+      outdated: false,
       head: { ref: "orch/x", sha: SHA, repo: "orch/app" },
       base: { ref: "main", sha: BASE_SHA },
       checks: { state: "success", failing: [], pending: [] },
@@ -431,6 +432,19 @@ describe("GiteaApi task calls", () => {
     expect((await outdated({ block_on_outdated_branch: true })).mergeableState).toBe("behind");
     // As on GitHub, an outdated branch only matters when the base requires an up-to-date one.
     expect((await outdated({})).mergeableState).toBe("clean");
+  });
+
+  test("an open PR that lacks commits of its base is outdated, also when the protection rule cannot be read", async () => {
+    const read = (over: Record<string, unknown>) =>
+      status({
+        [`GET ${R}/pulls/7`]: pull(over),
+        [`GET ${R}/branches/main`]: branch({ protected: true, effective_branch_protection_name: "main" }),
+        [`GET ${R}/branch_protections/main`]: () => Response.json({}, { status: 403 }),
+      });
+    expect(await read({ merge_base: OLD_SHA })).toMatchObject({ mergeableState: "unknown", outdated: true });
+    expect(await read({})).toMatchObject({ mergeableState: "unknown", outdated: false });
+    expect(await read({ merge_base: "" })).toMatchObject({ mergeableState: "unknown", outdated: false });
+    expect(await read({ merge_base: OLD_SHA, state: "closed" })).toMatchObject({ outdated: false });
   });
 
   test("mergePullRequest squashes the expected head and returns the merge commit", async () => {

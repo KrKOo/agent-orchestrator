@@ -110,6 +110,8 @@ export function parseInputValue(def: ValueInputDef, raw: string): { ok: true; va
 /** Subfields exposed by a resolved `github_issue` input. */
 export const GITHUB_ISSUE_FIELDS = ["url", "repo", "number", "title", "body"] as const;
 export interface GitHubIssueInput {
+  /** Set for an issue on the server's configured Gitea; absent means GitHub. */
+  host?: "gitea";
   url: string;
   repo: string;
   number: number;

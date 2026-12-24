@@ -3280,6 +3280,36 @@ describe("runJob: github_repo workspaces", () => {
       expect(remote()).toBe(foreign);
     });
 
+    test("task overrides: starts from the PR branch, rebases onto the fetched base and replaces the PR branch", async () => {
+      const git = (...argv: string[]) => sh(root, "git", "--git-dir", gadget, ...argv);
+      const base = "orch/task-gitea";
+      const head = "orch/gitea-pr";
+      const commitOn = (branch: string, file: string) => {
+        sh(gadgetWork, "git", "checkout", "-q", "--detach", "main");
+        writeFileSync(join(gadgetWork, file), `${file}\n`);
+        sh(gadgetWork, "git", "add", ".");
+        sh(gadgetWork, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+        sh(gadgetWork, "git", "push", "-q", "--force", gadget, `HEAD:refs/heads/${branch}`);
+        sh(gadgetWork, "git", "checkout", "-q", "main");
+      };
+      commitOn(base, "base.txt");
+      commitOn(head, "pr.txt");
+      const { deps, sent, calls } = giteaDeps();
+      const rebase = `git -c user.name=t -c user.email=t@t rebase refs/orch/remote/${base}`;
+      const run = giteaRun(
+        [
+          { kind: "shell", id: "resolve", name: "Rebase", command: rebase },
+          { kind: "git_push", id: "push", name: "Push" },
+        ],
+        { overrides: { baseBranch: head, fetchBranches: [base], pushBranch: head, forcePush: true } },
+      );
+      await runJob(run, deps, new AbortController().signal);
+      expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+      expect(git("rev-parse", `${head}^`)).toBe(git("rev-parse", base));
+      expect(git("show", "--name-only", "--format=", head)).toBe("pr.txt");
+      expect(calls.map((c) => c.method)).toEqual(["gitea.token", "gitea.token"]);
+    });
+
     test("git_push refuses a Gitea URL other than the one the run cloned from", async () => {
       const { deps, sent, events } = giteaDeps((access) => (access === "read" ? GITEA_URL : "https://other.test"));
       const run = giteaRun([{ kind: "git_push", id: "push", name: "Push" }]);

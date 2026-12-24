@@ -838,19 +838,25 @@ describe("manager.tool authorization", () => {
 
   test("comment_issue uses the pull-request token for PRs and the issues token for issues", async () => {
     const accesses: string[] = [];
+    const bodies: string[] = [];
     const deps = testDeps({
       credentials: { configured: true, tokenFor: async (_repo: string, access: string) => (accesses.push(access), `tok-${access}`) } as AppDeps["credentials"],
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith("/repos/acme/app/issues/5") && (init?.method ?? "GET") === "GET") return Response.json({ number: 5, pull_request: { url: "x" } });
         if (url.endsWith("/repos/acme/app/issues/6") && (init?.method ?? "GET") === "GET") return Response.json({ number: 6 });
-        if (url.endsWith("/comments") && init?.method === "POST") return Response.json({ html_url: "https://github.com/acme/app/issues/1#c" });
+        if (url.endsWith("/comments") && init?.method === "POST") {
+          bodies.push(JSON.parse(String(init.body)).body);
+          return Response.json({ html_url: "https://github.com/acme/app/issues/1#c" });
+        }
         return Response.json({ message: "Not Found" }, { status: 404 });
       }) as typeof fetch,
     });
     const { managerRunId } = await createTask(deps, client(deps));
-    await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 5, body: "on the PR" } });
+    await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 5, body: "fixes #6" } });
     expect(accesses.at(-1)).toBe("report");
+    // Only Gitea comments get their closing keywords broken.
+    expect(bodies).toEqual(["fixes #6"]);
     await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 6, body: "on the issue" } });
     expect(accesses.at(-1)).toBe("comment");
   });

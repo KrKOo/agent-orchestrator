@@ -142,7 +142,9 @@ A shared Gitea for flow artifacts and for repos without upstream write access ru
   accepted repository owner.
 - The flow editor's workspace select then offers "Gitea repository", with `gitea_pr` as the pull request step. The run
   view links the repository, the pushed branch and the pull request; its checkout command fetches the branch with your
-  own Gitea access. A task's sidebar links its scratch repository.
+  own Gitea access.
+- Tasks can use them too: see "Tasks (manager agent)". A task's sidebar links its Gitea repositories and its scratch
+  repository.
 - The token stays on the server and in host-side git of the runners, never in sandboxes or the browser. It is not
   limited to one repository: see [Agent credentials](deploy/gitea/README.md#agent-credentials) for the bot's rights and
   the token scopes.
@@ -239,6 +241,9 @@ request of a required `github_issue`/`github_pull_request` input (`target`).
 The server posts it with its own credentials (mentions neutralized); the target comes from the run's resolved inputs, never
 from the agent. The step's output is the comment URL.
 
+A `github_issue` input also takes the URL of an issue on the server's configured Gitea (under its `url`, in its `org`);
+`github_comment` then comments there, for owner runs only. Pull request inputs are GitHub only.
+
 Typical review flow: prompt (review `{{inputs.pr.diffPath}}`) → intervention (check and discuss the review) → prompt (write
 the final review) → `github_comment` (`target: "pr"`, `bodyFrom` the final prompt). Leave out the last step to keep the
 review in the run view.
@@ -252,7 +257,7 @@ or manual — publish a check run on the PR head with progress and finding annot
 ## Tasks (manager agent)
 
 The **Tasks** page is a chat with a long-lived **manager agent**. Describe what you want; the manager plans it, creates
-GitHub issues, starts child runs of your flows (or flows it creates for the task), answers their interventions, merges
+issues, starts child runs of your flows (or flows it creates for the task), answers their interventions, merges
 their pull requests and finally opens one pull request for you to review. It never implements anything itself: it runs in
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
@@ -260,12 +265,14 @@ flows whose workspace is a task repository or the task's scratch repository).
 
 Task settings (New task form, or `PATCH /api/tasks/:id`):
 
-- `repos`: `{github: "owner/name", localPath?}` entries (`host` defaults to `github`; `gitea` is not supported yet). Each
-  repository is used in one of two ways:
+- `repos`: `{host?, github: "owner/name", localPath?}` entries. `host` is `github` (default) or `gitea`, a repository in the
+  configured organization of the server's Gitea; `github` holds the name on either host. Each repository is used in one of
+  two ways:
   - with `localPath`, the absolute path of a clone on your runner (under its `allowedRoots`): the manager reads that clone,
     and flows use a `local_path` workspace inside it;
-  - without it, the runner clones the repository from GitHub, so it needs no clone and no `allowedRoots`: the manager reads
-    the default branch as it was when the manager started, and flows use a `github_repo` workspace with that `repo`.
+  - without it, the runner clones the repository, so it needs no clone and no `allowedRoots`: the manager reads the default
+    branch as it was when the manager started, and flows use a `github_repo` workspace with that `host` and `repo`. This is
+    the only way for Gitea repositories: `localPath` is refused there.
 
   The manager's brief lists the workspace to use for each repository. A flow with the other kind is refused. Only the first
   repository is mounted for the manager.
@@ -283,7 +290,17 @@ writable worktree of the local clone, or on a writable `github_repo` workspace) 
 goes to the built-in **resolve-conflicts** run, which rebases the PR branch onto its base, resolves the conflicts, runs
 the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever force-pushed or merged). Finally the manager
 opens one PR from the integration branch to the default branch with a
-`Closes #n` line per issue — merges into a non-default branch close no issues.
+`Closes #n` line per issue — on GitHub, merges into a non-default branch close no issues.
+
+**Gitea repositories.** Issues, the integration branch, squash merges, resolve-conflicts and the final PR work as on
+GitHub; flows open their PRs with `gitea_pr`, and `github_issue` inputs take Gitea issue URLs. Gitea closes issues on a
+merge into any branch, so the server disables closing keywords (`Closes #n`) in worker PRs into the integration branch
+and in the task's comments; the final PR, or a worker PR straight into the default branch, closes them. The same `owner/name` on
+both hosts is two repositories: the manager then has to name the host in its tools. Gitea reports a conflict check that
+is still running like a conflict, so `resolve_conflicts` reads such a PR again for a few seconds and starts a run only when
+it still conflicts or is behind a base that requires up-to-date branches. Only repository admins can read that rule: for
+other bots such a PR's state is `unknown`, and a run starts when the PR lacks commits of its base. The bot's token needs
+the issue scope: see [Server token](deploy/gitea/README.md#server-token).
 
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
 private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through
@@ -392,7 +409,9 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   !allow GHJKMNPQ#<request> allow_once · !deny GHJKMNPQ#<request>`. Permission requests of runs the user handles raise no
   task event, so they show up only in `!requests`.
 - `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). As there, a repository without
-  `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. Without `taskSettings`,
+  `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
+  server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
+  another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
   Matrix can only attach to existing tasks. Tasks created from Matrix have no owner (`createdBy` is null).
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a

@@ -418,7 +418,7 @@ the token can reach): the server holds one token and hands it to runners for clo
 
    ```sh
    $kg admin user generate-access-token --username orch-bot --token-name orch-server \
-     --scopes write:repository,write:organization --raw
+     --scopes write:repository,write:issue,write:organization --raw
    ```
 
    Put it under the key `gitea-token` in the server's Secret (`server.existingSecret`, or `server.secrets.giteaToken`).

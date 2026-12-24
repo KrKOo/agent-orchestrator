@@ -45,22 +45,29 @@ export function scratchRepoName(taskId: string): string {
 
 /**
  * One repository of a task. Its runs work on it in exactly one way: in the local clone at `localPath`, or, without
- * one, in a `github_repo` workspace the runner clones itself.
+ * one, in a `github_repo` workspace the runner clones itself. On Gitea only the latter: a `local_path` run takes its
+ * repository from the clone's `origin` and pushes it with GitHub credentials, and `gitea.token` is tied to the run's
+ * `github_repo` workspace, so nothing would authorize (or safely perform) a push from a local clone.
  */
-export const TaskRepo = z.object({
-  /** Where the repository lives. Stored settings are read back unparsed and older ones lack it: compare with `sameRepo`. */
-  host: RepoHost.default("github"),
-  /** Repository `owner/name` on `host`; the field predates `host` and keeps its name. */
-  github: z
-    .string()
-    .regex(REPO_RE, 'github must be "owner/name"')
-    .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository"),
-  /** Absolute host path of the local clone on the task owner's runner (must be under its `allowedRoots`). */
-  localPath: z
-    .string()
-    .refine((p) => p.startsWith("/"), "localPath must be absolute")
-    .optional(),
-});
+export const TaskRepo = z
+  .object({
+    /** Where the repository lives. Stored settings are read back unparsed and older ones lack it: compare with `sameRepo`. */
+    host: RepoHost.default("github"),
+    /** Repository `owner/name` on `host`; the field predates `host` and keeps its name. */
+    github: z
+      .string()
+      .regex(REPO_RE, 'github must be "owner/name"')
+      .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository"),
+    /** Absolute host path of the local clone on the task owner's runner (must be under its `allowedRoots`). GitHub only. */
+    localPath: z
+      .string()
+      .refine((p) => p.startsWith("/"), "localPath must be absolute")
+      .optional(),
+  })
+  .refine((r) => r.host !== "gitea" || r.localPath === undefined, {
+    path: ["localPath"],
+    message: "a Gitea repository cannot have a localPath; leave it out, the runner clones the repository itself",
+  });
 export type TaskRepo = z.infer<typeof TaskRepo>;
 
 export function taskRepoRef(repo: TaskRepo): RepoRef {
@@ -236,7 +243,11 @@ export function wrapUntrustedData(text: string): string {
 
 // ---- Manager tools ------------------------------------------------------------------------------
 
-const RepoName = z.string().regex(REPO_RE, 'repo must be "owner/name"');
+/** A task repository named by a tool call. Without `host` the name alone must identify it. */
+const REPO_ARGS = {
+  repo: z.string().regex(REPO_RE, 'repo must be "owner/name"'),
+  host: RepoHost.optional().describe("Where repo lives; only needed when the task has a repository of that name on both GitHub and Gitea"),
+};
 const IssueNumber = z.number().int().min(1);
 
 /**
@@ -251,7 +262,10 @@ export const MANAGER_TOOL_ARGS = {
   create_flow: z.object({ definition: z.record(z.string(), z.unknown()).describe("Flow definition JSON") }),
   start_run: z.object({
     flowId: z.string().min(1),
-    inputs: z.record(z.string(), z.string()).optional().describe("Flow inputs by key (issue/PR inputs take URLs)"),
+    inputs: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe("Flow inputs by key (issue inputs take the URL of a GitHub or Gitea issue, pull request inputs a GitHub URL)"),
     name: z.string().min(1).max(120).optional().describe("Short display name of the run"),
     interventions: z.enum(["manager", "user"]).optional().describe("Who answers the run's interventions; defaults to the task setting"),
     base: z
@@ -269,14 +283,14 @@ export const MANAGER_TOOL_ARGS = {
   cancel_run: z.object({ runId: z.string().min(1) }),
   retry_run: z.object({ runId: z.string().min(1), fromStepId: z.string().min(1).optional() }),
   create_scratch_repo: z.object({}),
-  create_issue: z.object({ repo: RepoName, title: z.string().min(1).max(256), body: z.string().max(60_000) }),
-  get_issue: z.object({ repo: RepoName, number: IssueNumber }),
-  comment_issue: z.object({ repo: RepoName, number: IssueNumber, body: z.string().min(1).max(60_000) }),
-  get_pr_status: z.object({ repo: RepoName, number: IssueNumber }),
-  merge_pr: z.object({ repo: RepoName, number: IssueNumber }),
-  resolve_conflicts: z.object({ repo: RepoName, number: IssueNumber }),
+  create_issue: z.object({ ...REPO_ARGS, title: z.string().min(1).max(256), body: z.string().max(60_000) }),
+  get_issue: z.object({ ...REPO_ARGS, number: IssueNumber }),
+  comment_issue: z.object({ ...REPO_ARGS, number: IssueNumber, body: z.string().min(1).max(60_000) }),
+  get_pr_status: z.object({ ...REPO_ARGS, number: IssueNumber }),
+  merge_pr: z.object({ ...REPO_ARGS, number: IssueNumber }),
+  resolve_conflicts: z.object({ ...REPO_ARGS, number: IssueNumber }),
   open_final_pr: z.object({
-    repo: RepoName,
+    ...REPO_ARGS,
     title: z.string().min(1).max(256),
     body: z.string().max(60_000),
     closes: z.array(IssueNumber).max(100).default([]).describe("Issue numbers the final PR closes"),
@@ -308,13 +322,13 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   retry_run: "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId.",
   create_scratch_repo:
     "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
-  create_issue: "Create a GitHub issue in a task repository.",
-  get_issue: "Read a GitHub issue of a task repository.",
+  create_issue: "Create an issue in a task repository (GitHub or Gitea).",
+  get_issue: "Read an issue of a task repository; on Gitea with its latest comments.",
   comment_issue: "Comment on an issue or pull request of a task repository.",
   get_pr_status: "Pull request state: mergeable, mergeable_state, head/base branches and check results.",
   merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch.",
   resolve_conflicts:
-    "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes.",
+    "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes. On Gitea it re-reads the PR first and only starts when it is still dirty or behind, or unknown and outdated (use it then when merge_pr was refused).",
   open_final_pr:
     "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue.",
   ask_user: "Ask the user a question (optionally with choice buttons). Their answer arrives as a user message.",
