@@ -86,7 +86,7 @@ flowchart LR
 | `docker/sandbox-omp`, `docker/egress` | Sandbox image (debian trixie, build tools, sha256-pinned `omp`/`mise`/`rustup`; runtimes pinned in `mise.toml`; `sandbox-guide.md` → `~/.omp/agent/AGENTS.md`) and squid egress image |
 | `deploy/` | `server.Dockerfile`, `runner.Dockerfile` (kubernetes runner: omp + sha-pinned kubectl, uid 1000, `HOME=/data/home`), `compose.yml` + `Caddyfile`, `orch-runner.service` (systemd), `*.example.json` configs, `kubernetes.md` (kubernetes runner: pod requirements, RBAC, NetworkPolicy CNI), `gitea/` (shared Gitea: compose; on Kubernetes it is part of the Helm chart) |
 | `deploy/helm/agent-orchestrator` | Helm chart: server Deployment + one StatefulSet per kubernetes runner, RBAC, NetworkPolicies, Ingress, optional shared Gitea (`gitea.*`, `templates/gitea/`, own namespace, never the runners'); `ci/example-values.yaml`, `ci/gitea-values.yaml`; checked by `packages/runner/test/helm-chart.test.ts` (skipped without `helm`) |
-| `scripts/build-images.ts` | Builds the images named in argv (`sandbox`, `egress`, `runner`, `server`; default `sandbox egress`); `bun run images:k8s` builds all four |
+| `scripts/build-images.ts` | Builds the images named in argv (`sandbox`, `egress`, `runner`, `server`; default `sandbox egress`) as `<--repository>/<--name image=name>:<--tag>` (default `orch/<name>:latest`) for `--platform` (default: host arch); `bun run images:k8s` builds all four |
 
 ## Development Commands
 

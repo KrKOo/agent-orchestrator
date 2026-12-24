@@ -64,7 +64,7 @@ ENV PI_NATIVES_DIR=/opt/omp-natives
 # and make them readable for arbitrary --user uids.
 RUN mkdir -p "$PI_NATIVES_DIR" && export HOME=/tmp/omp-build \
  && omp --version && (omp acp --help >/dev/null 2>&1 || true) \
- && ls "$PI_NATIVES_DIR"/*/*.node \
+ && find "$PI_NATIVES_DIR" -name '*.node' | grep . \
  && chmod -R a+rX "$PI_NATIVES_DIR" && rm -rf /tmp/omp-build
 
 # Runtime installs go to $HOME (a per-run volume) and land on PATH ahead of the preinstalled versions.

@@ -50,12 +50,16 @@ Gitea stays disabled. It must exist and must differ from the runners' namespace 
 ## Images
 
 ```sh
-bun run images:k8s   # orch/sandbox-omp, orch/egress, orch/runner, orch/server (all :latest)
+bun run images:k8s --repository registry.example.com/orch   # sandbox-omp, egress, runner, server (all :latest)
 for i in sandbox-omp egress runner server; do
   docker tag orch/$i:latest registry.example.com/orch/$i:latest
   docker push registry.example.com/orch/$i:latest
 done
 ```
+
+`--name <image>=<name>` (repeatable; images `sandbox`, `egress`, `runner`, `server`) and `--tag <tag>` change the rest
+of the reference, e.g. `--name runner=my-runner --tag v1`. Without options the images are `orch/<name>:latest`.
+Images are built for the host's arch; pass `--platform linux/amd64` (or `linux/arm64`) when the cluster's differs.
 
 The script pins omp and kubectl (`KUBECTL_VERSION` in `scripts/build-images.ts`) by sha256. Building
 `deploy/runner.Dockerfile` by hand needs `--build-arg` `OMP_URL`, `OMP_SHA256`, `KUBECTL_VERSION` and

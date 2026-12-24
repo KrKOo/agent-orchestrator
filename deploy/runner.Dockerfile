@@ -47,7 +47,7 @@ RUN test -n "$KUBECTL_VERSION" && test -n "$KUBECTL_SHA256" \
 ENV PI_NATIVES_DIR=/opt/omp-natives
 RUN mkdir -p "$PI_NATIVES_DIR" && export HOME=/tmp/omp-build \
  && omp --version && (omp acp --help >/dev/null 2>&1 || true) \
- && ls "$PI_NATIVES_DIR"/*/*.node \
+ && find "$PI_NATIVES_DIR" -name '*.node' | grep . \
  && chmod -R a+rX "$PI_NATIVES_DIR" && rm -rf /tmp/omp-build
 
 FROM oven/bun:1
