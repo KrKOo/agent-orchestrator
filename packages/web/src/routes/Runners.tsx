@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Server, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
-import { Collapsible, CopyButton, EmptyState, Modal, PageHeader, RelativeTime, Skeleton, useConfirm, usePageTitle } from "../ui";
+import { Collapsible, CopyField, CopySnippet, EmptyState, Modal, PageHeader, RelativeTime, Skeleton, useConfirm, usePageTitle } from "../ui";
 import { useToast } from "../components/Toast";
 
 export function Runners() {
@@ -257,15 +257,14 @@ function AddRunnerModal({ onClose }: { onClose: () => void }) {
           </p>
           <CopyField label="Runner id" value={created.runnerId} />
           <CopyField label="Token" value={created.token} />
-          <div className="field">
-            <span>
-              <code>~/.agent-orchestrator/runner.json</code> (add your <code>allowedRoots</code>)
-            </span>
-            <pre className="mono token-snippet">{snippet}</pre>
-            <div className="row gap">
-              <CopyButton value={snippet} />
-            </div>
-          </div>
+          <CopySnippet
+            label={
+              <>
+                <code>~/.agent-orchestrator/runner.json</code> (add your <code>allowedRoots</code>)
+              </>
+            }
+            value={snippet}
+          />
         </div>
       ) : (
         <form
@@ -300,17 +299,5 @@ function AddRunnerModal({ onClose }: { onClose: () => void }) {
         </form>
       )}
     </Modal>
-  );
-}
-
-function CopyField({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="field">
-      <span>{label}</span>
-      <div className="row gap">
-        <input className="mono grow" readOnly value={value} onFocus={(e) => e.target.select()} />
-        <CopyButton value={value} />
-      </div>
-    </div>
   );
 }

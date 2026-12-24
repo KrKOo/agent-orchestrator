@@ -5,6 +5,7 @@ import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { flowRoutes } from "./api/flows";
+import { mcpTokenRoutes } from "./api/mcp-tokens";
 import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
@@ -203,6 +204,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/tasks", taskRoutes(deps));
   app.route("/api/runners", runners.runners);
   app.route("/api/catalog", runners.catalog);
+  app.route("/api/mcp-tokens", mcpTokenRoutes(deps));
   app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
   app.all("/runner/*", (c) => c.json({ error: "Not found" }, 404));
 

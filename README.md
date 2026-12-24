@@ -198,7 +198,8 @@ A shared Gitea for flow artifacts and for repos without upstream write access ru
   (`runner-token create --owner <username>` after the first login).
 - The config file now holds a plaintext password: keep it owner-readable only and never commit it.
 - Changing `username` or `sessionSecret` ends existing sessions; changing only `password` does not, so rotate
-  `sessionSecret` with it.
+  `sessionSecret` with it. Neither `password` nor `sessionSecret` ends MCP access tokens: revoke those separately on the
+  Settings page (`/settings`). A changed `username` does end them; the first login under the new name deletes them.
 - Works with `github: null`, `pat` or `app`. Switching from GitHub mode with a GitHub login equal to `username`
   replaces that user's row on first password login; their runs keep the old owner id.
 - Failed logins are throttled in the server, globally rather than per client (one account, and client IPs depend on
