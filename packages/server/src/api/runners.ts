@@ -75,6 +75,11 @@ export function buildCatalog(rows: RunnerRow[]): Catalog {
   };
 }
 
+/** The catalog as of now: `GET /api/catalog` and the model list of Matrix task drafts. */
+export function currentCatalog(deps: AppDeps): Catalog {
+  return buildCatalog(runnerRows(deps));
+}
+
 export function runnerRoutes(deps: AppDeps): { runners: Hono; catalog: Hono } {
   const app = new Hono();
 
@@ -140,7 +145,7 @@ export function runnerRoutes(deps: AppDeps): { runners: Hono; catalog: Hono } {
   });
 
   const catalog = new Hono();
-  catalog.get("/", (c) => c.json(buildCatalog(runnerRows(deps))));
+  catalog.get("/", (c) => c.json(currentCatalog(deps)));
 
   return { runners: app, catalog };
 }

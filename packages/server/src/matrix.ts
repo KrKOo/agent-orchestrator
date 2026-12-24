@@ -22,6 +22,7 @@ import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
 import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from "./matrix-client";
 import { safeSlice } from "./github/sanitize";
+import { createdWith, inline, MatrixDrafts, NO_TASK_SETTINGS } from "./matrix-draft";
 import { balanceFences, sendChunks } from "./matrix-format";
 import { type OpenRequest, summarizeToolCall } from "./manager";
 import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
@@ -94,7 +95,10 @@ const HELP = `Commands:
 !tasks — list tasks (their numbers work as <n> below)
 !use <n|id> — bind this room to a task and post its latest history page; plain messages then go to its manager
 !leave — unbind this room
-!new <title> — create a task and bind this room to it
+!new [title] — open a draft of a new task (further lines: its description); while it is open, plain text goes into it
+!set [field] [value] — change the draft; without a value: the allowed ones, without a field: all of them
+!create — create the task from the draft and bind this room to it
+!discard — drop the draft
 !status [n|id] — task, manager and child runs
 !runs [n|id] — child runs with their PRs
 !pick [n|choice] — answer this room's task's open question by choice number, id or label (without one: show the choices)
@@ -354,6 +358,7 @@ export class MatrixService {
   /** Per inbound event (`eventKey`) whose handling threw: failed tries so far. */
   private readonly eventFailures = new Map<string, number>();
   private readonly retryMs: number;
+  private readonly drafts: MatrixDrafts;
 
   /** No I/O here: `start()` begins syncing. `retryMs`: first retry delay of a failed send or join (tests shorten it). */
   constructor(
@@ -372,6 +377,7 @@ export class MatrixService {
     this.allowed = new Set(this.cfg?.allowedUsers ?? []);
     this.botUserId = this.cfg?.userId;
     this.retryMs = opts.retryMs ?? BACKOFF_MIN_MS;
+    this.drafts = new MatrixDrafts(deps);
   }
 
   /** Runs the sync loop until `stop()`; resolves at once without a `matrix` config (or when already started). */
@@ -440,6 +446,7 @@ export class MatrixService {
         // before the crash are recorded (`markProcessed`), so the redelivery skips them.
         this.setState(SYNC_SINCE, res.nextBatch);
         this.pruneProcessed();
+        this.drafts.prune();
         since = res.nextBatch;
         backoff = BACKOFF_MIN_MS;
       } catch (err) {
@@ -623,10 +630,14 @@ export class MatrixService {
         this.unbind(roomId);
         return this.reply(roomId, `This room no longer follows task "${task.title}".`);
       }
-      case "new": {
-        if (arg === "") return this.reply(roomId, "Usage: !new <title>");
-        return this.createTask(roomId, eventId, arg);
-      }
+      case "new":
+        return this.reply(roomId, this.drafts.open(roomId, arg, this.boundTask(roomId)?.title, (tx) => this.markProcessed(tx, roomId, eventId)));
+      case "set":
+        return this.reply(roomId, this.drafts.set(roomId, arg, this.boundTask(roomId)?.title, (tx) => this.markProcessed(tx, roomId, eventId)));
+      case "create":
+        return this.createFromDraft(roomId, eventId, arg);
+      case "discard":
+        return this.reply(roomId, this.drafts.discard(roomId, (tx) => this.markProcessed(tx, roomId, eventId)));
       case "status":
         return this.withTask(roomId, arg, (task) => this.reply(roomId, this.statusText(task)));
       case "runs":
@@ -685,6 +696,8 @@ export class MatrixService {
 
   private plainText(roomId: string, eventId: string, text: string): void {
     const task = this.boundTask(roomId);
+    const drafted = this.drafts.addText(roomId, text, task?.title, (tx) => this.markProcessed(tx, roomId, eventId));
+    if (drafted !== null) return this.reply(roomId, drafted);
     if (task) {
       const body = PostTaskMessageBody.safeParse({ text });
       if (!body.success) return this.reply(roomId, `Message rejected: ${body.error.issues.map((i) => i.message).join("; ")}`);
@@ -699,36 +712,53 @@ export class MatrixService {
       return;
     }
     if (this.cfg?.taskSettings) return this.createTask(roomId, eventId, text);
-    this.reply(roomId, "This room is not bound to a task. Send !tasks and !use <n>, or !new <title>.");
+    this.reply(roomId, `This room is not bound to a task. Send !tasks and !use <n>.\n${NO_TASK_SETTINGS}`);
   }
 
-  /** `text`'s first line is the title, the whole text the first message. Binds the room to the new task. */
+  /** `!create`: the draft goes in the transaction that stores its task, so neither a crash nor an error loses it. */
+  private createFromDraft(roomId: string, eventId: string, arg: string): void {
+    const draft = this.drafts.taskBody(roomId, arg);
+    if ("error" in draft) return this.reply(roomId, draft.error);
+    try {
+      this.storeTask(roomId, eventId, draft.body, createdWith(draft.body.settings), (tx) => this.drafts.remove(tx, roomId));
+    } catch (err) {
+      if (!(err instanceof TaskError)) throw err;
+      this.reply(roomId, this.drafts.refusedText(err.message));
+    }
+  }
+
+  /** The shortcut without a draft: `text`'s first line is the title, the whole text the first message. */
   private createTask(roomId: string, eventId: string, text: string): void {
     const settings = this.cfg?.taskSettings;
-    if (!settings) return this.reply(roomId, "Tasks cannot be created from Matrix: the server config sets no matrix.taskSettings.");
+    if (!settings) return this.reply(roomId, NO_TASK_SETTINGS);
     const body = CreateTaskBody.safeParse({ title: firstLine(text).slice(0, TASK_TITLE_MAX), message: text, settings });
     if (!body.success) {
       return this.reply(roomId, `Task rejected: ${body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
     }
-    let createdId: string;
-    let prev: string | undefined;
     try {
-      // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
-      // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
-      // Runners take only their owner's runs. Password login has a single user, so the task is theirs and runs on the
-      // same runners as their web tasks; otherwise a Matrix user maps to no account and the task has no owner.
-      const createdBy = this.deps.config.auth.mode === "password" ? PASSWORD_USER_ID : null;
-      createdId = this.deps.tasks.create(body.data, createdBy, {
-        inTx: (tx, taskId) => {
-          this.markProcessed(tx, roomId, eventId);
-          prev = this.writeBinding(tx, roomId, taskId);
-        },
-      }).id;
+      this.storeTask(roomId, eventId, body.data, [...createdWith(settings), "To choose these for a task first, send !new [title]."]);
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
-      return this.reply(roomId, `Task rejected: ${err.message}`);
+      this.reply(roomId, `Task rejected: ${err.message}`);
     }
-    this.bound(roomId, createdId, prev, true);
+  }
+
+  /** Creates the task, binds the room to it and confirms with `details`; `inTx` commits with the task. */
+  private storeTask(roomId: string, eventId: string, body: CreateTaskBody, details: string[], inTx?: (tx: Tx) => void): void {
+    let prev: string | undefined;
+    // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
+    // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
+    // Runners take only their owner's runs. Password login has a single user, so the task is theirs and runs on the
+    // same runners as their web tasks; otherwise a Matrix user maps to no account and the task has no owner.
+    const createdBy = this.deps.config.auth.mode === "password" ? PASSWORD_USER_ID : null;
+    const { id } = this.deps.tasks.create(body, createdBy, {
+      inTx: (tx, taskId) => {
+        this.markProcessed(tx, roomId, eventId);
+        prev = this.writeBinding(tx, roomId, taskId);
+        inTx?.(tx);
+      },
+    });
+    this.bound(roomId, id, prev, details);
   }
 
   private pick(roomId: string, eventId: string, arg: string): void {
@@ -961,7 +991,7 @@ export class MatrixService {
       roomId,
       list.map((t) => t.id),
     );
-    if (list.length === 0) return this.reply(roomId, "No tasks. Create one with !new <title>.");
+    if (list.length === 0) return this.reply(roomId, this.cfg?.taskSettings ? "No tasks. Create one with !new <title>." : `No tasks. ${NO_TASK_SETTINGS}`);
     const bound = this.boundTask(roomId)?.id;
     const lines = list.map((t, i) => {
       const runs = this.deps.tasks.taskRuns(t.id);
@@ -1059,7 +1089,7 @@ export class MatrixService {
   /** Binds `roomId` to `taskId` (replacing an earlier binding of the room) and confirms in the room. */
   bind(roomId: string, taskId: string): void {
     const prev = this.deps.db.transaction((tx) => this.writeBinding(tx, roomId, taskId));
-    this.bound(roomId, taskId, prev, false);
+    this.bound(roomId, taskId, prev);
   }
 
   /** Stores the binding; returns the task the room was bound to before, if any. */
@@ -1073,13 +1103,17 @@ export class MatrixService {
     return prev;
   }
 
-  /** After a stored binding: moves the subscriptions over and confirms in the room. */
-  private bound(roomId: string, taskId: string, prev: string | undefined, created: boolean): void {
+  /** After a stored binding: moves the subscriptions over and confirms in the room; `created`: lines about a new task. */
+  private bound(roomId: string, taskId: string, prev: string | undefined, created?: string[]): void {
     if (prev !== undefined && prev !== taskId) this.release(prev);
     this.subscribe(taskId);
     const task = this.deps.tasks.get(taskId);
-    const what = `task "${task?.title ?? taskId}" (${shortTaskId(taskId)})`;
-    this.reply(roomId, `${created ? `Created ${what}; this room follows it` : `This room now follows ${what}`}. Plain messages go to its manager.`);
+    const what = `task "${inline(task?.title ?? taskId, TASK_TITLE_MAX)}" (${shortTaskId(taskId)})`;
+    const next = this.drafts.isOpen(roomId)
+      ? "A draft is open here: plain messages go into it until !create or !discard."
+      : "Plain messages go to its manager.";
+    const lines = [`${created ? `Created ${what}; this room follows it` : `This room now follows ${what}`}. ${next}`, ...(created ?? [])];
+    this.reply(roomId, lines.join("\n"));
   }
 
   unbind(roomId: string): void {
