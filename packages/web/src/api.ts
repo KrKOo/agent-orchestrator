@@ -2,6 +2,8 @@ import {
   type ApiError,
   type BuiltinFlowRow,
   type Catalog,
+  type CreateMcpTokenBody,
+  type CreateMcpTokenResponse,
   type CreateRunnerTokenResponse,
   type CreateTaskBody,
   type ElicitationAction,
@@ -12,6 +14,7 @@ import {
   type GiteaInfo,
   type InterventionAction,
   type LoginBody,
+  type McpTokenRow,
   type MeResponse,
   type PostTaskMessageInput,
   type RunDetail,
@@ -167,6 +170,10 @@ export const api = {
   listFs: (runnerId: string, path: string) =>
     request<FsListResult>("GET", `/api/runners/${enc(runnerId)}/fs?path=${enc(path)}`),
   catalog: () => request<Catalog>("GET", "/api/catalog"),
+
+  listMcpTokens: () => request<McpTokenRow[]>("GET", "/api/mcp-tokens"),
+  createMcpToken: (body: CreateMcpTokenBody) => request<CreateMcpTokenResponse>("POST", "/api/mcp-tokens", body),
+  revokeMcpToken: (id: string) => request<void>("DELETE", `/api/mcp-tokens/${enc(id)}`),
 };
 
 export function errorMessage(err: unknown): string {

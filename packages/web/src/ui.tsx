@@ -174,6 +174,32 @@ export function CopyButton({ value, title, label = "Copy" }: { value: string; ti
   );
 }
 
+/** A labelled read-only value with a copy button. */
+export function CopyField({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="field">
+      <span>{label}</span>
+      <div className="row gap">
+        <input className="mono grow" readOnly aria-label={label} value={value} onFocus={(e) => e.target.select()} />
+        <CopyButton value={value} />
+      </div>
+    </div>
+  );
+}
+
+/** A labelled block of text to paste elsewhere (command, config file) with a copy button. */
+export function CopySnippet({ label, value }: { label: ReactNode; value: string }) {
+  return (
+    <div className="field">
+      <span>{label}</span>
+      <pre className="mono token-snippet">{value}</pre>
+      <div className="row gap">
+        <CopyButton value={value} />
+      </div>
+    </div>
+  );
+}
+
 export function toJson(value: unknown): string {
   if (typeof value === "string") return value;
   try {
