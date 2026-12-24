@@ -858,3 +858,76 @@ function htmlChunks(text: string, markdown: boolean, maxBytes: number, maxChars:
   }
   return out;
 }
+
+// ---- Structured text -----------------------------------------------------------------------------
+
+/**
+ * Bot-written text as data: blocks (paragraphs) of lines of spans. It is rendered to HTML and to a plain `body` of its
+ * own, without a Markdown parser in between: text in a span can create no formatting, and the plain fallback shows no
+ * escapes or markers. A string is plain text; `href` must be a checked `http(s)` URL, which the plain body shows.
+ */
+export type Span = string | { bold: string } | { code: string } | { href: string; label: string };
+export type Line = Span[];
+export type Block = Line[];
+export type RichText = Block[];
+
+/** One message ready to send. */
+export interface MessageChunk {
+  body: string;
+  html: string;
+}
+
+/** A span is part of one line, whatever it holds. */
+const flat = (s: string): string => s.replace(/[\r\n]+/g, " ");
+
+function spanBody(s: Span): string {
+  if (typeof s === "string") return flat(s);
+  return flat("bold" in s ? s.bold : "code" in s ? s.code : s.href);
+}
+
+function spanHtml(s: Span): string {
+  if (typeof s === "string") return escapeHtml(flat(s));
+  if ("bold" in s) return `<strong>${escapeHtml(flat(s.bold))}</strong>`;
+  if ("code" in s) return `<code>${escapeHtml(flat(s.code))}</code>`;
+  return `<a href="${escapeHtml(flat(s.href))}">${escapeHtml(flat(s.label))}</a>`;
+}
+
+function renderBlock(block: Block): MessageChunk {
+  return {
+    body: block.map((line) => line.map(spanBody).join("")).join("\n"),
+    html: `<p>${block.map((line) => line.map(spanHtml).join("")).join("<br>")}</p>`,
+  };
+}
+
+function fits(c: MessageChunk, maxBytes: number, maxChars: number): boolean {
+  return c.body.length <= maxChars && Buffer.byteLength(JSON.stringify({ body: c.body, formatted_body: c.html })) <= maxBytes;
+}
+
+/** `a` and `b` as one message, or null when it would be over the limits. */
+export function joinChunks(a: MessageChunk, b: MessageChunk, maxBytes = CONTENT_MAX_BYTES, maxChars = CHUNK_MAX): MessageChunk | null {
+  const joined = { body: `${a.body}\n\n${b.body}`, html: a.html + b.html };
+  return fits(joined, maxBytes, maxChars) ? joined : null;
+}
+
+/**
+ * `text` as messages within the limits of `sendChunks`, split between blocks, and inside a block only when it is too
+ * large by itself. A line is never split: whoever builds it bounds the text it quotes.
+ */
+export function richChunks(text: RichText, maxBytes = CONTENT_MAX_BYTES, maxChars = CHUNK_MAX): MessageChunk[] {
+  const out: MessageChunk[] = [];
+  const add = (block: Block): void => {
+    const chunk = renderBlock(block);
+    if (block.length > 1 && !fits(chunk, maxBytes, maxChars)) {
+      const half = block.length >> 1;
+      add(block.slice(0, half));
+      add(block.slice(half));
+      return;
+    }
+    const last = out.at(-1);
+    const joined = last && joinChunks(last, chunk, maxBytes, maxChars);
+    if (joined) out[out.length - 1] = joined;
+    else out.push(chunk);
+  };
+  for (const block of text) if (block.length > 0) add(block);
+  return out;
+}
