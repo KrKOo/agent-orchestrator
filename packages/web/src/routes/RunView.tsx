@@ -381,7 +381,7 @@ function RunViewInner({ runId }: { runId: string }) {
         <div className="run-header-row">
           <StatusChip status={runStatus} />
           <h2 className="run-title">
-            {/* Built-in flows (a task's manager, resolve-conflicts) have no flow page; the task banner links the task. */}
+            {/* Built-in flows (a task's manager, implement, resolve-conflicts, …) have no flow page; the task banner links the task. */}
             {isBuiltinFlowId(run.flowId) ? run.flowName : <Link to={`/flows/${run.flowId}`}>{run.flowName}</Link>}
           </h2>
           {(() => {

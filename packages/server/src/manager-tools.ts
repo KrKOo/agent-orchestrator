@@ -4,7 +4,10 @@
 import {
   copyKey,
   fetchedBranchRef,
+  flowBindings,
   integrationBranch,
+  isAgentStep,
+  isBuiltinFlowId,
   isGitHubInput,
   isSafeBranch,
   isWritableWorktree,
@@ -19,8 +22,11 @@ import {
   validateFlow,
   wrapUntrustedData,
   type FlowDefinition,
+  type InputDef,
   type ManagerToolCall,
+  type ManagerToolCallOf,
   type RunOverrides,
+  type Step,
   type TaskRepo,
   type TaskScratchRepo,
   type WorkspaceSpec,
@@ -35,8 +41,15 @@ import { GITEA_NOT_CONFIGURED, isTaskScratchWorkspace } from "./gitea/workspace"
 import { parsePullUrl } from "./github/api";
 import { neutralizeClosingKeywords, neutralizeMentions, stripClosingLines } from "./github/sanitize";
 import { getUpstreamIssue, giteaPullNumber, isMergeRefusal, parseIssueRef, repoApi } from "./repo-api";
-import { RESOLVE_CONFLICTS_FLOW_ID, resolveConflictsDefinition } from "./builtin-flows";
+import {
+  BUILTIN_FLOW_VERSION,
+  RESOLVE_CONFLICTS_FLOW_ID,
+  resolveConflictsDefinition,
+  STARTABLE_BUILTIN_FLOWS,
+  type StartableBuiltinFlow,
+} from "./builtin-flows";
 import { isTerminal } from "./runs";
+import { isOnline } from "./scheduler";
 import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
 import { childPrUrls, repoCopy, TaskError } from "./tasks";
 
@@ -46,7 +59,7 @@ const { flows, runSteps, runs } = schema;
 const BODY_MAX = 60_000;
 /** Newest comments of an issue `get_issue` returns. */
 const ISSUE_COMMENTS_MAX = 30;
-/** Output cap for one step quoted in `get_run`. */
+/** Cap for one step output, and for each structured field of a step, quoted in `get_run`. */
 const STEP_OUTPUT_MAX = 4_000;
 
 /** Errors from the dispatch, returned to the manager agent as the tool result. */
@@ -217,6 +230,115 @@ function assertRepoReady(task: TaskRecord, repo: TaskRepo | null): void {
   );
 }
 
+/** A startable built-in flow by id; any other built-in id (the manager, resolve-conflicts) is refused. */
+function startableBuiltin(flowId: string): StartableBuiltinFlow {
+  const builtin = STARTABLE_BUILTIN_FLOWS.find((b) => b.id === flowId);
+  if (!builtin) {
+    throw new ManagerToolError(`built-in flow ${flowId} is not one you can use (available: ${STARTABLE_BUILTIN_FLOWS.map((b) => b.id).join(", ")})`);
+  }
+  return builtin;
+}
+
+/** What `startChildRun` starts; `checkNetwork`: the task's `allowNetworkModes` apply (every flow but the user's). */
+interface ChildFlow {
+  id: string;
+  version: number;
+  definition: FlowDefinition;
+  checkNetwork: boolean;
+}
+
+/** The flow a `start_run` call names: a stored one, or a built-in one built for the task repository it names. */
+function flowToStart(deps: ManagerToolDeps, task: TaskRecord, args: ManagerToolCallOf<"start_run">["args"]): ChildFlow {
+  const { flowId, repo, host } = args;
+  if (isBuiltinFlowId(flowId)) {
+    const builtin = startableBuiltin(flowId);
+    const { repos } = task.settings;
+    if (repo === undefined && (repos.length > 1 || host !== undefined)) {
+      throw new ManagerToolError(`pass repo to say which task repository ${flowId} works on: ${repos.map((r) => `${r.github} (${taskRepoRef(r).host})`).join(", ")}`);
+    }
+    const entry = repo === undefined ? repos[0]! : namedRepo(task, { repo, host });
+    return { id: flowId, version: BUILTIN_FLOW_VERSION, definition: builtin.definition(entry, task.settings.managerModels), checkNetwork: true };
+  }
+  const flow = deps.tasks.db.select().from(flows).where(eq(flows.id, flowId)).get();
+  if (!flow || (flow.taskId !== null && flow.taskId !== task.id)) throw new ManagerToolError(`flow ${flowId} not found`);
+  if (repo !== undefined || host !== undefined) {
+    throw new ManagerToolError("repo and host are only for built-in flows; a stored flow works on the repository of its own workspace");
+  }
+  return { id: flow.id, version: flow.version, definition: flow.definition, checkNetwork: flow.taskId === task.id };
+}
+
+/** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps. */
+function inputSummary(def: FlowDefinition, input: InputDef): Record<string, unknown> {
+  const sets = flowBindings(def)
+    .filter((b) => b.key === input.key)
+    .map((b) => ({ field: b.path, ...(b.value === undefined ? {} : { current: b.value }) }));
+  return {
+    key: input.key,
+    label: input.label,
+    type: input.type,
+    required: input.required,
+    ...("default" in input && input.default !== undefined ? { default: input.default } : {}),
+    ...(input.type === "select" ? { options: input.options } : {}),
+    ...(sets.length > 0 ? { sets } : {}),
+  };
+}
+
+/** `list_flows` entry of a built-in flow: one for all task repositories, whose definitions differ only in workspace and PR step. */
+function builtinSummary(task: TaskRecord, builtin: StartableBuiltinFlow): Record<string, unknown> {
+  const { repos, managerModels } = task.settings;
+  const defs = repos.map((r) => builtin.definition(r, managerModels));
+  const def = defs[0]!;
+  return {
+    flowId: builtin.id,
+    name: def.name,
+    version: BUILTIN_FLOW_VERSION,
+    origin: "builtin",
+    description: builtin.description,
+    inputs: def.inputs.map((i) => inputSummary(def, i)),
+    repos: repos.map((r, i) => ({ repo: r.github, host: taskRepoRef(r).host, workspace: defs[i]!.workspace })),
+    steps: def.steps.map((s, i) => `${s.id} (${[...new Set(defs.map((d) => d.steps[i]!.kind))].join(" or ")})`),
+  };
+}
+
+/** Model ids of the online runners the task's runs may go to (owner runs only go to their owner's runners). */
+function availableModels(deps: ManagerToolDeps, task: TaskRecord): string[] {
+  const now = Date.now();
+  const ids = deps.scheduler
+    .runnerStates()
+    .filter((r) => r.ownerUserId === task.createdBy && isOnline(r, now))
+    .flatMap((r) => (r.capabilities?.models ?? []).map((m) => m.id));
+  return [...new Set(ids)].sort();
+}
+
+/**
+ * Advice returned by `create_flow` and `update_flow`; it never refuses a flow. Two checks on the saved definition:
+ * - review loop: a flow with a writable workspace (`isWritableWorktree`) and a PR step should have a `loop` step before
+ *   its first PR step that stops on a value or on an answer. A loop with a fixed count (`stop: max`) does not count:
+ *   it ends without anyone approving. What the loop's steps do is not judged.
+ * - inputs: a flow without any can only ever do the one thing written into it.
+ */
+export function flowWarnings(def: FlowDefinition): string[] {
+  const warnings: string[] = [];
+  const pr = def.steps.findIndex((s) => s.kind === "github_pr" || s.kind === "gitea_pr");
+  if (isWritableWorktree(def.workspace) && pr !== -1 && !def.steps.slice(0, pr).some((s) => s.kind === "loop" && s.stop.when !== "max")) {
+    warnings.push(
+      'this flow opens a pull request without a review loop: add review and fix steps with a loop step that stops on the approval (stop.when "value", onExhausted "fail") before the pull request, or use builtin:implement',
+    );
+  }
+  if (def.inputs.length === 0) {
+    warnings.push("this flow has no inputs, so it cannot be reused: make the task text, the issue, models and limits inputs, and pass their values to start_run");
+  }
+  return warnings;
+}
+
+/** A definition the manager wants to save (`create_flow`, `update_flow`), validated and checked against the task. */
+function managerFlow(task: TaskRecord, definition: unknown): FlowDefinition {
+  const v = validateFlow(definition);
+  if (!v.ok) throw new ManagerToolError(v.errors.join("; "));
+  checkManagerFlow(task, v.flow);
+  return v.flow;
+}
+
 /** Manager-created flows: a task repo or scratch repo workspace, a manual trigger and an allowed network mode. */
 function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   if (def.workspace.kind === "github_checkout") {
@@ -340,23 +462,23 @@ async function childOverrides(
 async function startChildRun(
   deps: ManagerToolDeps,
   scope: ManagerScope,
-  flow: typeof flows.$inferSelect,
+  flow: ChildFlow,
   inputs: Record<string, string>,
   opts: { name?: string; interventions: "manager" | "user" | undefined; base: "integration" | "default" | undefined },
 ): Promise<string> {
   const { task } = scope;
-  if (flow.taskId !== null && flow.taskId !== task.id) throw new ManagerToolError(`flow ${flow.id} not found`);
   const definition = runDefinition(flow.definition, inputs);
   /**
    * The checks against the task as it is now. A queued start waits behind others and on the host, and the user
    * may archive or finish the task or change its repos meanwhile: a worker started now would outlive the task, or
    * mount a repo that is no longer the task's (a read-only local clone needs no token, so nothing else stops it).
-   * A manager-created flow may bind its network mode to an input, so the task's allowed modes are checked per run too.
+   * Manager-created and built-in flows may bind their network mode to an input, so the task's allowed modes are checked
+   * per run too.
    */
   const checkScope = (live: TaskRecord) => {
     const repo = checkWorkspace(live, definition);
     assertRepoReady(live, repo);
-    if (flow.taskId === live.id) checkNetworkMode(live, definition);
+    if (flow.checkNetwork) checkNetworkMode(live, definition);
     checkIssueInputs(deps, live, definition, inputs);
     return repo;
   };
@@ -423,7 +545,20 @@ function childSummary(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Re
   };
 }
 
-/** Full child-run detail: every step with a truncated output. */
+/**
+ * What an agent step submitted (`submit_output`), as text per declared field, each capped and wrapped like an output.
+ * A step's output is all text of its turn, narration included, so its cut can lose the result; this never does. Only
+ * declared fields: extra keys are the agent's own and unlimited. A step without declared fields gives its whole JSON.
+ */
+function submittedText(run: RunRecord, step: Step | undefined, value: unknown): string | Record<string, string> | undefined {
+  if (value === null || step === undefined || !isAgentStep(step)) return undefined;
+  const text = (v: unknown) => runText(run, typeof v === "string" ? v : JSON.stringify(v));
+  if (!step.structured || typeof value !== "object") return text(value);
+  const submitted = value as Record<string, unknown>;
+  return Object.fromEntries(step.structured.fields.flatMap(({ name }) => (Object.hasOwn(submitted, name) ? [[name, text(submitted[name])]] : [])));
+}
+
+/** Full child-run detail: every step with a truncated output and what it submitted. */
 function runDetail(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Record<string, unknown> {
   const steps = deps.tasks.db
     .select()
@@ -431,12 +566,17 @@ function runDetail(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Recor
     .where(eq(runSteps.runId, r.id))
     .orderBy(asc(runSteps.idx))
     .all()
-    .map((s) => ({
-      stepId: s.stepId,
-      name: r.definition.steps.find((st) => st.id === s.stepId)?.name ?? s.stepId,
-      status: s.status,
-      ...(s.output === null ? {} : { output: runText(r, s.output) }),
-    }));
+    .map((s) => {
+      const step = r.definition.steps.find((st) => st.id === s.stepId);
+      const structured = submittedText(r, step, s.structured);
+      return {
+        stepId: s.stepId,
+        name: step?.name ?? s.stepId,
+        status: s.status,
+        ...(s.output === null ? {} : { output: runText(r, s.output) }),
+        ...(structured === undefined ? {} : { structured }),
+      };
+    });
   return { ...childSummary(deps, task, r), steps };
 }
 
@@ -729,22 +869,34 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
     // ---- Flows -----------------------------------------------------------------------------------
     case "list_flows": {
       // Only flows the manager could start: its own and user flows on a task repo or the scratch repo (or PR checkouts).
-      return db
+      // In the order the manager should prefer them: user flows, built-in flows, flows of this task.
+      const stored = db
         .select()
         .from(flows)
         .all()
-        .filter((f) => flowInScope(task, f))
-        .map((f) => ({
-          flowId: f.id,
-          name: f.name,
-          version: f.version,
-          origin: f.origin,
-          inputs: f.definition.inputs.map((i) => ({ key: i.key, label: i.label, type: i.type, required: i.required })),
-          workspace: f.definition.workspace,
-          steps: f.definition.steps.map((s) => `${s.id} (${s.kind})`),
-        }));
+        .filter((f) => flowInScope(task, f));
+      const summary = (f: typeof flows.$inferSelect) => ({
+        flowId: f.id,
+        name: f.name,
+        version: f.version,
+        origin: f.origin,
+        inputs: f.definition.inputs.map((i) => inputSummary(f.definition, i)),
+        workspace: f.definition.workspace,
+        steps: f.definition.steps.map((s) => `${s.id} (${s.kind})`),
+      });
+      return {
+        flows: [
+          ...stored.filter((f) => f.taskId === null).map(summary),
+          ...STARTABLE_BUILTIN_FLOWS.map((b) => builtinSummary(task, b)),
+          ...stored.filter((f) => f.taskId !== null).map(summary),
+        ],
+        models: availableModels(deps, task),
+      };
     }
     case "get_flow": {
+      if (isBuiltinFlowId(call.args.flowId)) {
+        return startableBuiltin(call.args.flowId).definition(task.settings.repos[0]!, task.settings.managerModels);
+      }
       // Same scope as `list_flows`: a flow on some other path is not the task's business, even by id.
       const f = db.select().from(flows).where(eq(flows.id, call.args.flowId)).get();
       if (!f || !flowInScope(task, f)) throw new ManagerToolError(`flow ${call.args.flowId} not found`);
@@ -755,22 +907,31 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
       return v.ok ? { ok: true, errors: [] } : { ok: false, errors: v.errors };
     }
     case "create_flow": {
-      const v = validateFlow(call.args.definition);
-      if (!v.ok) throw new ManagerToolError(v.errors.join("; "));
-      checkManagerFlow(task, v.flow);
+      const definition = managerFlow(task, call.args.definition);
       const now = Date.now();
       const id = ulid();
       db.insert(flows)
-        .values({ id, name: v.flow.name, definition: v.flow, version: 1, createdAt: now, updatedAt: now, taskId: task.id, origin: "manager" })
+        .values({ id, name: definition.name, definition, version: 1, createdAt: now, updatedAt: now, taskId: task.id, origin: "manager" })
         .run();
-      console.log(`[manager] task ${task.id}: created flow ${id} (${v.flow.name})`);
-      return { flowId: id, name: v.flow.name };
+      console.log(`[manager] task ${task.id}: created flow ${id} (${definition.name})`);
+      return { flowId: id, name: definition.name, version: 1, warnings: flowWarnings(definition) };
+    }
+    case "update_flow": {
+      const { flowId } = call.args;
+      if (isBuiltinFlowId(flowId)) throw new ManagerToolError("built-in flows cannot be changed; create a flow instead");
+      const f = db.select().from(flows).where(eq(flows.id, flowId)).get();
+      if (!f || (f.taskId !== null && f.taskId !== task.id)) throw new ManagerToolError(`flow ${flowId} not found`);
+      // A promoted flow has no task any more: it is the user's.
+      if (f.taskId === null || f.origin !== "manager") throw new ManagerToolError(`flow ${flowId} is the user's; only flows this task created can be changed`);
+      const definition = managerFlow(task, call.args.definition);
+      const version = f.version + 1;
+      db.update(flows).set({ name: definition.name, definition, version, updatedAt: Date.now() }).where(eq(flows.id, flowId)).run();
+      console.log(`[manager] task ${task.id}: updated flow ${flowId} (${definition.name}) to version ${version}`);
+      return { flowId, name: definition.name, version, warnings: flowWarnings(definition) };
     }
     // ---- Child runs ------------------------------------------------------------------------------
     case "start_run": {
-      const flow = db.select().from(flows).where(eq(flows.id, call.args.flowId)).get();
-      if (!flow) throw new ManagerToolError(`flow ${call.args.flowId} not found`);
-      const runId = await startChildRun(deps, scope, flow, call.args.inputs ?? {}, {
+      const runId = await startChildRun(deps, scope, flowToStart(deps, task, call.args), call.args.inputs ?? {}, {
         ...(call.args.name !== undefined ? { name: call.args.name } : {}),
         interventions: call.args.interventions,
         base: call.args.base,

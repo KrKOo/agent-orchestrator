@@ -202,7 +202,7 @@ export function Runs() {
                       </div>
                     )}
                     <div className="cell-sub small">
-                      {/* Built-in flows (a task's manager, resolve-conflicts) have no flow page. */}
+                      {/* Built-in flows (a task's manager, implement, resolve-conflicts, …) have no flow page. */}
                       {isBuiltinFlowId(r.flowId) ? (
                         <span className="cell-flow">{r.flowName}</span>
                       ) : (

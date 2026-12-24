@@ -58,6 +58,12 @@ function ev(runId: string, seq: number, type: RunEvent["type"], payload: unknown
   return { runId, seq, ts, type, payload, ...(stepId ? { stepId } : {}) } as RunEvent;
 }
 
+const BUILTIN_IDS = ["builtin:implement", "builtin:investigate"];
+async function listedIds(deps: AppDeps, managerRunId: string): Promise<string[]> {
+  const { flows } = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flows: { flowId: string }[] };
+  return flows.map((f) => f.flowId);
+}
+
 /** A worker child run of `taskId` held by `runnerId`. */
 function addChild(deps: AppDeps, taskId: string, runnerId: string | null, over: Partial<typeof schema.runs.$inferInsert> = {}): string {
   return addRun(deps, {
@@ -646,8 +652,7 @@ describe("manager.tool authorization", () => {
     await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId: outside } })).rejects.toThrow(
       `flow ${outside} not found`,
     );
-    const listed = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flowId: string }[];
-    expect(listed.map((f) => f.flowId)).toEqual([inside]);
+    expect(await listedIds(deps, managerRunId)).toEqual([inside, ...BUILTIN_IDS]);
   });
 
   test.each([
@@ -664,8 +669,7 @@ describe("manager.tool authorization", () => {
     const flowId = `gh-repo-${now}`;
     deps.db.insert(schema.flows).values({ id: flowId, name: "repo flow", definition, version: 1, createdAt: now, updatedAt: now }).run();
 
-    const listed = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flowId: string }[];
-    expect(listed.map((f) => f.flowId)).not.toContain(flowId);
+    expect(await listedIds(deps, managerRunId)).not.toContain(flowId);
     await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId } })).rejects.toThrow(
       `flow ${flowId} not found`,
     );
@@ -1172,8 +1176,7 @@ describe("task scratch repository", () => {
     const { deps, taskId, managerRunId } = await setup();
     const { repo } = await create(deps, managerRunId);
     const { flowId } = (await dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition: scratchFlow(repo) } })) as { flowId: string };
-    const listed = (await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })) as { flowId: string }[];
-    expect(listed.map((f) => f.flowId)).toEqual([flowId]);
+    expect(await listedIds(deps, managerRunId)).toEqual([...BUILTIN_IDS, flowId]);
 
     const { runId } = (await dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, base: "integration" } })) as { runId: string };
     expect(deps.runs.get(runId)).toMatchObject({ taskId, role: "worker", overrides: null });
@@ -1210,7 +1213,7 @@ describe("task scratch repository", () => {
       await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId: id } })).rejects.toThrow(refused);
       await expect(dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition } })).rejects.toThrow(refused);
     }
-    expect(await dispatchManagerTool(deps, managerRunId, { name: "list_flows", args: {} })).toEqual([]);
+    expect(await listedIds(deps, managerRunId)).toEqual(BUILTIN_IDS);
   });
 
   test("start_run judges the repository an input sets, not the flow's own", async () => {
