@@ -355,14 +355,19 @@ describe.skipIf(!helm)("helm chart", () => {
     }
   });
 
-  test("Gitea admits only runner pods and the ingress controller, on 3000", () => {
+  test("Gitea admits only the server, runner pods and the ingress controller, on 3000", () => {
     const objs = render("-f", EXAMPLE, "-f", GITEA);
     const policy = one(objs, "NetworkPolicy", isGitea);
     const deployment = one(objs, "Deployment", isGitea);
     expect(deployment.spec!.template!.metadata.labels).toMatchObject(policy.spec!.podSelector!.matchLabels);
     expect(policy.spec!.policyTypes).toEqual(["Ingress"]);
-    const runnerLabels = { "app.kubernetes.io/name": "agent-orchestrator", "app.kubernetes.io/instance": "rel", "app.kubernetes.io/component": "runner" };
+    const podLabels = (component: string) => ({ "app.kubernetes.io/name": "agent-orchestrator", "app.kubernetes.io/instance": "rel", "app.kubernetes.io/component": component });
+    const runnerLabels = podLabels("runner");
     expect(policy.spec!.ingress).toEqual([
+      {
+        from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "orch" } }, podSelector: { matchLabels: podLabels("server") } }],
+        ports: [{ protocol: "TCP", port: 3000 }],
+      },
       // Namespace and pod labels in one peer: sandbox and egress pods in the runners' namespace do not match.
       {
         from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "orch-sandboxes" } }, podSelector: { matchLabels: runnerLabels } }],
@@ -371,6 +376,9 @@ describe.skipIf(!helm)("helm chart", () => {
       { from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "ingress-nginx" } } }], ports: [{ protocol: "TCP", port: 3000 }] },
     ]);
     for (const sts of find(objs, "StatefulSet")) expect(sts.spec!.template!.metadata.labels).toMatchObject(runnerLabels);
+    const server = one(objs, "Deployment", (o) => !isGitea(o));
+    expect(server.metadata.namespace).toBe("orch");
+    expect(server.spec!.template!.metadata.labels).toMatchObject(podLabels("server"));
     expect(podSpec(deployment).containers[0]!.ports).toEqual([{ name: "http", containerPort: 3000, protocol: "TCP" }]);
   });
 

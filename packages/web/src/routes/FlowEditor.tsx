@@ -38,6 +38,7 @@ import { ApiRequestError, api, errorMessage } from "../api";
 import { DEFAULT_LOCAL_WORKSPACE, InputsPanel } from "../components/InputsPanel";
 import { KIND_LABEL, conditionSubtitle, loopStopSubtitle, StepPanel } from "../components/StepPanel";
 import { RunDialog } from "../components/RunDialog";
+import { stepKindsFor, workspaceLabel } from "../gitHost";
 import { KindIcon } from "../components/icons";
 import { Modal, Popover, Skeleton, usePageTitle } from "../ui";
 import { useToast } from "../components/Toast";
@@ -303,7 +304,7 @@ function settingsSubtitle(def: FlowDefinition): string {
   }
   if (pullRequestInputOf(def)) return "manual · pull request checkout";
   const ws = def.workspace;
-  if (ws.kind === "github_repo") return ws.repo ? `${ws.repo}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
+  if (ws.kind === "github_repo") return ws.repo ? `${workspaceLabel(ws)}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
   return ws.kind === "local_path" ? ws.path || "(choose a workspace path)" : "manual";
 }
 
@@ -871,7 +872,12 @@ export function FlowEditor() {
       )}
 
       {insertAt !== null && (
-        <AddStepDialog at={insertAt} onPick={(kind) => insertStep(kind, insertAt)} onClose={() => setInsertAt(null)} />
+        <AddStepDialog
+          at={insertAt}
+          workspace={draft.workspace}
+          onPick={(kind) => insertStep(kind, insertAt)}
+          onClose={() => setInsertAt(null)}
+        />
       )}
       {blocker.state === "blocked" && blockerOpen && (
         <Modal
@@ -958,11 +964,21 @@ const KIND_HELP: Record<StepKind, string> = {
   condition: "Branch on a value: run a then-block, optionally an else-block; the other branch is skipped",
 };
 
-/** "Add step" dialog: a filter box plus the 2-column kind grid; arrows move focus, Enter picks. */
-function AddStepDialog({ at, onPick, onClose }: { at: number; onPick: (kind: StepKind) => void; onClose: () => void }) {
+/** "Add step" dialog: a filter box plus the 2-column grid of kinds the workspace takes; arrows move focus, Enter picks. */
+function AddStepDialog({
+  at,
+  workspace,
+  onPick,
+  onClose,
+}: {
+  at: number;
+  workspace: FlowDefinition["workspace"];
+  onPick: (kind: StepKind) => void;
+  onClose: () => void;
+}) {
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const kinds = STEP_KINDS.filter(
+  const kinds = stepKindsFor(workspace).filter(
     (kind) => KIND_LABEL[kind].toLowerCase().includes(needle) || KIND_HELP[kind].toLowerCase().includes(needle),
   );
   const onGridKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {

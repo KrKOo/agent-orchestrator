@@ -184,7 +184,7 @@ gitea:
       # TLS secret for server.domain in gitea.namespace, created beforehand or issued by cert-manager.
       secretName: gitea-tls
   networkPolicy:
-    # Ingress to the Gitea pod on 3000 only from the chart's runner pods and ingressFrom. Egress stays open
+    # Ingress to the Gitea pod on 3000 only from the chart's server and runner pods and ingressFrom. Egress stays open
     # (migrations from other forges).
     enabled: true
     # Extra peers allowed to reach Gitea on 3000 (the ingress controller).

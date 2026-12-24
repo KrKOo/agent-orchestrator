@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { FlowDefinition, RunnerRpcCall } from "@orch/protocol";
+import type { FlowDefinition, RunDetail, RunnerRpcCall } from "@orch/protocol";
 import { createApp } from "../src/app";
 import type { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
@@ -43,6 +43,44 @@ async function failure(p: Promise<unknown>): Promise<GiteaError> {
   }
   throw new Error("expected a GiteaError");
 }
+
+describe("GET /api/gitea", () => {
+  test("returns the URL and organization, never the token; null when none is configured", async () => {
+    const res = await createApp(testDeps({ config: { gitea: GITEA } })).request("/api/gitea");
+    const body = await res.text();
+    expect(JSON.parse(body)).toEqual({ url: URL_BASE, org: "orch" });
+    expect(body).not.toContain(TOKEN);
+
+    const none = await createApp(testDeps()).request("/api/gitea");
+    expect(none.status).toBe(200);
+    expect(await none.json()).toBeNull();
+  });
+
+  test("needs a session", async () => {
+    const deps = testDeps({
+      credentials: { configured: false, tokenFor: async () => "x" },
+      config: {
+        publicUrl: "https://orch.example.com",
+        auth: { mode: "github", allowedLogins: ["alice"], sessionSecret: "s".repeat(40) },
+        github: { kind: "app", appId: 1, privateKeyPath: "/nonexistent.pem", clientId: "c", clientSecret: "s", webhookSecret: "w" },
+        gitea: GITEA,
+      },
+    });
+    const res = await createApp(deps).request("/api/gitea");
+    expect(res.status).toBe(401);
+    expect(await res.text()).not.toContain(URL_BASE);
+  });
+});
+
+test("GET /api/runs/:id carries the run's last push", async () => {
+  const deps = testDeps();
+  const pushedHead = { branch: "orch/01abc", sha: "a".repeat(40) };
+  const app = createApp(deps);
+  const pushed = (await (await app.request(`/api/runs/${addRun(deps, { pushedHead })}`)).json()) as RunDetail;
+  expect(pushed.run.pushedHead).toEqual(pushedHead);
+  const unpushed = (await (await app.request(`/api/runs/${addRun(deps)}`)).json()) as RunDetail;
+  expect(unpushed.run.pushedHead).toBeNull();
+});
 
 describe("GiteaApi", () => {
   const pr = { repo: "orch/app", head: "orch/abc", base: "main", title: "feat: x", body: "b", draft: false };

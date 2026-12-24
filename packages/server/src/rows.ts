@@ -39,6 +39,7 @@ export function runRow(r: typeof schema.runs.$inferSelect): RunRow {
     taskId: r.taskId,
     role: r.role,
     interventionHandler: r.interventionHandler,
+    pushedHead: r.pushedHead,
   };
 }
 

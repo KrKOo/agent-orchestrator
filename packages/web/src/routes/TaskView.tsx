@@ -8,6 +8,7 @@ import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { LongText } from "../components/LongText";
 import { useToast } from "../components/Toast";
+import { repoUrl } from "../gitHost";
 import { applyTaskItems, childRuns, childRunsOf, initialTaskState, managerTail, type TaskState } from "../taskState";
 import {
   Collapsible,
@@ -116,6 +117,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
   const toast = useToast();
   const detail = useQuery({ queryKey: ["task", taskId], queryFn: () => api.getTask(taskId) });
   const [state, setState] = useState<TaskState>(initialTaskState);
+  const scratchRepo = (state.task ?? detail.data?.task)?.scratchRepo ?? null;
+  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea, enabled: scratchRepo !== null });
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -205,6 +208,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
    */
   const openQuestionSeq =
     lastQuestion && !messages.some((m) => m.role === "user" && m.seq > lastQuestion.seq) ? lastQuestion.seq : null;
+  // Built from the configured URL: the stored one is Gitea's own ROOT_URL, which browsers may not reach.
+  const scratchUrl = scratchRepo && repoUrl(gitea.data, scratchRepo.repo);
 
   return (
     <div className="task-view">
@@ -364,6 +369,18 @@ function TaskViewInner({ taskId }: { taskId: string }) {
                   </li>
                 );
               })}
+              {scratchRepo && (
+                <li>
+                  {scratchUrl ? (
+                    <a className="mono" href={scratchUrl} target="_blank" rel="noreferrer">
+                      {scratchRepo.repo}
+                    </a>
+                  ) : (
+                    <span className="mono">{scratchRepo.repo}</span>
+                  )}
+                  <div className="small muted">scratch repository on Gitea</div>
+                </li>
+              )}
             </ul>
           </section>
           {lastQuestion && (

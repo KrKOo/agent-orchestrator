@@ -36,7 +36,10 @@ Gitea {{ .Values.gitea.image.tag }} (namespace {{ $ns }}):
 {{- else }}
   Public:     none (gitea.ingress.enabled is false)
 {{- end }}
-  In-cluster: http://gitea-http.{{ $ns }}.svc.cluster.local:{{ .Values.gitea.service.http.port }}/ (for the chart's runner pods)
+  In-cluster: http://gitea-http.{{ $ns }}.svc.cluster.local:{{ .Values.gitea.service.http.port }}/ (for the chart's server and runner pods only)
+
+  Flows run on its repositories once server.config.gitea { url, org } and the server's Gitea token are set (README,
+  "Agent credentials"). Use the public URL there: the UI links to it, so the in-cluster one breaks links in browsers.
 
   The Secret {{ .Values.gitea.secrets.existingSecret }} must exist (created out of band; README, Gitea install):
     kubectl -n {{ $ns }} get secret {{ .Values.gitea.secrets.existingSecret }}

@@ -16,6 +16,11 @@
     "webhookSecret": "<GitHub App webhook secret>",
     "maxConcurrentPerRepo": 2
   },
+  "gitea": {
+    "url": "https://git.example.com",
+    "org": "orch",
+    "token": "<Gitea access token of the bot user; or set ORCH_GITEA_TOKEN>"
+  },
   "ui": {
     "theme": null,
     "themesDir": "/data/themes"

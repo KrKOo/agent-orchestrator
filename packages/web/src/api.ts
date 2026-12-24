@@ -7,6 +7,7 @@ import type {
   FlowDefinitionInput,
   FlowRow,
   FsListResult,
+  GiteaInfo,
   InterventionAction,
   LoginBody,
   MeResponse,
@@ -76,6 +77,7 @@ export const api = {
   login: (body: LoginBody) => request<MeResponse>("POST", "/auth/login", body, { authRedirect: false }),
   logout: () => request<void>("POST", "/auth/logout"),
   themes: () => request<ThemesResponse>("GET", "/api/themes"),
+  gitea: () => request<GiteaInfo | null>("GET", "/api/gitea"),
 
   listFlows: () => request<FlowRow[]>("GET", "/api/flows"),
   getFlow: (id: string) => request<FlowRow>("GET", `/api/flows/${enc(id)}`),

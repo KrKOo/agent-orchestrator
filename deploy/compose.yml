@@ -19,6 +19,9 @@ services:
       dockerfile: deploy/server.Dockerfile
     image: orch/server:latest
     restart: unless-stopped
+    environment:
+      # Only for a `gitea` block without `token` (deploy/gitea/README.md); empty is ignored.
+      ORCH_GITEA_TOKEN: ${ORCH_GITEA_TOKEN:-}
     volumes:
       - orch-data:/data
     expose:
