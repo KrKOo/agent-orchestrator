@@ -27,4 +27,6 @@ fi
 # Bind mounts show up with the host owner's uid (or root on Docker Desktop), which git
 # rejects as "dubious ownership"; the container itself is the trust boundary.
 git config --global --add safe.directory '*'
-exec "$@"
+# tini as PID 1 reaps the orphans that `docker exec` / `kubectl exec` processes leave behind; `sleep` never calls
+# wait(), so they would stay zombies. -s: still reap, without a warning, when not PID 1 (the image's build check).
+exec tini -s -- "$@"

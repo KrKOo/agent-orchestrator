@@ -132,6 +132,8 @@ class FakeKube implements KubeClient {
   deletes: { kinds: readonly string[]; selector: string }[] = [];
   execs: { pod: string; container: string; argv: string[] }[] = [];
   logText = "";
+  /** `/proc/1/cmdline` per readiness poll; the last one repeats. */
+  cmdlines = ["tini\0-s\0--\0sleep\0infinity\0"];
   status: (pod: string) => PodStatusView = (pod) => ({
     ...RUNNING,
     containerStatuses: [{ name: pod.startsWith("orch-egress") ? "egress" : "sandbox", state: { running: {} } }],
@@ -156,7 +158,7 @@ class FakeKube implements KubeClient {
   }
   exec(pod: string, container: string, argv: string[]): SandboxProcess {
     this.execs.push({ pod, container, argv });
-    return fakeProcess("sleep\0infinity\0");
+    return fakeProcess(this.cmdlines[Math.min(this.execs.length, this.cmdlines.length) - 1]!);
   }
 }
 
@@ -521,6 +523,17 @@ describe("KubernetesSandboxProvider", () => {
     // A fresh home is seeded from the image by an init container.
     const init = kube.created.find((o): o is PodManifest => o.kind === "Pod" && o.metadata.name === RUN_NAME)!.spec.initContainers![0]!;
     expect(init.image).toBe("orch/sandbox-omp:latest");
+  });
+
+  test.each([
+    ["tini", "tini\0-s\0--\0sleep\0infinity\0"],
+    ["plain sleep (image without tini)", "sleep\0infinity\0"],
+  ])("is ready once the entrypoint has exec'd %s", async (_name, cmdline) => {
+    const kube = new FakeKube();
+    kube.cmdlines = ["/bin/sh\0/usr/local/bin/orch-entry\0sleep\0infinity\0", cmdline];
+    await provider(kube).create(spec());
+    expect(kube.execs).toHaveLength(2);
+    expect(kube.deletes).toEqual([]);
   });
 
   test("a failed home-seeding init container fails the run with its logs", async () => {

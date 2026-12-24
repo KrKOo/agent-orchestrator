@@ -8,7 +8,7 @@ RUN apt-get update \
       libssl-dev zlib1g-dev libffi-dev libsqlite3-dev libatomic1 \
       git git-lfs \
       curl wget ca-certificates unzip zip xz-utils zstd bzip2 \
-      file less patch diffutils procps tree \
+      file less patch diffutils procps tree tini \
       ripgrep fd-find jq sqlite3 \
       python3 python3-venv python3-pip \
  && rm -rf /var/lib/apt/lists/* \

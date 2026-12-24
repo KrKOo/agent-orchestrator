@@ -37,6 +37,17 @@ export async function waitFor(what: string, check: () => Promise<boolean>, timeo
   }
   throw new WaitTimeoutError(`Timed out waiting for ${what}`);
 }
+
+/**
+ * Whether PID 1's `/proc/1/cmdline` shows that the image entrypoint has prepared $HOME and exec'd the sandbox process:
+ * `tini -s -- sleep infinity`, or plain `sleep infinity` in images without tini (older or custom ones; runner and
+ * sandbox images are deployed separately). tini alone is not enough: a custom image may run the entrypoint itself
+ * under tini (`tini -- orch-entry sleep infinity`), where PID 1 is tini while $HOME is still being prepared.
+ */
+export function isSandboxReady(cmdline: string): boolean {
+  return /^(?:(?:[^\0]*\/)?tini\0(?:-[^\0]*\0)*)?sleep\0/.test(cmdline);
+}
+
 /** `host:port` with IPv6 literals bracketed, for URLs and listen addresses. */
 export function hostPort(host: string, port: number): string {
   return `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
