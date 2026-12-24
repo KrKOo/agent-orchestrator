@@ -749,7 +749,7 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
     assertChildCapacity(deps, live);
     const started = await startRun(
       deps,
-      { id: RESOLVE_CONFLICTS_FLOW_ID, version: 1, definition },
+      { id: RESOLVE_CONFLICTS_FLOW_ID, version: BUILTIN_FLOW_VERSION, definition },
       {
         inputs: { pr_url: pr.url, head, base, onto: fetchedBranchRef(base) },
         name: `Resolve conflicts: ${entry.github}#${number}`,

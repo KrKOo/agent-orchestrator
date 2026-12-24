@@ -315,7 +315,7 @@ export function fetchedBranchRef(branch: string): string {
 
 /**
  * Flow ids of the server's built-in flows (`builtin:manager`, `builtin:resolve-conflicts`, `builtin:implement`,
- * `builtin:investigate`): built per run, never stored in `flows`, so there is no flow page to link to.
+ * `builtin:investigate`): built per run, never stored in `flows`. `GET /api/flows` shows them as `BuiltinFlowRow`s.
  */
 export function isBuiltinFlowId(flowId: string): boolean {
   return flowId.startsWith("builtin:");

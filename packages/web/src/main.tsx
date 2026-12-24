@@ -1,12 +1,14 @@
 import "./styles.css";
 
+import { isBuiltinFlowId } from "@orch/protocol";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
 import { CircleUserRound, Compass, LogOut, Menu, MessagesSquare, Play, Server, Settings2, Workflow, X } from "lucide-react";
 import { type ReactNode, StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Link, Navigate, NavLink, Outlet, RouterProvider, useLocation, useNavigate } from "react-router";
+import { createBrowserRouter, Link, Navigate, NavLink, Outlet, RouterProvider, useLocation, useNavigate, useParams } from "react-router";
 import { api, errorMessage, redirectToLogin } from "./api";
 import { ToastProvider } from "./components/Toast";
+import { BuiltinFlow } from "./routes/BuiltinFlow";
 import { FlowEditor } from "./routes/FlowEditor";
 import { Flows } from "./routes/Flows";
 import { Login } from "./routes/Login";
@@ -232,6 +234,12 @@ function Layout() {
   );
 }
 
+/** Built-in flows cannot be edited: they get a read-only page. */
+function FlowPage() {
+  const { id = "" } = useParams();
+  return isBuiltinFlowId(id) ? <BuiltinFlow key={id} id={id} /> : <FlowEditor />;
+}
+
 function NotFound() {
   usePageTitle("Not found");
   return (
@@ -258,7 +266,7 @@ const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/flows" replace /> },
       { path: "flows", element: <Flows /> },
-      { path: "flows/:id", element: <FlowEditor /> },
+      { path: "flows/:id", element: <FlowPage /> },
       { path: "tasks", element: <Tasks /> },
       { path: "tasks/:id", element: <TaskView /> },
       { path: "runs", element: <Runs /> },

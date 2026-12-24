@@ -1,12 +1,26 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
-import { type Catalog, type FlowRow, type RunDetail, type RunRow, RUNS_PAGE_SIZE, runsCursor, type ServerMessage } from "@orch/protocol";
+import {
+  type BuiltinFlowRow,
+  type Catalog,
+  type FlowDefinition,
+  type FlowListItem,
+  type FlowRow,
+  type RunDetail,
+  type RunRow,
+  RUNS_PAGE_SIZE,
+  runsCursor,
+  type ServerMessage,
+  type TaskRepo,
+} from "@orch/protocol";
 import { ulid } from "ulid";
 import { FS_LIST_TIMEOUT_MS, registerRunner } from "../src/api/runners";
 import { createApp } from "../src/app";
+import { resolveConflictsDefinition, STARTABLE_BUILTIN_FLOWS } from "../src/builtin-flows";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { PatCredentials } from "../src/github/credentials";
+import { managerFlow } from "../src/tasks";
 import { eventsAfter } from "../src/ws/browser";
 import { authenticateRunner } from "../src/ws/runner";
 import { addRun, addTask, caps, connectRunner, FakeLink, flowDef, testDeps } from "./helpers";
@@ -62,7 +76,10 @@ describe("flows API", () => {
 
     const updated = await call("PUT", `/api/flows/${flow.id}`, { ...flowBody, name: "Renamed" });
     expect(updated.json).toMatchObject({ id: flow.id, name: "Renamed", version: 2 });
-    expect((await call("GET", "/api/flows")).json.map((f: FlowRow) => f.name)).toEqual(["Renamed"]);
+    // Stored flows come before the built-in ones.
+    const listed = (await call("GET", "/api/flows")).json as FlowListItem[];
+    expect(listed[0]!.name).toBe("Renamed");
+    expect(listed.slice(1).every((f) => f.origin === "builtin")).toBe(true);
 
     expect((await call("POST", "/api/flows", "{")).status).toBe(400);
     expect((await call("DELETE", `/api/flows/${flow.id}`)).status).toBe(204);
@@ -81,21 +98,63 @@ describe("flows API", () => {
       .insert(schema.flows)
       .values({ id: manager, name: "manager flow", definition: flowDef(), version: 1, createdAt: 1, updatedAt: 1, origin: "manager", taskId: task })
       .run();
-    const builtin = ulid();
-    deps.db
-      .insert(schema.flows)
-      .values({ id: builtin, name: "builtin flow", definition: flowDef(), version: 1, createdAt: 1, updatedAt: 1, origin: "builtin" })
-      .run();
 
     const promoted = await call("POST", `/api/flows/${manager}/promote`);
     expect(promoted.status).toBe(200);
     expect(promoted.json).toMatchObject({ id: manager, origin: "user", taskId: null });
 
     expect((await call("POST", `/api/flows/${manager}/promote`)).status).toBe(409);
-    expect((await call("POST", `/api/flows/${builtin}/promote`)).status).toBe(409);
     expect((await call("POST", "/api/flows/nope/promote")).status).toBe(404);
     // The user flow was never touched.
     expect((await call("GET", `/api/flows/${user.id}`)).json).toMatchObject({ origin: "user", taskId: null });
+  });
+
+  test("lists and returns the built-in flows as their runs execute them, without a task's settings", async () => {
+    const call = client(testDeps());
+    const rows = (await call("GET", "/api/flows")).json as BuiltinFlowRow[];
+    expect(rows.map((f) => [f.id, f.definition.workspaceAccess])).toEqual([
+      ["builtin:implement", "rw"],
+      ["builtin:investigate", "ro"],
+      ["builtin:resolve-conflicts", "rw"],
+      ["builtin:manager", "ro"],
+    ]);
+
+    const repo: TaskRepo = { host: "github", github: "acme/app" };
+    const models = { model: "m/main" };
+    const real: Record<string, FlowDefinition> = {
+      ...Object.fromEntries(STARTABLE_BUILTIN_FLOWS.map((b) => [b.id, b.definition(repo, models)])),
+      "builtin:resolve-conflicts": resolveConflictsDefinition(repo, models),
+      "builtin:manager": managerFlow("Task manager", repo, models),
+    };
+    for (const row of rows) {
+      const one = await call("GET", `/api/flows/${encodeURIComponent(row.id)}`);
+      expect(one.status).toBe(200);
+      expect(one.json).toEqual(row);
+      expect(row.origin).toBe("builtin");
+      const { workspace: _w, harness: _h, trigger: _t, ...definition } = real[row.id]!;
+      const { workspaceAccess: _a, ...shown } = row.definition;
+      // Equal although built for another repository and model: no placeholder is left in the row.
+      expect(shown).toEqual(JSON.parse(JSON.stringify(definition)));
+    }
+    expect((await call("GET", "/api/flows/builtin:nope")).status).toBe(404);
+  });
+
+  test("refuses to change, delete, promote or start built-in flows", async () => {
+    const deps = testDeps();
+    const call = client(deps);
+    const flow = "/api/flows/builtin:implement";
+    for (const [method, path, body, error] of [
+      ["PUT", flow, flowBody, "cannot be changed"],
+      ["DELETE", flow, undefined, "cannot be deleted"],
+      ["POST", `${flow}/promote`, undefined, "cannot be promoted"],
+      ["POST", `${flow}/runs`, { inputs: { task: "x" } }, "cannot be started directly"],
+    ] as const) {
+      const res = await call(method, path, body);
+      expect(res.status).toBe(409);
+      expect(res.json.error).toContain(error);
+    }
+    expect(deps.db.select().from(schema.flows).all()).toEqual([]);
+    expect(deps.db.select().from(schema.runs).all()).toEqual([]);
   });
 });
 

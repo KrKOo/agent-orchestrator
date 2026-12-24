@@ -1012,6 +1012,11 @@
   .list-row-link:focus-visible::after {
     box-shadow: inset var(--focus-ring);
   }
+  /* Built-in flows: a section of their own below the user's flows. */
+  .list + .flows-section,
+  .empty-state + .flows-section {
+    margin-top: var(--space-4);
+  }
   .list-more {
     display: flex;
     justify-content: center;
@@ -1502,6 +1507,26 @@
   }
   .kind-icon .kind-glyph {
     color: var(--text);
+  }
+  /* read-only page of a built-in flow: the panel scrolls, so long prompts show whole */
+  .flow-text {
+    overflow-wrap: anywhere;
+  }
+  .flow-block {
+    max-height: none;
+  }
+  .flow-items {
+    margin: 0;
+  }
+  .flow-items > div {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .flow-items > div:last-child {
+    border-bottom: none;
+  }
+  .flow-items dd {
+    margin: 2px 0 0;
   }
   .json-editor {
     flex: 1;
