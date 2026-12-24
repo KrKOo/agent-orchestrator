@@ -274,6 +274,9 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
     branch as it was when the manager started, and flows use a `github_repo` workspace with that `host` and `repo`. This is
     the only way for Gitea repositories: `localPath` is refused there.
 
+  A public GitHub repository you cannot push to is added as `{github: "owner/name", copy: true}`: see "Copies of upstream
+  repositories" below.
+
   The manager's brief lists the workspace to use for each repository. A flow with the other kind is refused. Only the first
   repository is mounted for the manager.
 - `interventions`: who answers child runs' interventions and permission requests by default, `manager` or `user`. A run
@@ -301,6 +304,23 @@ is still running like a conflict, so `resolve_conflicts` reads such a PR again f
 it still conflicts or is behind a base that requires up-to-date branches. Only repository admins can read that rule: for
 other bots such a PR's state is `unknown`, and a run starts when the PR lacks commits of its base. The bot's token needs
 the issue scope: see [Server token](deploy/gitea/README.md#server-token).
+
+**Copies of upstream repositories.** With Gitea configured, `{github: "owner/name", copy: true}` in `repos` makes the task
+work on a private copy of that public GitHub repository, `<org>/copy-<task id>-<name>-<hash>`. The server clones the
+upstream without credentials and pushes its branches and tags there; pull request refs and Git LFS objects are not copied,
+and later upstream commits do not arrive. The setting is stored as `{host: "gitea", github: "<the copy>", upstream:
+"owner/name"}`; send it back like that when you change the settings. There is no field for it in the New task form: use the
+API, or `matrix.taskSettings`.
+
+- None of the task's own runs starts on a copy before it is complete. If it is the first repository, the manager waits for
+  it too. Flows you start yourself are not checked: do not point one at an unfinished copy, since the server overwrites the
+  copy's branches and tags until it is complete.
+- `copies` of `GET /api/tasks/:id` shows each copy's state. A failed one is tried again when you send the task a message
+  or reopen it. If it is the first repository, the chat says why it failed and the task shows "needs input".
+- An upstream can be listed once per task: as a copy or as the GitHub repository itself.
+- The server needs `git`, access to github.com, and free space in its temp directory (`TMPDIR`, default `/tmp`) for a bare
+  clone of each running copy (at most two at once, 30 minutes each). Runners and sandboxes never contact the upstream.
+- Nothing deletes a copy on Gitea, also not when the repository leaves the task.
 
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
 private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through

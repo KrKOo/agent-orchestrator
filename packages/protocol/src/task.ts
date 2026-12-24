@@ -4,6 +4,7 @@
 import { z } from "zod";
 import {
   BranchName,
+  GitHubRepoName,
   HarnessModels,
   harnessModelErrors,
   INTERVENTION_MESSAGE_ISSUE,
@@ -48,6 +49,9 @@ export function scratchRepoName(taskId: string): string {
  * one, in a `github_repo` workspace the runner clones itself. On Gitea only the latter: a `local_path` run takes its
  * repository from the clone's `origin` and pushes it with GitHub credentials, and `gitea.token` is tied to the run's
  * `github_repo` workspace, so nothing would authorize (or safely perform) a push from a local clone.
+ *
+ * A public GitHub repository nobody here may push to is worked on through a private copy on the server's Gitea: a client
+ * sends it with `copy: true`, and the server stores the Gitea repository it copies it to, with `upstream` set.
  */
 export const TaskRepo = z
   .object({
@@ -63,15 +67,38 @@ export const TaskRepo = z
       .string()
       .refine((p) => p.startsWith("/"), "localPath must be absolute")
       .optional(),
+    /** Request only, never stored: work on a private Gitea copy of this public GitHub repository. */
+    copy: z.boolean().optional(),
+    /** The GitHub repository this Gitea one is the task's copy of. Set by the server; clients only send it back. */
+    upstream: GitHubRepoName.optional(),
   })
   .refine((r) => r.host !== "gitea" || r.localPath === undefined, {
     path: ["localPath"],
     message: "a Gitea repository cannot have a localPath; leave it out, the runner clones the repository itself",
+  })
+  .refine((r) => !r.copy || r.host !== "gitea", { path: ["copy"], message: "only a GitHub repository can be copied" })
+  .refine((r) => !r.copy || r.localPath === undefined, {
+    path: ["localPath"],
+    message: "a repository to copy cannot have a localPath; the runner clones the copy itself",
+  })
+  .refine((r) => r.upstream === undefined || r.host === "gitea", {
+    path: ["upstream"],
+    message: "only a copy on Gitea has an upstream; to copy a GitHub repository, set copy instead",
   });
 export type TaskRepo = z.infer<typeof TaskRepo>;
 
 export function taskRepoRef(repo: TaskRepo): RepoRef {
   return { host: repo.host === "gitea" ? "gitea" : "github", repo: repo.github };
+}
+
+/** The GitHub repository `repo` is (or, with `copy`, will be) a Gitea copy of; null when it is no copy. */
+export function copyUpstream(repo: TaskRepo): string | null {
+  return repo.upstream ?? (repo.copy ? repo.github : null);
+}
+
+/** Key of `upstream`'s entry in `TaskCopies`: GitHub names are case-insensitive. */
+export function copyKey(upstream: string): string {
+  return upstream.toLowerCase();
 }
 
 /**
@@ -103,6 +130,18 @@ export const TaskSettings = z.object({
     .superRefine((repos, ctx) => {
       // Two entries of one repository could give it two modes. Several local clones of one were always accepted.
       for (const [i, repo] of repos.entries()) {
+        const upstream = copyUpstream(repo);
+        if (upstream !== null) {
+          // Also next to the upstream itself: work would be split between it and the copy.
+          const same = (other: TaskRepo) => {
+            const source = copyUpstream(other) ?? (other.host === "gitea" ? null : other.github);
+            return source !== null && copyKey(source) === copyKey(upstream);
+          };
+          if (repos.some((other, j) => j !== i && same(other))) {
+            ctx.addIssue({ code: "custom", path: [i], message: `${upstream} is listed more than once; a repository with a copy can only be listed once` });
+            continue;
+          }
+        }
         if (repo.localPath !== undefined) continue;
         if (repos.some((other, j) => j !== i && sameRepo(taskRepoRef(other), taskRepoRef(repo)))) {
           ctx.addIssue({ code: "custom", path: [i], message: `${repo.github} is listed more than once; a repository without localPath can only be listed once` });
@@ -143,6 +182,54 @@ export type TaskIntegration = z.infer<typeof TaskIntegration>;
 /** The task's scratch repository on the server's Gitea (`create_scratch_repo`); `repo` is `owner/name`, `url` its page. */
 export const TaskScratchRepo = z.object({ repo: z.string(), url: z.string(), defaultBranch: z.string() });
 export type TaskScratchRepo = z.infer<typeof TaskScratchRepo>;
+
+const CommitSha = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "invalid commit sha");
+
+/** The private Gitea copy of one upstream; no run works on it before it is `ready`. */
+export const TaskCopy = z.object({
+  /** `owner/name` on GitHub. */
+  upstream: z.string(),
+  /** `owner/name` on the server's Gitea. */
+  repo: z.string(),
+  status: z.enum(["copying", "ready", "failed"]),
+  /** New each time copying starts over, so the outcome of an earlier attempt is not taken for this one's. */
+  attempt: z.string(),
+  /** `failed`: why. May quote git and the hosts. */
+  error: z.string().optional(),
+  /** `ready`: the default branch, and the upstream commit it was copied at. */
+  defaultBranch: BranchName.optional(),
+  baseSha: CommitSha.optional(),
+  /** Text for the upstream pull request, once the work on the copy is finished (see `TaskHandoff`). */
+  handoff: z.object({ title: z.string().min(1), body: z.string() }).optional(),
+});
+export type TaskCopy = z.infer<typeof TaskCopy>;
+
+/**
+ * A task's copies by `copyKey` of the upstream. A `ready` one stays when its repository leaves the task: it exists. One in
+ * a Gitea organization the server used before is kept as `gitea:owner/name` once the upstream has a newer copy.
+ */
+export const TaskCopies = z.record(z.string(), TaskCopy);
+export type TaskCopies = z.infer<typeof TaskCopies>;
+
+/** Finished work on a copy, ready for the user to take to the upstream, where the orchestrator cannot push. */
+export const TaskHandoff = z.object({
+  /** `owner/name` on GitHub. */
+  upstream: GitHubRepoName,
+  /** Title and body for the upstream pull request. */
+  title: z.string().min(1),
+  body: z.string(),
+  /** Upstream commit that was copied; the patch applies to it. */
+  baseSha: CommitSha,
+  /** The upstream's default branch. */
+  defaultBranch: BranchName,
+  /** Suggested branch name for the user's fork. */
+  branch: BranchName,
+  /** Name of the patch file, not its text. */
+  patchFile: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/, "patchFile must be a plain file name"),
+  /** The final pull request on Gitea. */
+  prUrl: z.url({ protocol: /^https?$/, error: "prUrl must be an http(s) URL" }),
+});
+export type TaskHandoff = z.infer<typeof TaskHandoff>;
 
 /**
  * What an `event` message reports: a child run finished, waits on an intervention or permission the manager

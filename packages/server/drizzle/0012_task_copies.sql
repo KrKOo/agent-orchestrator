@@ -1,0 +1,1 @@
+ALTER TABLE `tasks` ADD `copies` text DEFAULT '{}' NOT NULL;

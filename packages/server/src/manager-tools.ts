@@ -37,7 +37,7 @@ import { giteaPullNumber, isMergeRefusal, parseIssueRef, repoApi } from "./repo-
 import { RESOLVE_CONFLICTS_FLOW_ID, resolveConflictsDefinition } from "./builtin-flows";
 import { isTerminal } from "./runs";
 import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
-import { childPrUrls } from "./tasks";
+import { childPrUrls, repoCopy } from "./tasks";
 
 const { flows, runSteps, runs } = schema;
 
@@ -204,6 +204,18 @@ function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRepo | null 
   return repo;
 }
 
+/** Refuses runs on a Gitea copy of an upstream before it is complete: they would start from missing or old branches. */
+function assertRepoReady(task: TaskRecord, repo: TaskRepo | null): void {
+  if (repo?.upstream === undefined) return;
+  const copy = repoCopy(task, repo);
+  if (copy?.status === "ready") return;
+  throw new ManagerToolError(
+    copy?.status === "failed"
+      ? `copying ${repo.upstream} to ${repo.github} failed: ${wrapUntrustedData(copy.error ?? "unknown error")}\nA message from the user retries it.`
+      : `${repo.upstream} is still being copied to ${repo.github}; an event tells you when the copy is ready`,
+  );
+}
+
 /** Manager-created flows: a task repo or scratch repo workspace, a manual trigger and an allowed network mode. */
 function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   if (def.workspace.kind === "github_checkout") {
@@ -335,6 +347,7 @@ async function startChildRun(
    */
   const checkScope = (live: TaskRecord) => {
     const repo = checkWorkspace(live, definition);
+    assertRepoReady(live, repo);
     if (flow.taskId === live.id) checkNetworkMode(live, definition);
     checkIssueInputs(deps, live, definition, inputs);
     return repo;
@@ -522,6 +535,7 @@ const NO_CONFLICT_ADVICE: Record<string, string> = {
 /** Starts the built-in resolve-conflicts run on one orchestrator PR (head `orch/*` in the same repo). */
 async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entry: TaskRepo, number: number): Promise<unknown> {
   const { task } = scope;
+  assertRepoReady(task, entry);
   const pr = await (await repoApi(deps, taskRepoRef(entry), "status")).getSettledPullStatus(number);
   if (!isOwnOrchHead(pr.head, entry)) {
     throw new ManagerToolError("only orchestrator PRs (head branch orch/*) can be resolved");
@@ -567,9 +581,11 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
           overrides,
           authorize: () => {
             const now = authorizeScope(deps, scope.run.id).task;
-            if (!sameTaskRepo(taskRepo(now, taskRepoRef(entry)), entry)) {
+            const repo = taskRepo(now, taskRepoRef(entry));
+            if (!sameTaskRepo(repo, entry)) {
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
+            assertRepoReady(now, repo);
           },
         },
       },
@@ -755,6 +771,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         // task (or its scratch repository), and the clone it mounts (`workspaceRoot`) still that repo's. A read-only
         // child on a local clone asks for no token, so nothing else would stop it from mounting a repo the user removed.
         const repo = checkWorkspace(live, child.definition);
+        assertRepoReady(live, repo);
         if ((child.overrides?.workspaceRoot ?? null) !== (repo?.localPath ?? null)) {
           throw new ManagerToolError("the task's repositories changed since this run started; start a new run instead");
         }

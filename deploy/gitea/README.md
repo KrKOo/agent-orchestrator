@@ -153,8 +153,8 @@ $gc exec gitea gitea --config /etc/gitea/app.ini admin user generate-access-toke
 `write:issue` is for tasks on Gitea repositories (the manager reads, creates and comments on issues) and for runs with a
 Gitea issue as input; a token created without it needs replacing.
 `write:organization` and the team's right to create repositories are for the task scratch repositories
-(`scratch-<task id>`); without them the manager's `create_scratch_repo` fails, with Gitea's error. Scratch repositories
-are never deleted automatically.
+(`scratch-<task id>`) and the copies of upstream repositories (`copy-<task id>-…`); without them the manager's
+`create_scratch_repo` and the copy fail, with Gitea's error. Neither kind is ever deleted automatically.
 
 These scopes follow Gitea's documentation and have not been checked against a live instance. Before relying on them, run
 one flow that pushes and opens a pull request, one task that creates a scratch repository, and one task on a Gitea
@@ -225,6 +225,13 @@ credentials: it needs your own access to the Gitea repository.
 Review and merge the pull request in Gitea.
 
 ### B. Repos without upstream write access
+
+**For one task**, the server makes the copy: list the public GitHub repository in the task's `repos` with `copy: true`
+([README](../../README.md#tasks-manager-agent), "Copies of upstream repositories"). It creates the private
+`orch/copy-<task id>-…` with the rights described under "Server token", and nothing has to be prepared here. To land the
+result upstream, continue with step 3.
+
+**For a repository several tasks or flows share**, or a private upstream, make the copy by hand:
 
 1. Import the project as a regular repository, **not** a pull mirror (mirrors are read-only): web UI
    "New Migration", or create an empty `orch/<project>` and push branches and tags (not `--mirror`: GitHub's

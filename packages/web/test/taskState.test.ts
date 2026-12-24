@@ -25,6 +25,7 @@ const task = (over: Partial<TaskRow> = {}): TaskRow => ({
   },
   integration: {},
   scratchRepo: null,
+  copies: {},
   managerRunId: null,
   inboxAckedSeq: 0,
   createdAt: 1,
