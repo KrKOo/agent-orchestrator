@@ -28,7 +28,7 @@ describe("Matrix !history", () => {
     expect((await say("!history"))[0]).toContain("!use");
     addTask(deps, { id: TASK, title: "Login" });
     deps.matrix!.bind(ROOM, TASK);
-    expect(await say("!history")).toEqual(['Task "Login" has no messages yet.']);
+    expect(await say("!history")).toEqual(['Login has no messages yet.']);
     expect(await say("!history abc")).toEqual(["Usage: !history [seq]"]);
     expect(await say("!history 0")).toEqual(["Usage: !history [seq]"]);
   });
@@ -66,8 +66,8 @@ describe("Matrix !history", () => {
     expect(lines[2]).toMatch(new RegExp(`^\\[#2 manager ${TIME}\\] Ship it\\?$`));
     expect(lines[3]).toBe("choices: 1. Yes (yes) · 2. No (no)");
     expect(lines[4]).toMatch(new RegExp(`^\\[#3 user ${TIME}\\] User picked "yes" for question #2$`));
-    expect(lines[5]).toBe('[#4 event run_finished GHJKMNPQ] "build": status succeeded');
-    expect(lines[6]).toBe('[#5 event permission GHJKMNPQ] "build"');
+    expect(lines[5]).toBe('[#4 run GHJKMNPQ] "build" ✅ finished');
+    expect(lines[6]).toBe('[#5 run GHJKMNPQ] "build" asked for permission');
     expect(lines[7]).toMatch(new RegExp(`^\\[#6 manager ${TIME}\\] <b>@room</b>$`));
     expect(lines.slice(8)).toEqual(["Start of history."]);
     for (const secret of ["secret output", "secret.ts", "requestId", "allow_once"]) expect(replies[0]).not.toContain(secret);
@@ -91,6 +91,26 @@ describe("Matrix !history", () => {
     const html = sent[before]!.formatted_body!;
     expect(html).not.toContain("<pre>");
     expect(html).toContain("] after<br>Start of history.");
+  });
+
+  test("titles, run names and choice labels cannot become links or mentions; chat messages stay as written", async () => {
+    const hostile = "https://evil.test/a @bob:ex.org";
+    const { deps, say } = setup();
+    addTask(deps, { id: TASK, title: hostile });
+    deps.matrix!.bind(ROOM, TASK);
+    deps.tasks.append({ taskId: TASK, role: "manager", text: "See https://docs.test", choices: [{ id: "a", label: hostile }] });
+    deps.tasks.append({
+      taskId: TASK,
+      role: "event",
+      text: `run_finished for run 01ABCDEFGHJKMNPQ "${hostile}" (flow f1): status failed`,
+      runId: "01ABCDEFGHJKMNPQ",
+      event: "run_finished",
+    });
+    const page = (await say("!history"))[0]!;
+    expect(page).not.toMatch(/https:\/\/evil|evil\.test|@bob:/);
+    expect(page.replaceAll("\u200b", "").split(hostile)).toHaveLength(4);
+    expect(page).toContain("See https://docs.test");
+    expect(page).toContain("❌ failed");
   });
 
   test("the newest page names the open question", async () => {
@@ -168,7 +188,7 @@ describe("Matrix !history", () => {
     deps.tasks.append({ taskId: TASK, role: "manager", text: "first" });
     const first = await say(`!use ${TASK}`);
     expect(first).toHaveLength(2);
-    expect(first[0]).toContain('now follows task "Login"');
+    expect(first[0]).toContain('now follows Login');
     expect(first[1]).toStartWith('History of "Login"');
     expect(first[1]).toContain("] first");
     expect(await say(`!use ${TASK}`)).toEqual(first);

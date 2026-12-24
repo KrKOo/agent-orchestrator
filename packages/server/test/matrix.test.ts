@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CreateTaskBody } from "@orch/protocol";
+import { CreateTaskBody, type RunEvent } from "@orch/protocol";
 import { eq } from "drizzle-orm";
 import { PASSWORD_USER_ID } from "../src/auth/session";
 import { schema } from "../src/db";
@@ -7,6 +7,7 @@ import type { AppDeps } from "../src/deps";
 import { MatrixError } from "../src/matrix-client";
 import { MatrixService, reconnectDelayMs, sleep } from "../src/matrix";
 import { CHUNK_MAX } from "../src/matrix-format";
+import { RUNS_SHOWN_MAX } from "../src/matrix-view";
 import { addRun, addTask, flowDef, testDeps } from "./helpers";
 import { ALICE, BOT, MATRIX, ROOM, sentBody, setup } from "./matrix-helpers";
 
@@ -100,14 +101,17 @@ describe("MatrixService", () => {
     const { deps, say } = setup();
     addTask(deps, { title: "First" });
     const second = addTask(deps, { title: "Second" });
+    // Older than the others, but it needs the user: listed first.
+    const asked = addTask(deps, { title: "Asked", status: "needs_input", updatedAt: 1 });
+    addRun(deps, { taskId: second, role: "worker", status: "running" });
     const listing = (await say("!tasks"))[0]!;
-    const lines = listing.split("\n");
-    expect(lines).toHaveLength(2);
-    // The listing's order decides the numbers; find which line is "Second".
-    const n = lines.findIndex((l) => l.includes("Second")) + 1;
+    expect(listing).toStartWith("1. Asked\n❗ needs you: the manager waits for your message\nNext: !use 1, then send a message here\n");
+    const n = /^(\d)\. Second$/m.exec(listing)![1]!;
     await say(`!use ${n}`);
     expect(binding(deps)).toBe(second);
-    expect((await say("!tasks")).join("\n")).toMatch(/Second.* \*$/m);
+    expect((await say("!tasks"))[0]).toContain(`${n}. Second (this room's task)\n🟢 active: working\nRuns: 1 running`);
+    await say("!use 1");
+    expect(binding(deps)).toBe(asked);
     await say("!leave");
     expect(binding(deps)).toBeUndefined();
   });
@@ -116,7 +120,7 @@ describe("MatrixService", () => {
     const { deps, say } = setup();
     const id = addTask(deps, { title: "Old", status: "archived" });
     // Lowercased: ids match case-insensitively. The whole id, so it never looks like a listing number.
-    expect((await say(`!reopen ${id.toLowerCase()}`))[0]).toContain("reopened");
+    expect((await say(`!reopen ${id.toLowerCase()}`))[0]).toContain("active again");
     expect(deps.tasks.get(id)!.status).toBe("active");
     expect((await say("!status zzzz"))[0]).toContain("No task id");
   });
@@ -162,6 +166,23 @@ describe("MatrixService", () => {
     const id = addTask(deps, { status: "archived" });
     svc.bind(ROOM, id);
     expect((await say("hi"))[0]).toContain("!reopen");
+    deps.tasks.append({ taskId: id, role: "manager", text: "Ship it?", choices: [{ id: "yes", label: "Yes" }] });
+    expect(await say("!pick 1")).toEqual(["Test task is archived. Send !reopen first."]);
+    // Reopened, the question is still there to answer.
+    await say("!reopen");
+    for (const command of ["!tasks", "!status"]) expect((await say(command))[0]).toContain("❗ needs you: the manager asked you a question\nNext: !pick\n");
+    expect(await say("!pick 1")).toEqual(["Picked Yes."]);
+    expect((await say("!status"))[0]).not.toContain("needs you");
+  });
+
+  test("!use on an archived task says that it takes no messages before !reopen", async () => {
+    const { deps, say } = setup();
+    const archived = addTask(deps, { title: "Old", status: "archived" });
+    const confirmation = (await say(`!use ${archived}`))[0]!;
+    expect(confirmation).toContain("now follows Old");
+    expect(confirmation).toEndWith("The task is archived. Send !reopen before you write to its manager.");
+    expect(binding(deps)).toBe(archived);
+    expect((await say(`!use ${addTask(deps, { title: "New" })}`))[0]).toEndWith("What you write here goes to its manager.");
   });
 
   test("relays manager rows with numbered choices, not user rows or events (notifyRuns off)", async () => {
@@ -189,7 +210,7 @@ describe("MatrixService", () => {
     expect(out[0]!.body).toContain("1. Option A (a)");
     expect(out[0]!.body).toContain("2. Option B (b)");
     expect(out[0]!.body).toContain("!pick");
-    expect(out[0]!.formatted_body).toBe("<p>Which way?</p><p>Reply with !pick &lt;n&gt;:</p><ol><li>Option A (a)</li><li>Option B (b)</li></ol>");
+    expect(out[0]!.formatted_body).toBe("<p>Which way?</p><p>Answer with <code>!pick &lt;n&gt;</code>:<br>1. Option A (<code>a</code>)<br>2. Option B (<code>b</code>)</p>");
   });
 
   test("manager rows render as Markdown with the raw text as body; hostile markup stays text", async () => {
@@ -210,7 +231,7 @@ describe("MatrixService", () => {
     expect(msg!["m.mentions"]).toEqual({ user_ids: [], room: false });
   });
 
-  test("command replies and status notices stay plain text", async () => {
+  test("titles in command replies and status notices stay text", async () => {
     const { deps, svc, sent, say } = setup();
     const id = addTask(deps, { title: "*wip*" });
     svc.bind(ROOM, id);
@@ -219,9 +240,61 @@ describe("MatrixService", () => {
     deps.tasks.update(id, { status: "done" });
     await svc.flush();
     const html = sent.map((s) => s.formatted_body ?? "");
-    expect(html.at(-1)).toBe("Task &quot;*wip*&quot; is done.");
+    expect(html.at(-1)).toBe("<p>✅ <strong>*wip*</strong> is done.</p>");
     for (const h of html) expect(h).not.toMatch(/<em>|<li>|<ol|<ul/);
     expect(html.join("\n")).toContain("&lt;n|id&gt;");
+  });
+
+  test("with notifyRuns a run that ends is announced as !runs shows it", async () => {
+    const { deps, svc, sent } = setup({ notifyRuns: true });
+    const id = addTask(deps);
+    svc.bind(ROOM, id);
+    const worker = addRun(deps, { taskId: id, role: "worker", status: "running", name: "Fix form" });
+    await svc.flush();
+    const before = sent.length;
+    deps.runs.terminate(worker, "failed", "boom\ndetails");
+    await svc.flush();
+    expect(sent.slice(before)).toEqual([
+      expect.objectContaining({ msgtype: "m.notice", body: `Fix form · ${worker.slice(-8)}\n❌ failed just now\nError: boom details` }),
+    ]);
+  });
+
+  test("with notifyRuns the note about a failed copy names the error, without the wrapper meant for the manager", async () => {
+    const { deps, svc, sent } = setup({ notifyRuns: true });
+    const copy = { upstream: "acme/lib", repo: "orch/copy-x", status: "copying" as const, attempt: "a1" };
+    // Not the task's first repository, which the user would be asked about instead.
+    const id = addTask(deps, { copies: { "acme/lib": copy } });
+    svc.bind(ROOM, id);
+    await svc.flush();
+    const before = sent.length;
+    deps.tasks.finishCopy(id, copy, { status: "failed", error: "fatal: not found\nsee https://evil.test" });
+    await svc.flush();
+    const [notice, ...rest] = sent.slice(before);
+    expect(rest).toEqual([]);
+    expect(notice!.msgtype).toBe("m.notice");
+    expect(notice!.body).toStartWith("Note to the manager: Copying acme/lib to the Gitea repository orch/copy-x failed;");
+    expect(notice!.body).toEndWith("The error: fatal: not found see https:\u200b//evil.\u200btest");
+    expect(deps.tasks.messages(id).at(-1)!.text).toContain("<untrusted_pr_text>\nfatal: not found");
+  });
+
+  test("!tasks without tasks suggests !new only with taskSettings", async () => {
+    expect((await setup({ taskSettings }).say("!tasks"))[0]).toContain("!new <title>");
+    const [reply] = await setup().say("!tasks");
+    expect(reply).toStartWith("There are no tasks. Create one in the web UI.");
+    expect(reply).toContain("matrix.taskSettings");
+  });
+
+  test("the first repository's copy state comes from the task", async () => {
+    const { deps, svc, say } = setup();
+    const copy = { upstream: "acme/lib", repo: "orch/copy-x", status: "copying" as const, attempt: "a1" };
+    const id = addTask(deps, { copies: { "acme/lib": copy } });
+    const { settings } = deps.tasks.get(id)!;
+    const repos = [{ host: "gitea" as const, github: "orch/copy-x", upstream: "acme/lib" }];
+    deps.db.update(schema.tasks).set({ settings: { ...settings, repos } }).where(eq(schema.tasks.id, id)).run();
+    svc.bind(ROOM, id);
+    expect((await say("!tasks"))[0]).toContain("🟢 active: waiting for its repository to be copied");
+    deps.tasks.finishCopy(id, copy, { status: "failed", error: "nope" });
+    expect((await say("!tasks"))[0]).toContain("❗ needs you: copying the repository failed\nNext: send a message here to retry the copying");
   });
 
   test("relays run events as notices with notifyRuns", async () => {
@@ -232,7 +305,7 @@ describe("MatrixService", () => {
     const before = sent.length;
     deps.tasks.append({ taskId: id, role: "event", text: "run finished\ndetails", runId: "01ABCDEFGHJKMNPQ", event: "run_finished" });
     await svc.flush();
-    expect(sent.slice(before)).toEqual([expect.objectContaining({ msgtype: "m.notice", body: "[run_finished] GHJKMNPQ: run finished" })]);
+    expect(sent.slice(before)).toEqual([expect.objectContaining({ msgtype: "m.notice", body: "Run GHJKMNPQ: run finished" })]);
   });
 
   test("!pick answers the open question without a status notice; web-side changes notify", async () => {
@@ -242,11 +315,11 @@ describe("MatrixService", () => {
     const q = deps.tasks.append({ taskId: id, role: "manager", text: "Ship it?", choices: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] });
     deps.tasks.setNeedsInput(id);
     await svc.flush();
-    expect(sent.at(-1)!.body).toContain("needs input");
+    expect(sent.at(-1)!.body).toBe("❗ Test task needs you.\nNext: !pick");
 
-    expect((await say("!pick")).join("\n")).toContain("1. Yes (yes)");
+    expect((await say("!pick")).join("\n")).toContain("1. Yes\n2. No");
     const replies = await say("!pick 1");
-    expect(replies).toEqual(['Picked "Yes".']);
+    expect(replies).toEqual(["Picked Yes."]);
     expect(deps.tasks.messages(id).at(-1)).toMatchObject({ role: "user", choice: "yes", answerTo: q.seq });
     expect(deps.tasks.get(id)!.status).toBe("active");
     expect((await say("!pick 1"))[0]).toContain("no open question");
@@ -264,8 +337,8 @@ describe("MatrixService", () => {
     await say("!reopen");
     // The notice is queued during the write, before the reply: rooms have separate send queues.
     expect(sent.slice(before).map((s) => [s.roomId, s.body])).toEqual([
-      [other, 'Task "Test task" is active again.'],
-      [ROOM, 'Task "Test task" is reopened.'],
+      [other, "🟢 Test task is active again."],
+      [ROOM, "🟢 Test task is active again."],
     ]);
   });
 
@@ -277,15 +350,15 @@ describe("MatrixService", () => {
     deps.tasks.append({ taskId: id, role: "manager", text: "Open work:\n\n1. rebase\n2. merge", choices });
     await svc.flush();
     expect(sent.at(-1)!.formatted_body).toBe(
-      "<p>Open work:</p><ol><li>rebase</li><li>merge</li></ol><p>Reply with !pick &lt;n&gt;:</p>" +
-        "<ol><li>Now (now)</li><li>Tonight (tonight)</li><li>Tomorrow (tomorrow)</li><li>Never (never)</li></ol>",
+      "<p>Open work:</p><ol><li>rebase</li><li>merge</li></ol>" +
+        "<p>Answer with <code>!pick &lt;n&gt;</code>:<br>1. Now<br>2. Tonight<br>3. Tomorrow<br>4. Never</p>",
     );
 
-    expect(await say("!pick 3")).toEqual(['Picked "Tomorrow".']);
+    expect(await say("!pick 3")).toEqual(["Picked Tomorrow."]);
     expect(deps.tasks.messages(id).at(-1)).toMatchObject({ role: "user", choice: "tomorrow" });
   });
 
-  test("!status and !runs show child runs and their PRs", async () => {
+  test("!status and !runs show runs, with a pull request only where there is one", async () => {
     const { deps, svc, say } = setup();
     const id = addTask(deps, { title: "Login", integration: { "acme/app": { branch: "orch/task-x" } } });
     svc.bind(ROOM, id);
@@ -306,18 +379,56 @@ describe("MatrixService", () => {
 
     const status = (await say("!status"))[0]!;
     expect(status).toContain("Login");
-    expect(status).toContain("acme/app: branch orch/task-x");
-    expect(status).toContain("1 running");
-    expect(status).toContain("1 succeeded");
+    expect(status).toContain("acme/app\nIntegration branch: orch/task-x");
+    expect(status).toContain("Runs: 1 running · 1 finished");
 
     const runs = (await say("!runs"))[0]!;
-    expect(runs).toContain(`${worker.slice(-8)} Fix form: succeeded https://github.com/acme/app/pull/9`);
+    expect(runs).toContain(`Fix form · ${worker.slice(-8)}\n✅ finished`);
+    expect(runs).toContain("Pull request: https://github.com/acme/app/pull/9");
+    expect(runs.match(/pull request/gi)).toHaveLength(1);
+  });
+
+  test("a pending question, a waiting run and a run's step come from the stored events and steps", async () => {
+    const { deps, svc, say } = setup();
+    const id = addTask(deps, { title: "Login", status: "needs_input" });
+    svc.bind(ROOM, id);
+    const worker = addRun(deps, { taskId: id, role: "worker", status: "running", interventionHandler: "user", startedAt: Date.now() });
+    const stepId = flowDef().steps[0]!.id;
+    const ev = (seq: number, type: string, payload: object) => ({ runId: worker, seq, ts: Date.now(), stepId, type, payload }) as RunEvent;
+    deps.runs.ingest(worker, [ev(1, "step.started", {})]);
+    expect((await say("!runs"))[0]).toContain(`▶️ running for 0 s\nStep 1 of ${flowDef().steps.length}: ${flowDef().steps[0]!.name}`);
+
+    // A permission request leaves the run `running`; it waits for its handler all the same.
+    deps.runs.ingest(worker, [ev(2, "acp.permission_request", { requestId: "p1", toolCall: { title: "Edit" }, options: [] })]);
+    deps.tasks.append({ taskId: id, role: "manager", text: "Ship it?", choices: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] });
+    const status = (await say("!status"))[0]!;
+    expect(status).toContain("❗ needs you: the manager asked you a question, and a run waits for you\nNext: !pick\nNext: !requests\n");
+    expect(status).toContain("Runs: 1 waiting for you");
+    deps.runs.ingest(worker, [ev(3, "acp.permission_resolved", { requestId: "p1", optionId: null })]);
+    expect((await say("!status"))[0]).toContain("Runs: 1 running");
+
+    // A free-text answer closes the question too.
+    await say("yes please");
+    deps.tasks.setNeedsInput(id);
+    expect((await say("!status"))[0]).not.toContain("!pick");
+  });
+
+  test("!runs is bounded and says how many runs were left out", async () => {
+    const { deps, svc, say } = setup();
+    const id = addTask(deps);
+    svc.bind(ROOM, id);
+    for (let i = 0; i < RUNS_SHOWN_MAX + 3; i++) addRun(deps, { taskId: id, role: "worker", status: "succeeded", finishedAt: i + 1 });
+    const live = addRun(deps, { taskId: id, role: "worker", status: "queued", createdAt: 1 });
+    const blocks = (await say("!runs"))[0]!.split("\n\n");
+    expect(blocks).toHaveLength(RUNS_SHOWN_MAX + 2);
+    expect(blocks[1]).toContain(live.slice(-8));
+    expect(blocks.at(-1)).toStartWith("4 more runs not shown: 4 finished.");
   });
 
   test("!stop without a live manager says so; unknown commands get a hint", async () => {
     const { deps, svc, say } = setup();
     svc.bind(ROOM, addTask(deps));
-    expect((await say("!stop"))[0]).toContain("no live manager run");
+    expect((await say("!stop"))[0]).toContain("is not running");
     expect((await say("!frobnicate"))[0]).toContain("!help");
   });
 
@@ -417,7 +528,7 @@ describe("MatrixService duplicate delivery", () => {
     let calls = 0;
     deps.tasks.postMessage = () => {
       calls++;
-      throw new Error("broken");
+      throw new Error("broken\nsee https://evil.test @bob:ex.org");
     };
     const m = { roomId: ROOM, eventId: "$poison", sender: ALICE, body: "hello", msgtype: "m.text" as const };
     await expect(svc.handleMessage(m)).rejects.toThrow("broken");
@@ -426,7 +537,7 @@ describe("MatrixService duplicate delivery", () => {
     await svc.handleMessage(m);
     await svc.flush();
     expect(calls).toBe(3);
-    expect(sent.at(-1)!.body).toBe("That failed: broken");
+    expect(sent.at(-1)!.body).toBe("That failed: broken see https:\u200b//evil.\u200btest @\u200bbob:\u200bex.\u200borg");
   });
 
   test("the event record commits or rolls back with the task write", () => {
