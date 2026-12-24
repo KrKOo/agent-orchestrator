@@ -82,6 +82,16 @@ export function integrationKey(repo: TaskRepo): string {
   return repo.host === "gitea" ? `gitea:${repo.github}` : repo.github;
 }
 
+/**
+ * The key `repo`'s entry in `integration` is (or would be) stored under. Names are case-insensitive (`sameRepo`), and
+ * new settings may spell one differently than when the entry was made; the exact spelling wins when both exist.
+ */
+export function storedIntegrationKey(integration: TaskIntegration, repo: TaskRepo): string {
+  const key = integrationKey(repo);
+  if (Object.hasOwn(integration, key)) return key;
+  return Object.keys(integration).find((k) => k.toLowerCase() === key.toLowerCase()) ?? key;
+}
+
 export const NetworkMode = z.enum(["gateway_only", "allowlist", "open"]);
 
 export const TaskSettings = z.object({

@@ -72,7 +72,7 @@ function addChild(deps: AppDeps, taskId: string, runnerId: string | null, over: 
 
 /** Records PR `acme/app#number` as the task's final PR, which makes it one the task's manager may act on. */
 function ownFinalPr(deps: AppDeps, taskId: string, number: number): void {
-  deps.tasks.noteIntegration(taskId, "acme/app", {
+  deps.tasks.noteIntegration(taskId, { host: "github", github: "acme/app" }, {
     branch: integrationBranch(taskId),
     finalPr: { number, url: `https://github.com/acme/app/pull/${number}` },
   });

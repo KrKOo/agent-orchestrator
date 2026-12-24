@@ -377,6 +377,26 @@ describe("repository checks", () => {
     expect(line).toContain("The path of a read-only one may also be a directory inside the clone; the path for code changes is always the clone itself.");
   });
 
+  test("a repository respelled in new settings keeps its integration branch and final PR", async () => {
+    for (const { repo, key } of [{ repo: APP, key: "Acme/App" }, { repo: GITEA_APP, key: "gitea:Acme/App" }]) {
+      const { deps, github, gitea, call } = setup();
+      const id = "01JTASKAAAAAAAAAAAAAAAAAAA";
+      const branch = integrationBranch(id);
+      const { tool } = storedTask(deps, [{ ...repo, github: "Acme/App" }], { id, integration: { [key]: { branch } } });
+      const settings = { ...deps.tasks.get(id)!.settings, repos: [repo] };
+      expect((await call("PATCH", `/api/tasks/${id}`, { settings })).status).toBe(200);
+
+      const open = () => tool({ name: "open_final_pr", args: { repo: "acme/app", title: "t", body: "b", closes: [] } });
+      const finalPr = (await open()) as { number: number; url: string };
+      expect(finalPr.number).toBe(1);
+      expect(deps.tasks.get(id)!.integration).toEqual({ [key]: { branch, finalPr } });
+      // Recorded: asked again, no second one is opened, and it counts as the task's own.
+      expect(await open()).toEqual(finalPr);
+      expect([...github.pulls, ...gitea.pulls]).toHaveLength(1);
+      await expect(tool({ name: "merge_pr", args: { repo: "acme/app", number: 1 } })).rejects.toThrow("autoMergeFinal");
+    }
+  });
+
   test("settings and integration entries stored before hosts keep working", async () => {
     const { deps, github } = setup();
     const id = "01JTASKAAAAAAAAAAAAAAAAAAA";

@@ -27,13 +27,15 @@ export function sanitizeForMarkdown(text: string): string {
 
 /**
  * One of Gitea's default closing keywords right before an issue reference: `#1`, `!1`, `owner/name#1` or an issue or
- * pull request URL. Gitea looks at the text without its Markdown markup, so markup may surround either.
+ * pull request URL. Gitea looks at the text without its Markdown markup and inline HTML, so either may surround both.
  *
  * Runs on agent text of any length, so it must stay linear: the markup run is matched atomically (lookahead plus
- * backreference), and the name and URL scans after it are bounded, above what Gitea allows for a name.
+ * backreference), and the name and URL scans after it are bounded, above what Gitea allows for a name. An HTML tag or
+ * comment contains no other `<`, so a scan for its end stops at the next one, and a keyword inside a tag never matches
+ * past that tag's `>`. An autolink (`<https://…>`) is no tag.
  */
 const CLOSING_KEYWORD_RE =
-  /(?<![\p{L}\p{N}])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?=(?=(?<markup>[\s:*_~`"'()[\]<\\]+))\k<markup>(?:(?:[\w.-]{0,100}\/[\w.-]{1,100})?\\?[#!]\d|https?:\/\/\S{1,500}?\/(?:issues|pulls)\/\d))/giu;
+  /(?<![\p{L}\p{N}])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?=(?=(?<markup>(?:<(?:\/?[a-z][a-z\d-]*(?:\s[^<>]*)?\/?|!--[^<>]*--)>|[\s:*_~`"'()[\]<\\])+))\k<markup>(?:(?:[\w.-]{0,100}\/[\w.-]{1,100})?\\?[#!]\d|https?:\/\/\S{1,500}?\/(?:issues|pulls)\/\d))/giu;
 
 /** Breaks closing keywords (`Closes #1`) so a merge closes no issue; the text looks the same and the reference still links. */
 export function neutralizeClosingKeywords(text: string): string {

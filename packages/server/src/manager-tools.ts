@@ -4,7 +4,6 @@
 import {
   fetchedBranchRef,
   integrationBranch,
-  integrationKey,
   isGitHubInput,
   isSafeBranch,
   isWritableWorktree,
@@ -14,6 +13,7 @@ import {
   type RepoRef,
   sameRepo,
   scratchRepoName,
+  storedIntegrationKey,
   taskRepoRef,
   validateFlow,
   wrapUntrustedData,
@@ -304,7 +304,7 @@ async function childOverrides(
     if (codeRunBase(taskBeforeWrite(deps, runId, entry), base) !== "integration") throw new ManagerToolError(MERGE_MODE_CHANGED);
     await api.createBranch(branch, sha);
   }
-  deps.tasks.noteIntegration(task.id, integrationKey(entry), { branch });
+  deps.tasks.noteIntegration(task.id, entry, { branch });
   return { baseBranch: branch, prBase: branch };
 }
 
@@ -419,7 +419,12 @@ function runDetail(deps: ManagerToolDeps, task: TaskRecord, r: RunRecord): Recor
   return { ...childSummary(deps, task, r), steps };
 }
 
-/** The task's entry for repository `ref`, by host and name (its `integrationKey` keys `tasks.integration`), or forbidden. */
+/** The recorded integration branch and final PR of the task repository `entry`. */
+function integrationOf(task: TaskRecord, entry: TaskRepo): TaskRecord["integration"][string] | undefined {
+  return task.integration[storedIntegrationKey(task.integration, entry)];
+}
+
+/** The task's entry for repository `ref`, by host and name, or forbidden. */
 function taskRepo(task: TaskRecord, ref: RepoRef): TaskRepo {
   const entry = task.settings.repos.find((r) => sameRepo(taskRepoRef(r), ref));
   if (!entry) throw new ManagerToolError(`repository ${ref.repo} (${ref.host === "gitea" ? "Gitea" : "GitHub"}) is not part of this task`);
@@ -498,7 +503,7 @@ function childPulls(deps: ManagerToolDeps, run: RunRecord): (RepoRef & { number:
  * merging or force-pushing (resolve-conflicts) another task's PR would reach outside this task.
  */
 function assertTaskPr(deps: ManagerToolDeps, task: TaskRecord, entry: TaskRepo, number: number): void {
-  if (task.integration[integrationKey(entry)]?.finalPr?.number === number) return;
+  if (integrationOf(task, entry)?.finalPr?.number === number) return;
   const workers = deps.tasks.db.select().from(runs).where(and(eq(runs.taskId, task.id), eq(runs.role, "worker"))).all();
   const ref = taskRepoRef(entry);
   if (workers.some((w) => childPulls(deps, w).some((pull) => pull.number === number && sameRepo(pull, ref)))) return;
@@ -589,19 +594,18 @@ async function openFinalPr(
   closes: number[],
 ): Promise<unknown> {
   const { task } = scope;
-  const key = integrationKey(entry);
-  const integration = task.integration[key];
+  const integration = integrationOf(task, entry);
   if (!integration) throw new ManagerToolError(`${entry.github} has no integration branch yet: no code run started there`);
   if (integration.finalPr) return integration.finalPr;
   const api = await repoApi(deps, taskRepoRef(entry), "write");
   const def = await api.getDefaultBranch();
   const open = await api.findOpenPull(integration.branch, def);
   if (open) {
-    deps.tasks.noteIntegration(task.id, key, { branch: integration.branch, finalPr: open });
+    deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr: open });
     return open;
   }
   // After the reads, right before the PR is opened: the task as it is now (another call may have opened it).
-  const recorded = taskBeforeWrite(deps, scope.run.id, entry).integration[key]?.finalPr;
+  const recorded = integrationOf(taskBeforeWrite(deps, scope.run.id, entry), entry)?.finalPr;
   if (recorded) return recorded;
   const closesLines = [...new Set(closes)].map((n) => `Closes #${n}`).join("\n");
   const created = await api.createPullRequest({
@@ -611,7 +615,7 @@ async function openFinalPr(
     body: neutralizeMentions(closesLines ? `${body}\n\n${closesLines}` : body, BODY_MAX),
     draft: false,
   });
-  deps.tasks.noteIntegration(task.id, key, { branch: integration.branch, finalPr: created });
+  deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr: created });
   console.log(`[manager] task ${task.id}: opened final PR ${entry.github}#${created.number}`);
   return created;
 }

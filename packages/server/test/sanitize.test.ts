@@ -52,11 +52,23 @@ describe("neutralizeClosingKeywords", () => {
     expect(neutralizeClosingKeywords("Closes #4, fixes #5")).toBe("Closes\u200b #4, fixes\u200b #5");
   });
 
+  test("breaks them when HTML surrounds the keyword or the reference", () => {
+    const rests = ["</b> #4", "</b>: <i>#4</i>", " <a href=\"https://x.test/\">#4</a>", "<br/>#4", "<br />\n!4", "<!-- x --> acme/app#4", "</B><span\nclass='a'> <https://git.test/acme/app/issues/4>"];
+    for (const rest of rests) expect(neutralizeClosingKeywords(`<b>Closes${rest}`)).toBe(`<b>Closes\u200b${rest}`);
+  });
+
   test("stays fast on long text without references", () => {
     // Quadratic matching took hundreds of milliseconds to seconds at a tenth of this length.
     const length = 800_000;
-    const patterns = ["close(https://", "close_", "close a/", "close"];
-    const texts = [`close${"_".repeat(length)}`, `close ${"a".repeat(length)}`, ...patterns.map((p) => p.repeat(length / p.length))];
+    const patterns = ["close(https://", "close_", "close a/", "close", "close<b>", "close<b ", "close<!--", "<b close \"\">", "<b "];
+    const texts = [
+      `close${"_".repeat(length)}`,
+      `close ${"a".repeat(length)}`,
+      `close${"<b>".repeat(length / 3)}`,
+      `close<b ${"close ".repeat(length / 6)}`,
+      `close<${"a".repeat(length)}`,
+      ...patterns.map((p) => p.repeat(length / p.length)),
+    ];
     for (const text of texts) {
       const start = performance.now();
       expect(neutralizeClosingKeywords(text) === text).toBe(true);
@@ -65,7 +77,7 @@ describe("neutralizeClosingKeywords", () => {
   });
 
   test("leaves other text alone", () => {
-    for (const text of ["fix: handle empty input (#4)", "prefix #4", "Refs #4", "closes the gap", "Fixes https://example.com/4"]) {
+    for (const text of ["fix: handle empty input (#4)", "prefix #4", "Refs #4", "closes the gap", "Fixes https://example.com/4", "<b>Closes</b> the gap #4", "a < b fixes <b>c</b> #4"]) {
       expect(neutralizeClosingKeywords(text)).toBe(text);
     }
   });

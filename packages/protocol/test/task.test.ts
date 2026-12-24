@@ -10,6 +10,7 @@ import {
   RunOverrides,
   sameRepo,
   ServerMessage,
+  storedIntegrationKey,
   type TaskRepo,
   taskRepoRef,
   TaskSettings,
@@ -104,6 +105,11 @@ describe("task repositories", () => {
     expect(sameRepo({ repo: "acme/app" }, { host: "github", repo: "acme/other" })).toBe(false);
     expect(integrationKey(stored)).toBe("acme/app");
     expect(integrationKey(gitea)).toBe("gitea:acme/app");
+    // An entry is found whatever the settings' spelling, but never the other host's.
+    const entry = { branch: "orch/task-1" };
+    expect(storedIntegrationKey({ "Acme/App": entry }, stored)).toBe("Acme/App");
+    expect(storedIntegrationKey({ "Acme/App": entry, "acme/app": entry }, stored)).toBe("acme/app");
+    expect(storedIntegrationKey({ "Acme/App": entry }, gitea)).toBe("gitea:acme/app");
   });
 });
 
