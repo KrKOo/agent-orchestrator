@@ -2,10 +2,14 @@
 // The task owns its chat log (`task_messages`), which doubles as the manager's inbox: `user`/`event`
 // rows with `seq > inboxAckedSeq` are unconsumed. The manager itself is a run (`runs.role = "manager"`).
 import {
+  copyKey,
+  copyUpstream,
+  escapeTags,
   integrationBranch,
   sameRepo,
   scratchRepoName,
   storedIntegrationKey,
+  TASK_REPOS_MAX,
   taskRepoRef,
   validateFlow,
   UNTRUSTED_PREAMBLE,
@@ -16,6 +20,8 @@ import {
   type ManagerContext,
   type PostTaskMessageBody,
   type RunRow,
+  type TaskCopies,
+  type TaskCopy,
   type TaskEventKind,
   type TaskIntegration,
   type TaskMessage,
@@ -32,7 +38,7 @@ import { taskRepoWorkspace } from "./builtin-flows";
 import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
 import { schema, type Db, type Tx } from "./db";
-import { GITEA_NOT_CONFIGURED, giteaRepoError } from "./gitea/workspace";
+import { copyRepoName, GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/workspace";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
@@ -47,6 +53,9 @@ export const MANAGER_FLOW_VERSION = 1;
 /** Statuses of a manager run that may still consume inbox items. */
 export const MANAGER_ACTIVE_STATUSES = ["queued", "assigned", "running", "awaiting_input"] as const;
 
+/** Task statuses in which its manager and copies go on. */
+export const OPEN_TASK_STATUSES = ["active", "needs_input"] as const;
+
 /** Max characters of one child-run step output quoted inside an event message or the brief. */
 export const OUTPUT_MAX = 4_000;
 /** Chat history lines quoted in the manager brief. */
@@ -60,6 +69,9 @@ export const INBOX_FRAME_BYTES = 4 * 1024 * 1024;
 type TaskRecord = typeof tasks.$inferSelect;
 type MessageRecord = typeof taskMessages.$inferSelect;
 type RunRecord = typeof runs.$inferSelect;
+
+/** How an attempt to copy an upstream ended (`CopyService`). */
+export type CopyOutcome = Required<Pick<TaskCopy, "defaultBranch" | "baseSha">> & { status: "ready" } | { status: "failed"; error: string };
 
 export type { TaskStreamItem };
 
@@ -83,6 +95,22 @@ export function managerFailedText(error: string): string {
 
 /** Message appended when the manager run of a live task is cancelled; its unfinished items are kept. */
 export const MANAGER_STOPPED_TEXT = "The manager was stopped before it finished. Send a message to restart it.";
+
+/** Message appended when the first repository, the manager's workspace, could not be copied. */
+export function copyFailedText(upstream: string, error: string): string {
+  return `Copying ${upstream} to Gitea failed: ${escapeTags(error, ["untrusted_pr_text", "orch_event"])}. The manager needs this repository; send a message to try again, or replace the repository.`;
+}
+
+/** The copy behind the task repository `repo`: null when it is no copy. */
+export function repoCopy(task: Pick<TaskRecord, "copies">, repo: TaskRepo): TaskCopy | null {
+  return repo.upstream === undefined ? null : (task.copies[copyKey(repo.upstream)] ?? null);
+}
+
+/** The manager's workspace is its first repository: while that is an unfinished copy, no manager can start. */
+function waitsForCopy(task: Pick<TaskRecord, "copies" | "settings">): boolean {
+  const first = task.settings.repos[0]!;
+  return first.upstream !== undefined && repoCopy(task, first)?.status !== "ready";
+}
 
 /**
  * Appends one chat row: `seq` is `max(seq) + 1` for the task, computed in the same transaction that
@@ -146,13 +174,65 @@ export function managerDefinition(task: TaskRecord): FlowDefinition {
 }
 
 /**
- * Gitea repositories this server cannot use for task `taskId`, as a `TaskError`; checked wherever settings are set. Runs
- * are checked again on their materialized workspace, since the server config may change later. The task's own scratch
- * repository is refused: its runs get no integration branch, so it cannot be a project repository too.
+ * The settings and copies to store when `settings` is set on task `taskId`, whose copies so far are `known`. Entries with
+ * `copy` become the Gitea repository their upstream is copied to, and an upstream without a copy gets a `copying` record;
+ * one the settings no longer name keeps its record only when it is `ready`. Never changes `settings`: the Matrix bridge
+ * creates all its tasks from the same object. Throws a `TaskError` for a copy that is not this task's own, for a plain
+ * entry that names any task's unfinished copy (`isReadyCopy`), and for what `assertUsableRepo` refuses.
  */
-function assertUsableRepos(settings: TaskSettings, taskId: string, gitea: GiteaConfig | null): void {
-  for (const repo of settings.repos) {
-    if (repo.host !== "gitea") continue;
+function normalizeRepos(
+  settings: TaskSettings,
+  taskId: string,
+  known: TaskCopies,
+  gitea: GiteaConfig | null,
+  isReadyCopy: (repo: string) => boolean,
+): { settings: TaskSettings; copies: TaskCopies } {
+  // Key of a `ready` record whose upstream has a newer one in another organization (the server config changed). It must
+  // not be lost: with the old organization configured again, a new copy would overwrite the work in that repository.
+  const formerKey = (repo: string) => `gitea:${repo.toLowerCase()}`;
+  const copies: TaskCopies = {};
+  const repos = settings.repos.map((entry): TaskRepo => {
+    const upstream = copyUpstream(entry);
+    if (upstream === null) {
+      const { copy: _, ...repo } = entry;
+      assertUsableRepo(repo, taskId, gitea);
+      return repo;
+    }
+    if (!gitea) throw new TaskError(`Copy of ${upstream}: ${GITEA_NOT_CONFIGURED}`);
+    const repo = `${gitea.org}/${copyRepoName(taskId, upstream)}`;
+    const isOwn = (name: string) => name.toLowerCase() === repo.toLowerCase();
+    if (entry.upstream !== undefined && !isOwn(entry.github)) {
+      throw new TaskError(`Repository ${entry.github} is not this task's copy of ${upstream}; to copy it, list ${upstream} on GitHub with copy: true`);
+    }
+    const key = copyKey(upstream);
+    const record = [known[key], known[formerKey(repo)]].find((c) => c !== undefined && isOwn(c.repo));
+    copies[key] = record ?? { upstream, repo, status: "copying", attempt: ulid() };
+    return { host: "gitea", github: repo, upstream };
+  });
+  for (const [key, record] of Object.entries(known)) {
+    if (record.status !== "ready" || Object.values(copies).includes(record)) continue;
+    copies[copies[key] === undefined ? key : formerKey(record.repo)] = record;
+  }
+  const all = [...Object.values(known), ...Object.values(copies)];
+  for (const repo of repos) {
+    if (repo.host !== "gitea" || repo.upstream !== undefined) continue;
+    const copy = all.find((c) => c.repo.toLowerCase() === repo.github.toLowerCase());
+    if (copy) throw new TaskError(`Repository ${repo.github} is this task's copy of ${copy.upstream}; list it with upstream: "${copy.upstream}"`);
+    // By name, not by record: a copy removed from its task has none, and is pushed to when it is added again.
+    if (isCopyRepoName(repo.github) && !isReadyCopy(repo.github)) {
+      throw new TaskError(`Repository ${repo.github} is another task's copy and not complete: work on it would be overwritten. List it once it is ready`);
+    }
+  }
+  return { settings: { ...settings, repos }, copies };
+}
+
+/**
+ * Refuses a Gitea repository this server cannot use for task `taskId`, as a `TaskError`; checked wherever settings are
+ * set. Runs are checked again on their materialized workspace, since the server config may change later. The task's own
+ * scratch repository is refused: its runs get no integration branch, so it cannot be a project repository too.
+ */
+function assertUsableRepo(repo: TaskRepo, taskId: string, gitea: GiteaConfig | null): void {
+  if (repo.host === "gitea") {
     if (!gitea) throw new TaskError(`Repository ${repo.github}: ${GITEA_NOT_CONFIGURED}`);
     const orgError = giteaRepoError(gitea, repo.github);
     if (orgError !== null) throw new TaskError(`Repository ${orgError}`);
@@ -229,16 +309,48 @@ For single-use scripts and outputs that belong to no project (analysis, reports,
 }
 
 /**
+ * The brief's rules for copies of upstreams. Also shown before the task has one: `import_repo` can add it while the
+ * manager runs, and a brief is only rendered at its start. In the brief, not the static system prompt, for the reason
+ * given at `scratchBrief`.
+ */
+function copyRules(giteaConfigured: boolean): string {
+  const importing = giteaConfigured
+    ? `
+- When the user asks for work on a GitHub repository that is not in this task, or says a repository must not be written to, call \`import_repo\` with its GitHub name. It adds a private copy on Gitea and returns at once; an event tells you when the copy is ready. Until then no run can use it. Flows on it use the workspace \`{ "kind": "github_repo", "host": "gitea", "repo": "<the copy>" }\`, with \`"access": "ro"\` for read-only runs. If copying fails, tell the user: only a message from them retries it.`
+    : "";
+  return `Copies of upstream GitHub repositories (these rules win over the general ones):${importing}
+- Nothing is ever written to the upstream: no push, issue, comment or pull request. Track the work as issues in the copy. To read an upstream issue, call \`get_issue\` with the upstream's name and \`host: "github"\`; every other tool refuses the upstream.
+- Follow the upstream's contribution guidelines. Keep the diff minimal, without orchestrator files and without references to this task, its runs, its branches or Gitea.
+- Code runs on a copy always use the integration branch, also in merge mode \`direct\`; \`base: "default"\` is refused.
+- Finish with \`open_final_pr\`, with title and body written for the upstream's maintainers: the user opens the upstream pull request with that text. Name upstream issues there as \`owner/name#n\`, and pass issues of the copy only in \`closes\`. Call it again to correct the text.
+- \`merge_pr\` refuses the final pull request of a copy, even with autoMergeFinal, and the user need not merge it either. Point the user to "Take to GitHub" on the task page, which has the text and the patch, and invent no other instructions.`;
+}
+
+/** The brief's part on a repository that is a copy: what it is a copy of, and whether runs can use it yet. */
+function copyBrief(task: TaskRecord, repo: TaskRepo): string {
+  if (repo.upstream === undefined) return "";
+  const copy = repoCopy(task, repo);
+  const state =
+    copy?.status === "ready"
+      ? `It is complete: ${copy.defaultBranch} was copied at upstream commit ${copy.baseSha}, and later upstream commits do not arrive.`
+      : copy?.status === "failed"
+        ? `Copying it failed, so no run can use it until the user sends a message, which retries it. The error: ${wrapUntrustedData(cut(copy.error ?? "unknown error", 500))}`
+        : "It is still being copied: no run can use it yet, and an event tells you when it is ready.";
+  return ` This is the task's private copy of the GitHub repository ${repo.upstream}. The upstream is off limits: all work, issues and pull requests stay on the copy (see the rules for copies below). ${state}`;
+}
+
+/**
  * The brief's repositories: the workspace flows must use for each, and what the manager itself sees. A directory inside
  * a clone is offered for read-only runs only: the runner makes worktrees from a path that has its own `.git`.
  */
-function reposBrief(repos: TaskRepo[]): string {
+function reposBrief(task: TaskRecord, giteaConfigured: boolean): string {
+  const { repos } = task.settings;
   const json = (repo: TaskRepo, access: "ro" | "rw") => `\`${JSON.stringify(taskRepoWorkspace(repo, access))}\``;
   const lines = repos.map((r) => {
     const name = `${r.github} (${r.host === "gitea" ? "Gitea" : "GitHub"}`;
     const workspaces = `code changes ${json(r, "rw")}, read-only ${json(r, "ro")}`;
     return r.localPath === undefined
-      ? `- ${name}, cloned by the runner): ${workspaces}. Read-only runs see the default branch, or the branch in \`workspace.baseRef\`.`
+      ? `- ${name}, cloned by the runner): ${workspaces}. Read-only runs see the default branch, or the branch in \`workspace.baseRef\`.${copyBrief(task, r)}`
       : `- ${name}, local clone ${r.localPath}): ${workspaces}. The path of a read-only one may also be a directory inside the clone; the path for code changes is always the clone itself.`;
   });
   const first = repos[0]!;
@@ -246,9 +358,10 @@ function reposBrief(repos: TaskRepo[]): string {
     first.localPath === undefined
       ? `Your own workspace is a read-only checkout of ${first.github}'s default branch as it was when you started; it does not follow later merges.`
       : `Your own workspace is the local clone of ${first.github}, read-only.`;
-  const gitea = repos.some((r) => r.host === "gitea")
+  // Also without one yet: `import_repo` may add it while the manager runs.
+  const gitea = giteaConfigured || repos.some((r) => r.host === "gitea")
     ? `
-On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same fields as \`github_pr\`). Closing keywords there depend on the base of the worker pull request. Into the integration branch: leave \`Closes #n\` out (Gitea would close the issue on that merge already, so the server disables it) and pass the issues to \`open_final_pr\` as \`closes\`. Into the default branch (direct mode, or \`base: "default"\`): there is no final pull request, so tell the worker to put one \`Closes #n\` line per issue it completes into the pull request body. Run \`resolve_conflicts\` there only when a pull request is \`dirty\` or \`behind\`, or when \`merge_pr\` was refused and it is \`unknown\` with \`outdated: true\` (its base may require up-to-date branches). Never for \`blocked\`: a rebase supplies no missing approval or check, so wait for the checks or ask the user.`
+On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same fields as \`github_pr\`). Closing keywords there depend on the base of the worker pull request. Into the integration branch: leave \`Closes #n\` out (Gitea would close the issue on that merge already, so the server disables it) and pass the issues to \`open_final_pr\` as \`closes\`. Into the default branch (direct mode, or \`base: "default"\`): there is no final pull request, so tell the worker to put one \`Closes #n\` line per issue it completes into the pull request body; this never applies to copies of an upstream. Run \`resolve_conflicts\` there only when a pull request is \`dirty\` or \`behind\`, or when \`merge_pr\` was refused and it is \`unknown\` with \`outdated: true\` (its base may require up-to-date branches). Never for \`blocked\`: a rebase supplies no missing approval or check, so wait for the checks or ask the user.`
     : "";
   const twins = repos.some((r) => r.host === "gitea" && repos.some((o) => o.host !== "gitea" && o.github.toLowerCase() === r.github.toLowerCase()))
     ? "\nTwo of them have the same name on GitHub and Gitea: pass `host` to every tool that takes `repo`."
@@ -264,6 +377,7 @@ ${own}${repos.length > 1 ? " The other repositories are not mounted: read them t
  */
 export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[], giteaConfigured: boolean): string {
   const s = task.settings;
+  const copies = giteaConfigured || s.repos.some((r) => r.upstream !== undefined);
   const integration = Object.entries(task.integration).map(([key, e]) => {
     const pr = e.finalPr ? `; final PR #${e.finalPr.number}: ${e.finalPr.url}` : "";
     // The manager copies the name into tool calls, which take `owner/name` (see `integrationKey`).
@@ -290,15 +404,15 @@ export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRu
   return `Task "${task.title}" (id ${task.id})
 
 Repositories, with the flow workspace to use for each:
-${reposBrief(s.repos)}
+${reposBrief(task, giteaConfigured)}
 Interventions on child runs are answered by: ${s.interventions}
-Merge mode: ${s.merge === "auto" ? "auto (you pick per start_run)" : s.merge}${s.autoMergeFinal ? "; you may merge the final PR (autoMergeFinal)" : "; never merge the final PR yourself"}
+Merge mode: ${s.merge === "auto" ? "auto (you pick per start_run)" : s.merge}${s.autoMergeFinal ? "; you may merge the final PR (autoMergeFinal)" : "; never merge the final PR yourself"}${copies ? ". Copies of an upstream have their own rules, below" : ""}
 Non-terminal child runs allowed at once: ${s.maxParallelRuns}
 
 Integration branches / final PRs:
 ${integration.length ? integration.join("\n") : "(none yet — created when the first code run starts)"}
 
-${scratchBrief(task.scratchRepo, giteaConfigured)}
+${copies ? `${copyRules(giteaConfigured)}\n\n` : ""}${scratchBrief(task.scratchRepo, giteaConfigured)}
 
 Child runs (newest first):
 ${ledger.join("\n") || "(none yet)"}
@@ -359,6 +473,8 @@ export interface TaskServiceDeps {
   /** The configured Gitea; task repositories on it must be in its organization. */
   gitea: GiteaConfig | null;
   startManagerRun: (task: TaskRecord) => void;
+  /** Works on the `copying` record of `upstream`; a no-op while that is already going on (`CopyService.start`). */
+  startCopy: (taskId: string, upstream: string) => void;
 }
 
 /** Chat log + manager-run bookkeeping; also the in-memory task stream fan-out. */
@@ -484,7 +600,8 @@ export class TaskService {
   }
 
   /**
-   * Creates the task, stores the first user message and starts the manager. The manager definition is built
+   * Creates the task, stores the first user message and starts the copies its repositories need and the manager (which
+   * waits when its workspace is one of them). The manager definition is built
    * before anything is stored: settings it cannot run with are a `TaskError` (400), not a task without a manager.
    * `inTx` runs inside the transaction that stores the task, so a caller's own bookkeeping (the Matrix bridge's event
    * dedupe and room binding) commits or rolls back together with it.
@@ -492,15 +609,16 @@ export class TaskService {
   create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
     const now = Date.now();
     const id = ulid();
-    assertUsableRepos(body.settings, id, this.deps.gitea);
+    const { settings, copies } = normalizeRepos(body.settings, id, {}, this.deps.gitea, (repo) => this.isReadyCopy(repo));
     const task: TaskRecord = {
       id,
       title: body.title,
       status: "active",
       createdBy,
-      settings: body.settings,
+      settings,
       integration: {},
       scratchRepo: null,
+      copies,
       inboxAckedSeq: 0,
       managerRunId: null,
       createdAt: now,
@@ -514,6 +632,7 @@ export class TaskService {
     });
     this.publishTask(task);
     this.publishMessage({ taskId: task.id, seq: 1, role: "user", text: body.message, ts: now });
+    this.startCopies(task);
     this.deliverInbox(task);
     // Re-read: starting the manager recorded its run on the task.
     return taskRow(this.get(task.id) ?? task);
@@ -521,27 +640,126 @@ export class TaskService {
 
   /**
    * Renames, replaces settings or sets the status; `done`/`archived` also cancel the live manager run, and
-   * reopening (`active`) delivers what arrived meanwhile. New settings must yield a valid manager definition.
+   * reopening (`active`) delivers what arrived meanwhile and retries failed copies. New settings must yield a valid
+   * manager definition; on an open task they start copies of new upstreams, but retry none. Replacing a first repository
+   * whose copy failed reactivates the task.
    */
   update(id: string, body: UpdateTaskBody): TaskRow | null {
     const task = this.get(id);
     if (!task) return null;
-    if (body.settings !== undefined) {
-      assertUsableRepos(body.settings, id, this.deps.gitea);
-      managerDefinition({ ...task, settings: body.settings });
-    }
     const set: Partial<typeof tasks.$inferInsert> = { updatedAt: Date.now() };
+    if (body.settings !== undefined) {
+      const { settings, copies } = normalizeRepos(body.settings, id, task.copies, this.deps.gitea, (repo) => this.isReadyCopy(repo));
+      managerDefinition({ ...task, settings });
+      set.settings = settings;
+      set.copies = copies;
+      // The user answered the request of `copyFailedText` by replacing the first repository. Like a message, that
+      // reactivates the task, so an earlier manager that failed or was stopped does not keep a new one from starting,
+      // now or when a replacement that is a copy is ready.
+      const firstFailed = (t: Pick<TaskRecord, "copies" | "settings">) => repoCopy(t, t.settings.repos[0]!)?.status === "failed";
+      if (task.status === "needs_input" && firstFailed(task) && !firstFailed({ settings, copies })) set.status = "active";
+    }
     if (body.title !== undefined) set.title = body.title;
-    if (body.settings !== undefined) set.settings = body.settings;
     if (body.status !== undefined) set.status = body.status;
-    const updated = (this.deps.db.update(tasks).set(set).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
+    let updated = (this.deps.db.update(tasks).set(set).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
     this.publishTask(updated);
     // A finished or archived task has no manager anymore; cancelling a terminal run is a no-op.
     if (body.status === "done" || body.status === "archived") this.stopManager(updated);
+    if (body.status === "active") updated = this.retryCopies(updated);
+    // A closed task gets no new repositories on Gitea; reopening it starts what is still `copying`.
+    else if (OPEN_TASK_STATUSES.some((status) => status === updated.status)) this.startCopies(updated);
     // Events that arrived while the task was done were stored but not delivered: hand them over now (a reopen
     // is the user's call, so it also restarts a manager that had failed).
     if (body.status === "active") this.deliverInbox(updated, undefined, { byUser: true });
+    // The new first repository no longer keeps the manager waiting.
+    else if (waitsForCopy(task) && !waitsForCopy(updated)) this.ensureManager(updated);
     return taskRow(updated);
+  }
+
+  /**
+   * Adds a copy of the GitHub repository `upstream` to the task (`import_repo`) and returns its record; copying goes on in
+   * the background and ends in `finishCopy`. A task that has the copy keeps it as it is, also a failed one. Synchronous
+   * from the read to the write, so settings the user changes at the same time are never overwritten with older ones.
+   */
+  importRepo(taskId: string, upstream: string): TaskCopy {
+    if (!this.deps.gitea) throw new TaskError(GITEA_NOT_CONFIGURED);
+    const task = this.get(taskId);
+    if (!task) throw new TaskError("Task not found", "not_found");
+    const key = copyKey(upstream);
+    const { repos } = task.settings;
+    if (!repos.some((r) => r.upstream !== undefined && copyKey(r.upstream) === key)) {
+      if (repos.some((r) => sameRepo(taskRepoRef(r), { host: "github", repo: upstream }))) {
+        throw new TaskError(`${upstream} is a GitHub repository of this task already; only the user can replace it with a copy, in the task settings`);
+      }
+      if (repos.length >= TASK_REPOS_MAX) throw new TaskError(`the task already has ${repos.length} repositories (at most ${TASK_REPOS_MAX})`);
+      this.update(taskId, { settings: { ...task.settings, repos: [...repos, { host: "github", github: upstream, copy: true }] } });
+    }
+    const copy = this.get(taskId)?.copies[key];
+    if (!copy) throw new Error(`unreachable: task ${taskId} has no record of its copy of ${upstream}`);
+    return copy;
+  }
+
+  /** Whether the Gitea repository `repo` is a complete copy of any task: nothing pushes over it anymore. */
+  private isReadyCopy(repo: string): boolean {
+    const rows = this.deps.db.select({ copies: tasks.copies }).from(tasks).all();
+    return rows.some((t) => Object.values(t.copies).some((c) => c.status === "ready" && c.repo.toLowerCase() === repo.toLowerCase()));
+  }
+
+  /** Starts the work on every `copying` record; what is being copied already goes on. */
+  private startCopies(task: TaskRecord): void {
+    for (const copy of Object.values(task.copies)) if (copy.status === "copying") this.deps.startCopy(task.id, copy.upstream);
+  }
+
+  /**
+   * The user came back to the task (message, reopen): tries its failed copies again, and continues the ones a server
+   * restart left behind while the task was closed. Returns the task as stored now.
+   */
+  private retryCopies(task: TaskRecord): TaskRecord {
+    let current = task;
+    if (Object.values(task.copies).some((copy) => copy.status === "failed")) {
+      const copies = Object.fromEntries(
+        Object.entries(task.copies).map(([key, copy]) => [
+          key,
+          copy.status === "failed" ? { upstream: copy.upstream, repo: copy.repo, status: "copying" as const, attempt: ulid() } : copy,
+        ]),
+      );
+      current = this.deps.db.update(tasks).set({ copies, updatedAt: Date.now() }).where(eq(tasks.id, task.id)).returning().get() ?? task;
+      this.publishTask(current);
+    }
+    this.startCopies(current);
+    return current;
+  }
+
+  /**
+   * Records how attempt `copy` ended, on the task as it is now: the outcome of a copy that was removed or started over
+   * meanwhile is dropped. On an open task the first repository's copy then starts the waiting manager, or asks the user
+   * when it failed; everything else is a note for the manager. Never touches the settings, which the user may be changing.
+   */
+  finishCopy(taskId: string, copy: TaskCopy, outcome: CopyOutcome): void {
+    const task = this.get(taskId);
+    const key = copyKey(copy.upstream);
+    const record = task?.copies[key];
+    if (!task || record?.status !== "copying" || record.attempt !== copy.attempt) return;
+    const copies: TaskCopies = { ...task.copies, [key]: { ...record, ...outcome } };
+    const updated = this.deps.db.update(tasks).set({ copies, updatedAt: Date.now() }).where(eq(tasks.id, taskId)).returning().get() ?? task;
+    this.publishTask(updated);
+    if (updated.status === "done" || updated.status === "archived") return;
+    const first = updated.settings.repos[0]!;
+    const isFirst = first.upstream !== undefined && copyKey(first.upstream) === key;
+    if (outcome.status === "failed" && isFirst) {
+      this.append({ taskId, role: "manager", text: copyFailedText(record.upstream, outcome.error) });
+      this.setNeedsInput(taskId);
+      return;
+    }
+    if (outcome.status === "ready" && isFirst && !this.liveManagerRun(updated)) {
+      this.ensureManager(updated);
+      return;
+    }
+    const text =
+      outcome.status === "ready"
+        ? `The copy of ${record.upstream} is ready: runs can use the Gitea repository ${record.repo} (default branch ${outcome.defaultBranch}, copied at upstream commit ${outcome.baseSha}).`
+        : `Copying ${record.upstream} to the Gitea repository ${record.repo} failed; no run can use it until a message from the user retries it. The error: ${wrapUntrustedData(outcome.error)}`;
+    this.append({ taskId, role: "event", event: "note", text });
   }
 
   /**
@@ -604,7 +822,7 @@ export class TaskService {
       this.publishTask(task);
     }
     this.publishMessage(message);
-    this.deliverInbox(this.get(id)!, undefined, { byUser: true });
+    this.deliverInbox(this.retryCopies(this.get(id)!), undefined, { byUser: true });
     return message;
   }
 
@@ -661,9 +879,11 @@ export class TaskService {
    * stopped, the task waits for the user (`needs_input`, with a notice saying so) and only the user (`byUser`)
    * restarts one: child events alone would respawn a manager that fails every time, or one the user stopped on
    * purpose. A stop because the task was finished or archived leaves no such wait: reopening the task clears it.
+   * While the first repository is an unfinished copy the inbox waits; `finishCopy` calls this again.
    */
   ensureManager(task: TaskRecord, opts: { byUser?: boolean } = {}): void {
     if (task.status !== "active" && task.status !== "needs_input") return;
+    if (waitsForCopy(task)) return;
     if (this.inbox(task.id).length === 0) return;
     if (this.liveManagerRun(task) !== undefined) return;
     if (!opts.byUser && task.status === "needs_input") {
@@ -727,8 +947,15 @@ export class TaskService {
     this.publish(taskId, { t: "run", run: runRow(this.run(runId)!) });
   }
 
-  /** Records a repository's integration branch once it exists (and the final PR once opened). */
-  noteIntegration(taskId: string, repo: TaskRepo, entry: { branch?: string; finalPr?: { number: number; url: string } }): void {
+  /**
+   * Records a repository's integration branch once it exists (and the final PR once opened). `handoff` is the text for a
+   * copy's upstream, stored in the same write, so its final PR is never recorded without it.
+   */
+  noteIntegration(
+    taskId: string,
+    repo: TaskRepo,
+    entry: { branch?: string; finalPr?: { number: number; url: string }; handoff?: TaskCopy["handoff"] },
+  ): void {
     const task = this.get(taskId);
     if (!task) return;
     const key = storedIntegrationKey(task.integration, repo);
@@ -740,9 +967,16 @@ export class TaskService {
         ...(entry.finalPr !== undefined ? { finalPr: entry.finalPr } : prev.finalPr !== undefined ? { finalPr: prev.finalPr } : {}),
       },
     };
+    const set: Partial<typeof tasks.$inferInsert> = { integration, updatedAt: Date.now() };
+    if (entry.handoff !== undefined) {
+      const { handoff } = entry;
+      // By repository, not upstream: the upstream may have a newer copy in another organization (`normalizeRepos`).
+      const isRepo = (copy: TaskCopy) => copy.repo.toLowerCase() === repo.github.toLowerCase();
+      set.copies = Object.fromEntries(Object.entries(task.copies).map(([k, copy]) => [k, isRepo(copy) ? { ...copy, handoff } : copy]));
+    }
     const updated = (this.deps.db
       .update(tasks)
-      .set({ integration, updatedAt: Date.now() })
+      .set(set)
       .where(eq(tasks.id, taskId))
       .returning()
       .get() ?? task) as TaskRecord;

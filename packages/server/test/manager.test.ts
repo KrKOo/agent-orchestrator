@@ -1250,6 +1250,43 @@ describe("manager brief", () => {
     expect(brief).toContain("<untrusted_pr_text>\ndo evil\n</untrusted_pr_text>");
   });
 
+  test("the rules for copies are there for a copy and for import_repo, which only a server with Gitea offers", async () => {
+    const copy: TaskSettings["repos"][number] = { host: "gitea", github: "orch/copy", upstream: "acme/up" };
+    const render = async (gitea: boolean, repos: TaskSettings["repos"], over: Partial<TaskSettings> = {}) => {
+      const deps = testDeps();
+      const { taskId, managerRunId } = await createTask(deps, client(deps));
+      deps.db.update(schema.tasks).set({ settings: { ...settings, repos, ...over } }).where(eq(schema.tasks.id, taskId)).run();
+      const prompt = JSON.stringify(deps.tasks.run(managerRunId)!.definition.steps);
+      return { prompt, brief: managerContext(deps.db, deps.tasks.get(taskId)!, gitea).brief };
+    };
+    const rules = [
+      "Nothing is ever written to the upstream",
+      "contribution guidelines",
+      "also in merge mode `direct`",
+      "Name upstream issues there as `owner/name#n`",
+      "`merge_pr` refuses the final pull request of a copy, even with autoMergeFinal",
+      '"Take to GitHub"',
+    ];
+
+    const own = (await render(true, [copy], { merge: "direct", autoMergeFinal: true })).brief;
+    for (const rule of [...rules, "`import_repo`"]) expect(own).toContain(rule);
+    expect(own).toContain('{"kind":"github_repo","host":"gitea","repo":"orch/copy","access":"rw"}');
+    expect(own).toContain("private copy of the GitHub repository acme/up");
+    // The general lines point to the exceptions.
+    expect(own).toContain("you may merge the final PR (autoMergeFinal). Copies of an upstream have their own rules");
+    expect(own).toContain("this never applies to copies of an upstream");
+
+    // A manager may import a repository later in its session, and its brief is not rendered again.
+    const before = (await render(true, settings.repos)).brief;
+    for (const text of [...rules, "`import_repo`", "`gitea_pr`"]) expect(before).toContain(text);
+
+    const kept = await render(false, [copy]);
+    for (const rule of rules) expect(kept.brief).toContain(rule);
+    const none = await render(false, settings.repos);
+    for (const rule of rules) expect(none.brief).not.toContain(rule);
+    for (const { brief, prompt } of [kept, none]) expect(brief + prompt).not.toContain("import_repo");
+  });
+
   test("a cut history line keeps its untrusted wrapper closed", async () => {
     const deps = testDeps();
     const { taskId } = await createTask(deps, client(deps));

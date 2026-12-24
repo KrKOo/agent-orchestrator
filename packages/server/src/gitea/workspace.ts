@@ -1,4 +1,5 @@
-import { sameRepo, type TaskScratchRepo, type WorkspaceSpec } from "@orch/protocol";
+import { copyKey, sameRepo, type TaskScratchRepo, type WorkspaceSpec } from "@orch/protocol";
+import { createHash } from "node:crypto";
 import type { GiteaConfig } from "../config";
 
 export const GITEA_NOT_CONFIGURED = 'Gitea is not configured on this server (server config "gitea")';
@@ -20,6 +21,23 @@ export function giteaRepoError(config: GiteaConfig, repo: string): string | null
   // Gitea names are case-insensitive.
   if (repo.split("/")[0]!.toLowerCase() === config.org.toLowerCase()) return null;
   return `"${repo}" is not in the configured Gitea organization "${config.org}"`;
+}
+
+/**
+ * Name of task `taskId`'s copy of `upstream` in the configured organization. Derived, so a retry finds the repository
+ * an earlier attempt created, and at most 93 characters (Gitea allows 100). The slug is for people; the hash tells
+ * apart upstreams with the same slug.
+ */
+export function copyRepoName(taskId: string, upstream: string): string {
+  const key = copyKey(upstream);
+  const slug = key.replace(/[^a-z0-9]+/g, "-").replace(/^-/, "").slice(0, 50).replace(/-$/, "");
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 10);
+  return `copy-${taskId.toLowerCase()}-${slug}-${hash}`;
+}
+
+/** Whether `repo` (`owner/name`) is named like some task's copy (`copyRepoName`). */
+export function isCopyRepoName(repo: string): boolean {
+  return /\/copy-[0-9a-z]{26}-[a-z0-9-]+-[0-9a-f]{10}$/i.test(repo);
 }
 
 /**

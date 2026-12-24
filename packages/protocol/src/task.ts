@@ -4,6 +4,7 @@
 import { z } from "zod";
 import {
   BranchName,
+  GitHubRepoName,
   HarnessModels,
   harnessModelErrors,
   INTERVENTION_MESSAGE_ISSUE,
@@ -48,6 +49,9 @@ export function scratchRepoName(taskId: string): string {
  * one, in a `github_repo` workspace the runner clones itself. On Gitea only the latter: a `local_path` run takes its
  * repository from the clone's `origin` and pushes it with GitHub credentials, and `gitea.token` is tied to the run's
  * `github_repo` workspace, so nothing would authorize (or safely perform) a push from a local clone.
+ *
+ * A public GitHub repository nobody here may push to is worked on through a private copy on the server's Gitea: a client
+ * sends it with `copy: true`, and the server stores the Gitea repository it copies it to, with `upstream` set.
  */
 export const TaskRepo = z
   .object({
@@ -63,15 +67,38 @@ export const TaskRepo = z
       .string()
       .refine((p) => p.startsWith("/"), "localPath must be absolute")
       .optional(),
+    /** Request only, never stored: work on a private Gitea copy of this public GitHub repository. */
+    copy: z.boolean().optional(),
+    /** The GitHub repository this Gitea one is the task's copy of. Set by the server; clients only send it back. */
+    upstream: GitHubRepoName.optional(),
   })
   .refine((r) => r.host !== "gitea" || r.localPath === undefined, {
     path: ["localPath"],
     message: "a Gitea repository cannot have a localPath; leave it out, the runner clones the repository itself",
+  })
+  .refine((r) => !r.copy || r.host !== "gitea", { path: ["copy"], message: "only a GitHub repository can be copied" })
+  .refine((r) => !r.copy || r.localPath === undefined, {
+    path: ["localPath"],
+    message: "a repository to copy cannot have a localPath; the runner clones the copy itself",
+  })
+  .refine((r) => r.upstream === undefined || r.host === "gitea", {
+    path: ["upstream"],
+    message: "only a copy on Gitea has an upstream; to copy a GitHub repository, set copy instead",
   });
 export type TaskRepo = z.infer<typeof TaskRepo>;
 
 export function taskRepoRef(repo: TaskRepo): RepoRef {
   return { host: repo.host === "gitea" ? "gitea" : "github", repo: repo.github };
+}
+
+/** The GitHub repository `repo` is (or, with `copy`, will be) a Gitea copy of; null when it is no copy. */
+export function copyUpstream(repo: TaskRepo): string | null {
+  return repo.upstream ?? (repo.copy ? repo.github : null);
+}
+
+/** Key of `upstream`'s entry in `TaskCopies`: GitHub names are case-insensitive. */
+export function copyKey(upstream: string): string {
+  return upstream.toLowerCase();
 }
 
 /**
@@ -94,15 +121,30 @@ export function storedIntegrationKey(integration: TaskIntegration, repo: TaskRep
 
 export const NetworkMode = z.enum(["gateway_only", "allowlist", "open"]);
 
+/** Most repositories one task may have. */
+export const TASK_REPOS_MAX = 10;
+
 export const TaskSettings = z.object({
   /** Repositories the task may touch; the first one is the manager's (read-only) workspace. */
   repos: z
     .array(TaskRepo)
     .min(1, "list at least one repository")
-    .max(10)
+    .max(TASK_REPOS_MAX)
     .superRefine((repos, ctx) => {
       // Two entries of one repository could give it two modes. Several local clones of one were always accepted.
       for (const [i, repo] of repos.entries()) {
+        const upstream = copyUpstream(repo);
+        if (upstream !== null) {
+          // Also next to the upstream itself: work would be split between it and the copy.
+          const same = (other: TaskRepo) => {
+            const source = copyUpstream(other) ?? (other.host === "gitea" ? null : other.github);
+            return source !== null && copyKey(source) === copyKey(upstream);
+          };
+          if (repos.some((other, j) => j !== i && same(other))) {
+            ctx.addIssue({ code: "custom", path: [i], message: `${upstream} is listed more than once; a repository with a copy can only be listed once` });
+            continue;
+          }
+        }
         if (repo.localPath !== undefined) continue;
         if (repos.some((other, j) => j !== i && sameRepo(taskRepoRef(other), taskRepoRef(repo)))) {
           ctx.addIssue({ code: "custom", path: [i], message: `${repo.github} is listed more than once; a repository without localPath can only be listed once` });
@@ -143,6 +185,54 @@ export type TaskIntegration = z.infer<typeof TaskIntegration>;
 /** The task's scratch repository on the server's Gitea (`create_scratch_repo`); `repo` is `owner/name`, `url` its page. */
 export const TaskScratchRepo = z.object({ repo: z.string(), url: z.string(), defaultBranch: z.string() });
 export type TaskScratchRepo = z.infer<typeof TaskScratchRepo>;
+
+const CommitSha = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "invalid commit sha");
+
+/** The private Gitea copy of one upstream; no run works on it before it is `ready`. */
+export const TaskCopy = z.object({
+  /** `owner/name` on GitHub. */
+  upstream: z.string(),
+  /** `owner/name` on the server's Gitea. */
+  repo: z.string(),
+  status: z.enum(["copying", "ready", "failed"]),
+  /** New each time copying starts over, so the outcome of an earlier attempt is not taken for this one's. */
+  attempt: z.string(),
+  /** `failed`: why. May quote git and the hosts. */
+  error: z.string().optional(),
+  /** `ready`: the default branch, and the upstream commit it was copied at. */
+  defaultBranch: BranchName.optional(),
+  baseSha: CommitSha.optional(),
+  /** Text for the upstream pull request, once the work on the copy is finished (see `TaskHandoff`). */
+  handoff: z.object({ title: z.string().min(1), body: z.string() }).optional(),
+});
+export type TaskCopy = z.infer<typeof TaskCopy>;
+
+/**
+ * A task's copies by `copyKey` of the upstream. A `ready` one stays when its repository leaves the task: it exists. One in
+ * a Gitea organization the server used before is kept as `gitea:owner/name` once the upstream has a newer copy.
+ */
+export const TaskCopies = z.record(z.string(), TaskCopy);
+export type TaskCopies = z.infer<typeof TaskCopies>;
+
+/** Finished work on a copy, ready for the user to take to the upstream, where the orchestrator cannot push. */
+export const TaskHandoff = z.object({
+  /** `owner/name` on GitHub. */
+  upstream: GitHubRepoName,
+  /** Title and body for the upstream pull request. */
+  title: z.string().min(1),
+  body: z.string(),
+  /** Upstream commit that was copied; the patch applies to it. */
+  baseSha: CommitSha,
+  /** The upstream's default branch. */
+  defaultBranch: BranchName,
+  /** Suggested branch name for the user's fork. */
+  branch: BranchName,
+  /** Name of the patch file, not its text. */
+  patchFile: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/, "patchFile must be a plain file name"),
+  /** The final pull request on Gitea. */
+  prUrl: z.url({ protocol: /^https?$/, error: "prUrl must be an http(s) URL" }),
+});
+export type TaskHandoff = z.infer<typeof TaskHandoff>;
 
 /**
  * What an `event` message reports: a child run finished, waits on an intervention or permission the manager
@@ -256,7 +346,9 @@ export function wrapUntrustedData(text: string): string {
 /** A task repository named by a tool call. Without `host` the name alone must identify it. */
 const REPO_ARGS = {
   repo: z.string().regex(REPO_RE, 'repo must be "owner/name"'),
-  host: RepoHost.optional().describe("Where repo lives; only needed when the task has a repository of that name on both GitHub and Gitea"),
+  host: RepoHost.optional().describe(
+    "Where repo lives; only needed when the task has a repository of that name on both GitHub and Gitea, or (get_issue) when the GitHub upstream of a copy and a Gitea repository share the name",
+  ),
 };
 const IssueNumber = z.number().int().min(1);
 
@@ -281,7 +373,9 @@ export const MANAGER_TOOL_ARGS = {
     base: z
       .enum(["integration", "default"])
       .optional()
-      .describe("Branch code runs start from and open PRs into: the task integration branch or the default branch"),
+      .describe(
+        "Branch code runs start from and open PRs into: the task integration branch or the default branch; copies of an upstream always use the integration branch",
+      ),
   }),
   list_runs: z.object({}),
   get_run: z.object({ runId: z.string().min(1) }),
@@ -293,6 +387,7 @@ export const MANAGER_TOOL_ARGS = {
   cancel_run: z.object({ runId: z.string().min(1) }),
   retry_run: z.object({ runId: z.string().min(1), fromStepId: z.string().min(1).optional() }),
   create_scratch_repo: z.object({}),
+  import_repo: z.object({ repo: GitHubRepoName.describe('Public GitHub repository, "owner/name"') }),
   create_issue: z.object({ ...REPO_ARGS, title: z.string().min(1).max(256), body: z.string().max(60_000) }),
   get_issue: z.object({ ...REPO_ARGS, number: IssueNumber }),
   comment_issue: z.object({ ...REPO_ARGS, number: IssueNumber, body: z.string().min(1).max(60_000) }),
@@ -322,7 +417,7 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   create_flow:
     "Save a new flow for this task. Its workspace must be the one your brief lists for a task repository (kind local_path inside its local clone, or kind github_repo when the runner clones it), or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
   start_run:
-    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
   list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
   get_run: "Get one child run with its step statuses, (truncated) outputs and pushed scratch branch.",
   respond_intervention:
@@ -332,15 +427,18 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   retry_run: "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId.",
   create_scratch_repo:
     "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
+  import_repo:
+    "Add a private Gitea copy of a public GitHub repository to this task, to work on it without ever writing to it. Returns at once with the copy's name and status; an event tells you when copying is done or failed, and no run can use the copy before. A repeat call returns the current status and does not retry a failed copy.",
   create_issue: "Create an issue in a task repository (GitHub or Gitea).",
-  get_issue: "Read an issue of a task repository; on Gitea with its latest comments.",
+  get_issue:
+    "Read an issue of a task repository, on Gitea with its latest comments, or of the GitHub upstream of one of the task's copies (the only tool that takes an upstream).",
   comment_issue: "Comment on an issue or pull request of a task repository.",
   get_pr_status: "Pull request state: mergeable, mergeable_state, head/base branches and check results.",
-  merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch.",
+  merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch. Never merges the final PR of a copy of an upstream.",
   resolve_conflicts:
     "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes. On Gitea it re-reads the PR first and only starts when it is still dirty or behind, or unknown and outdated (use it then when merge_pr was refused).",
   open_final_pr:
-    "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue.",
+    "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue. On a copy of an upstream, title and body are also the text of the pull request the user opens upstream: write them for its maintainers. A repeat call there updates that text, not the PR.",
   ask_user: "Ask the user a question (optionally with choice buttons). Their answer arrives as a user message.",
   complete_task: "Mark the task done with a short summary for the user.",
 };
@@ -358,6 +456,7 @@ export const ManagerToolCall = z.discriminatedUnion("name", [
   z.object({ name: z.literal("cancel_run"), args: MANAGER_TOOL_ARGS.cancel_run }),
   z.object({ name: z.literal("retry_run"), args: MANAGER_TOOL_ARGS.retry_run }),
   z.object({ name: z.literal("create_scratch_repo"), args: MANAGER_TOOL_ARGS.create_scratch_repo }),
+  z.object({ name: z.literal("import_repo"), args: MANAGER_TOOL_ARGS.import_repo }),
   z.object({ name: z.literal("create_issue"), args: MANAGER_TOOL_ARGS.create_issue }),
   z.object({ name: z.literal("get_issue"), args: MANAGER_TOOL_ARGS.get_issue }),
   z.object({ name: z.literal("comment_issue"), args: MANAGER_TOOL_ARGS.comment_issue }),

@@ -7,6 +7,9 @@ import { createApp, createDeps } from "./app";
 import { loadServerConfig, type ServerConfig } from "./config";
 import { createDb, schema } from "./db";
 
+/** How long a shutdown waits for running repository copies to remove their temp dirs. */
+const COPY_CLEANUP_MS = 5_000;
+
 const USAGE = `Usage:
   bun packages/server/src/main.ts [serve]
   bun packages/server/src/main.ts runner-token create --name <name> [--labels a,b] [--owner <login>]
@@ -24,19 +27,22 @@ function serve(config: ServerConfig): void {
   const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, websocket });
   deps.scheduler.start();
   deps.scheduler.kick();
+  deps.copies.resume();
   void deps.matrix?.start();
   console.log(
     `[server] listening on http://${config.host}:${server.port} (public ${config.publicUrl}, data ${config.dataDir}, auth ${config.auth.mode})`,
   );
-  const shutdown = (): void => {
+  const shutdown = async (): Promise<void> => {
     deps.scheduler.stop();
     deps.matrix?.stop();
     void server.stop(true);
+    // What is left after that (a large clone) goes at the next start.
+    await Promise.race([deps.copies.stop(), Bun.sleep(COPY_CLEANUP_MS)]);
     deps.db.$client.close();
     process.exit(0);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }
 
 function createRunnerToken(config: ServerConfig, argv: string[]): void {

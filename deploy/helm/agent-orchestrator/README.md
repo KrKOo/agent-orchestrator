@@ -250,7 +250,9 @@ Set `config.git` (`authorName`, `authorEmail`) for flows that commit: the runner
   stays open (API server, orchestrator server, GitHub, model providers).
 - **Sandbox baseline**: a deny-all policy for every `orch.role=sandbox` pod; policies are additive, so it only
   matters if a per-run policy is missing.
-- **Server** (`server.networkPolicy.enabled`): ingress on 7800 from the chart's runner pods and `ingressFrom`.
+- **Server** (`server.networkPolicy.enabled`): ingress on 7800 from the chart's runner pods and `ingressFrom`. Egress stays
+  open; task repositories with `copy: true` need github.com and the Gitea `url` from this pod, and room for a bare clone
+  in its `/tmp`.
 - **Gitea** (`gitea.networkPolicy.enabled`): ingress on 3000 from the chart's server pod, its runner pods (runners'
   namespace and runner pod labels together, so sandbox and egress pods do not match) and
   `gitea.networkPolicy.ingressFrom`.
@@ -419,8 +421,8 @@ the token can reach): the server holds one token and hands it to runners for clo
 
 1. Bot user: `$kg admin user create --username orch-bot --email orch-bot@<domain> --random-password`
 2. As admin in the web UI: organization `orch`, a team (e.g. `runners`) with **Write** permission on **selected
-   repositories only** and the right to create repositories (task scratch repositories), `orch-bot` in it, and only the
-   repos flows need.
+   repositories only** and the right to create repositories (task scratch repositories and copies of upstream
+   repositories), `orch-bot` in it, and only the repos flows need.
 3. The server's token (scopes: [`deploy/gitea/README.md#server-token`](../../gitea/README.md#server-token)):
 
    ```sh

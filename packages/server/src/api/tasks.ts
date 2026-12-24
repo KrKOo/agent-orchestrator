@@ -3,6 +3,7 @@
 import { CreateTaskBody, PostTaskMessageBody, UpdateTaskBody } from "@orch/protocol";
 import { Hono } from "hono";
 import type { AppDeps } from "../deps";
+import { HandoffError, handoffPatch, taskHandoff } from "../handoff";
 import { TaskError } from "../tasks";
 import { issueMessages, readJson } from "./util";
 
@@ -64,6 +65,36 @@ export function taskRoutes(deps: AppDeps): Hono {
       if (!(err instanceof TaskError)) throw err;
       if (err.code === "not_found") return c.json({ error: err.message }, 404);
       return c.json({ error: err.message }, err.code === "archived" ? 409 : 400);
+    }
+  });
+
+  /** `TaskHandoff` of the finished work on the copy of `?upstream=owner/name`. */
+  app.get("/:id/handoff", (c) => {
+    try {
+      return c.json(taskHandoff(deps, c.req.param("id")!, c.req.query("upstream")));
+    } catch (err) {
+      if (!(err instanceof HandoffError)) throw err;
+      return c.json({ error: err.message }, err.status);
+    }
+  });
+
+  /** The patch of the same work, as a file. */
+  app.get("/:id/handoff/patch", async (c) => {
+    // `Bun.serve` closes a request that is silent for 10 seconds, and Gitea may need minutes. Hono passes the server as
+    // `env`; `app.request()` in tests has none.
+    const server = c.env as { timeout?: (req: Request, seconds: number) => void } | undefined;
+    server?.timeout?.(c.req.raw, 0);
+    try {
+      const { patch, patchFile } = await handoffPatch(deps, c.req.param("id")!, c.req.query("upstream"));
+      return c.body(patch, 200, {
+        "Content-Type": "text/x-patch",
+        "Content-Disposition": `attachment; filename="${patchFile}"`,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      });
+    } catch (err) {
+      if (!(err instanceof HandoffError)) throw err;
+      return c.json({ error: err.message }, err.status);
     }
   });
 

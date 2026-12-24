@@ -8,6 +8,7 @@ import type {
   RunOverrides,
   RunStatus,
   StepStatus,
+  TaskCopies,
   TaskEventKind,
   TaskIntegration,
   TaskScratchRepo,
@@ -156,6 +157,8 @@ export const tasks = sqliteTable("tasks", {
   integration: text("integration", { mode: "json" }).$type<TaskIntegration>().notNull(),
   /** Gitea scratch repository, once `create_scratch_repo` made it. */
   scratchRepo: text("scratch_repo", { mode: "json" }).$type<TaskScratchRepo>(),
+  /** Gitea copies of the task's upstream repositories, by `copyKey`. */
+  copies: text("copies", { mode: "json" }).$type<TaskCopies>().notNull().default({}),
   /** Highest `task_messages.seq` the manager consumed (`manager.consumed`); later user/event rows are its inbox. */
   inboxAckedSeq: integer("inbox_acked_seq").notNull().default(0),
   /** Current (or last) manager run. */

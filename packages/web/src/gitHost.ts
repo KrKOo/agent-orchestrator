@@ -1,5 +1,15 @@
 // Pure helpers for where a flow's repository lives: GitHub or the server's own Gitea.
-import { type FlowDefinition, type GiteaInfo, type GitHubRepoWorkspace, type RepoHost, STEP_KINDS, type StepKind, type TaskRepo } from "@orch/protocol";
+import {
+  copyUpstream,
+  type FlowDefinition,
+  type GiteaInfo,
+  GitHubRepoName,
+  type GitHubRepoWorkspace,
+  type RepoHost,
+  STEP_KINDS,
+  type StepKind,
+  type TaskRepo,
+} from "@orch/protocol";
 
 type Workspace = FlowDefinition["workspace"];
 type GiteaWorkspace = GitHubRepoWorkspace & { host: "gitea" };
@@ -60,11 +70,24 @@ export function convertPrSteps(before: FlowDefinition, after: FlowDefinition): F
   };
 }
 
-/** `repo` moved to `host`. A local clone only works for GitHub (the server refuses one on Gitea), so its path goes. */
+/** `repo` moved to `host`. Only GitHub repositories have a local clone or can be copied, so both settings go on Gitea. */
 export function withRepoHost(repo: TaskRepo, host: RepoHost): TaskRepo {
   if (host !== "gitea") return { ...repo, host };
-  const { localPath: _, ...rest } = repo;
+  const { localPath: _path, copy: _copy, ...rest } = repo;
   return { ...rest, host };
+}
+
+/** `repo` with work on a private copy turned on or off. The runner clones the copy itself, so a local clone's path goes. */
+export function withCopy(repo: TaskRepo, on: boolean): TaskRepo {
+  const { copy: _copy, ...plain } = repo;
+  if (!on) return plain;
+  const { localPath: _path, ...rest } = plain;
+  return { ...rest, copy: true };
+}
+
+/** Name of a task's repository in lists: a copy goes by its upstream. */
+export function taskRepoLabel(repo: TaskRepo): string {
+  return copyUpstream(repo) ?? (repo.host === "gitea" ? `gitea: ${repo.github}` : repo.github);
 }
 
 /** `url` when a browser may open it as a link (http(s)), else null: never a `javascript:` href. */
@@ -74,7 +97,12 @@ export function httpUrl(url: string): string | null {
   return protocol === "http:" || protocol === "https:" ? url : null;
 }
 
-const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
+export const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
+
+/** Page of `name` (`owner/name`) on GitHub; null when it is no repository name. */
+export function githubRepoUrl(name: string): string | null {
+  return GitHubRepoName.safeParse(name).success ? `https://github.com/${encodePath(name)}` : null;
+}
 
 /** Page (and, with `.git`, clone URL) of `repo` (`owner/name`) on the server's Gitea; null without one. */
 export function repoUrl(gitea: GiteaInfo | null | undefined, repo: string): string | null {

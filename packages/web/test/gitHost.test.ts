@@ -1,7 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { type FlowDefinition, FlowDefinition as FlowDefinitionSchema, type FlowDefinitionInput, STEP_KINDS } from "@orch/protocol";
 import { withTrigger, withWorkspaceKind } from "../src/components/InputsPanel";
-import { branchUrl, hostOptions, httpUrl, isGitea, pullNumber, pullUrl, repoUrl, stepKindsFor, withRepoHost, workspaceLabel } from "../src/gitHost";
+import {
+  branchUrl,
+  githubRepoUrl,
+  hostOptions,
+  httpUrl,
+  isGitea,
+  pullNumber,
+  pullUrl,
+  repoUrl,
+  stepKindsFor,
+  taskRepoLabel,
+  withCopy,
+  withRepoHost,
+  workspaceLabel,
+} from "../src/gitHost";
 
 const GITEA = { url: "https://git.test/prefix", org: "orch" };
 
@@ -89,6 +103,33 @@ test("withRepoHost drops the local clone on Gitea, where the server refuses one"
   const local = { host: "github", github: "orch/app", localPath: "/src/app" } as const;
   expect(withRepoHost(local, "gitea")).toStrictEqual({ host: "gitea", github: "orch/app" });
   expect(withRepoHost(local, "github")).toStrictEqual(local);
+});
+
+describe("private copies", () => {
+  test("only GitHub repositories are copied: a switch to Gitea drops the setting", () => {
+    const copy = { host: "github", github: "acme/app", copy: true } as const;
+    expect(withRepoHost(copy, "gitea")).toStrictEqual({ host: "gitea", github: "acme/app" });
+    expect(withRepoHost(copy, "github")).toStrictEqual(copy);
+  });
+
+  test("turning a copy on drops the local clone, turning it off leaves no key", () => {
+    const copy = withCopy({ host: "github", github: "acme/app", localPath: "/src/app" }, true);
+    expect(copy).toStrictEqual({ host: "github", github: "acme/app", copy: true });
+    expect(withCopy(copy, false)).toStrictEqual({ host: "github", github: "acme/app" });
+  });
+
+  test("a copy is listed under its upstream", () => {
+    expect(taskRepoLabel({ host: "github", github: "acme/app" })).toBe("acme/app");
+    expect(taskRepoLabel({ host: "gitea", github: "orch/app" })).toBe("gitea: orch/app");
+    expect(taskRepoLabel({ host: "gitea", github: "orch/copy-01-app-ab", upstream: "acme/app" })).toBe("acme/app");
+  });
+});
+
+test("githubRepoUrl links repository names only", () => {
+  expect(githubRepoUrl("acme/my.app")).toBe("https://github.com/acme/my.app");
+  for (const name of ["", "acme", "acme/app/pulls", "../app", "acme/..", "acme/app?x", "acme/a b", "https://evil.test/a"]) {
+    expect(githubRepoUrl(name)).toBeNull();
+  }
 });
 
 describe("Gitea links", () => {

@@ -2,6 +2,7 @@ import { validateFlow, type FlowDefinition, type RunnerCapabilities, type Server
 import { ulid } from "ulid";
 import { createDeps } from "../src/app";
 import { parseServerConfig } from "../src/config";
+import type { CopyOptions } from "../src/copies";
 import { createDb, schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { GitHubApi } from "../src/github/api";
@@ -22,6 +23,8 @@ export function testDeps(
     matrixFetch?: typeof fetch;
     /** `fetch` of the Gitea API client (needs a `gitea` entry in `config`). */
     giteaFetch?: typeof fetch;
+    /** Remotes and limits of repository copies; without it, copies would try the real GitHub. */
+    copies?: Partial<CopyOptions>;
   } = {},
 ): AppDeps {
   const config = parseServerConfig({ dataDir: "/nonexistent", ...opts.config }, "/");
@@ -33,6 +36,7 @@ export function testDeps(
     ...(opts.fetch ? { github: new GitHubApi(opts.fetch, TEST_API, TEST_WEB) } : {}),
     ...(opts.matrixFetch ? { matrixFetch: opts.matrixFetch } : {}),
     ...(opts.giteaFetch ? { giteaFetch: opts.giteaFetch, giteaRecheckMs: 0 } : {}),
+    ...(opts.copies ? { copies: opts.copies } : {}),
   });
 }
 

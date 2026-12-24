@@ -1,29 +1,30 @@
-import type {
-  ApiError,
-  Catalog,
-  CreateRunnerTokenResponse,
-  CreateTaskBody,
-  ElicitationAction,
-  FlowDefinitionInput,
-  FlowRow,
-  FsListResult,
-  GiteaInfo,
-  InterventionAction,
-  LoginBody,
-  MeResponse,
-  PostTaskMessageInput,
-  RunDetail,
-  RunEvent,
-  RunnerRow,
-  RunRow,
-  RunStatus,
-  SetRunHandlerBody,
-  SetRunModelsBody,
-  TaskDetail,
-  TaskMessage,
-  TaskRow,
-  ThemesResponse,
-  UpdateTaskBody,
+import {
+  type ApiError,
+  type Catalog,
+  type CreateRunnerTokenResponse,
+  type CreateTaskBody,
+  type ElicitationAction,
+  type FlowDefinitionInput,
+  type FlowRow,
+  type FsListResult,
+  type GiteaInfo,
+  type InterventionAction,
+  type LoginBody,
+  type MeResponse,
+  type PostTaskMessageInput,
+  type RunDetail,
+  type RunEvent,
+  type RunnerRow,
+  type RunRow,
+  type RunStatus,
+  type SetRunHandlerBody,
+  type SetRunModelsBody,
+  type TaskDetail,
+  TaskHandoff,
+  type TaskMessage,
+  type TaskRow,
+  type ThemesResponse,
+  type UpdateTaskBody,
 } from "@orch/protocol";
 
 export const LOGIN_PATH = "/auth/login";
@@ -44,30 +45,37 @@ export class ApiRequestError extends Error {
   }
 }
 
-/** `authRedirect: false` keeps a 401 from leaving the page (the login form's own wrong-credentials answer). */
-async function request<T>(method: string, path: string, body?: unknown, opts: { authRedirect?: boolean } = {}): Promise<T> {
+interface RequestOptions {
+  /** `false` keeps a 401 from leaving the page (the login form's own wrong-credentials answer). */
+  authRedirect?: boolean;
+}
+
+/** The body as JSON; undefined when it is empty or something else. */
+async function readJson(res: Response): Promise<unknown> {
+  const text = await res.text();
+  try {
+    return text ? JSON.parse(text) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The 2xx response, its body unread; anything else throws an `ApiRequestError`. */
+async function send(method: string, path: string, body?: unknown, opts: RequestOptions = {}): Promise<Response> {
   const res = await fetch(path, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  let data: unknown = undefined;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = undefined;
-    }
-  }
+  if (res.ok) return res;
   if (res.status === 401 && opts.authRedirect !== false) redirectToLogin();
-  if (!res.ok) {
-    const err = (data ?? {}) as ApiError;
-    const errors = err.errors ?? [];
-    throw new ApiRequestError(res.status, err.error ?? errors[0] ?? `${res.status} ${res.statusText || "error"}`, errors);
-  }
-  return data as T;
+  const err = ((await readJson(res)) ?? {}) as ApiError;
+  const errors = err.errors ?? [];
+  throw new ApiRequestError(res.status, err.error ?? errors[0] ?? `${res.status} ${res.statusText || "error"}`, errors);
+}
+
+async function request<T>(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<T> {
+  return (await readJson(await send(method, path, body, opts))) as T;
 }
 
 const enc = encodeURIComponent;
@@ -136,6 +144,17 @@ export const api = {
   getTaskMessages: (id: string, afterSeq: number) =>
     request<TaskMessage[]>("GET", `/api/tasks/${enc(id)}/messages?afterSeq=${afterSeq}`),
   getTaskRuns: (id: string) => request<RunRow[]>("GET", `/api/tasks/${enc(id)}/runs`),
+  /** Finished work on the copy of `upstream` (404: no such copy, 409: no final pull request yet). */
+  taskHandoff: async (id: string, upstream: string): Promise<TaskHandoff> => {
+    // Parsed, not cast: its values end up in shell commands the user runs.
+    const parsed = TaskHandoff.safeParse(await request("GET", `/api/tasks/${enc(id)}/handoff?upstream=${enc(upstream)}`));
+    if (parsed.success) return parsed.data;
+    const issues = parsed.error.issues.map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message));
+    throw new Error(`The server sent an invalid answer (${issues.join("; ")})`);
+  },
+  /** Fetched instead of linked: a download link would save an error answer as the patch. */
+  taskPatch: async (id: string, upstream: string): Promise<Blob> =>
+    (await send("GET", `/api/tasks/${enc(id)}/handoff/patch?upstream=${enc(upstream)}`)).blob(),
 
   listRunners: () => request<RunnerRow[]>("GET", "/api/runners"),
   createRunnerToken: (name: string, labels: string[]) =>

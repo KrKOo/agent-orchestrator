@@ -496,6 +496,111 @@ const def = (workspace: Record<string, unknown> = {}): FlowDefinition =>
     steps: [{ id: "p", name: "P", kind: "prompt", prompt: "x" }],
   });
 
+describe("GiteaApi.getPullDiff", () => {
+  const PATCH = Buffer.concat([Buffer.from("diff --git a/x b/x\nGIT binary patch\n"), Buffer.from([0xff, 0x00, 0xfe, 0xe9, 0x0d, 0x0a])]);
+  const at = (respond: () => Response) => {
+    const gitea = fakeGitea(respond);
+    return { api: new GiteaApi(URL_BASE, TOKEN, gitea.fetch), calls: gitea.calls };
+  };
+  /** `PATCH` in chunks, so without a `Content-Length`. */
+  const chunked = () =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          for (const byte of PATCH) c.enqueue(new Uint8Array([byte]));
+          c.close();
+        },
+      }),
+    );
+
+  /** Runs `fn` with a client of a server that answers over a real connection. */
+  async function served(respond: (req: Request) => Response | Promise<Response>, fn: (api: GiteaApi) => Promise<void>): Promise<void> {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: respond });
+    try {
+      await fn(new GiteaApi(`http://127.0.0.1:${server.port}`, TOKEN));
+    } finally {
+      await server.stop(true);
+    }
+  }
+
+  test("returns the exact bytes of the binary diff", async () => {
+    for (const respond of [() => new Response(PATCH), chunked]) {
+      const { api, calls } = at(respond);
+      expect((await api.getPullDiff("orch/app", 7)).equals(PATCH)).toBe(true);
+      expect(calls).toEqual([{ method: "GET", url: `${URL_BASE}/api/v1/repos/orch/app/pulls/7.diff?binary=true`, auth: `token ${TOKEN}`, body: null }]);
+    }
+    expect(await at(() => new Response("")).api.getPullDiff("orch/app", 7)).toHaveLength(0);
+  });
+
+  test("the size limit holds with and without Content-Length", async () => {
+    for (const respond of [() => new Response(PATCH, { headers: { "Content-Length": String(PATCH.length) } }), chunked]) {
+      expect((await failure(at(respond).api.getPullDiff("orch/app", 7, { maxBytes: PATCH.length - 1 }))).message).toContain("larger than");
+      expect(await at(respond).api.getPullDiff("orch/app", 7, { maxBytes: PATCH.length })).toHaveLength(PATCH.length);
+    }
+  });
+
+  test("anything but a complete patch is an error, and no error carries the token", async () => {
+    const responses: (() => Response)[] = [
+      () => new Response("<html>sign in</html>\n"),
+      () => new Response("diff --git a/x b/x\n+cut o"),
+      () => Response.json({ message: `bad token ${TOKEN}` }, { status: 401 }),
+      () => new Response(`${"x".repeat(495)}${TOKEN}`, { status: 502 }),
+      () => {
+        throw new Error(`connect failed with ${TOKEN}`);
+      },
+    ];
+    for (const respond of responses) {
+      const err = await failure(at(respond).api.getPullDiff("orch/app", 7));
+      expect(err.message).toStartWith("Gitea GET /repos/orch/app/pulls/7.diff");
+      expect(err.message).not.toContain(TOKEN.slice(0, 5));
+      expect(err.code).toBeNull();
+    }
+    expect(await failure(at(() => Response.json({ message: "gone" }, { status: 404 })).api.getPullDiff("orch/app", 7))).toMatchObject({ code: "not_found" });
+  });
+
+  test("the deadline covers the wait for the response and its body", async () => {
+    const stalledBody = () => new Response(new ReadableStream({ start: (c) => c.enqueue(PATCH) }));
+    for (const respond of [() => new Promise<Response>(() => {}), stalledBody]) {
+      await served(respond, async (api) => {
+        expect(await failure(api.getPullDiff("orch/app", 7, { timeoutMs: 100 }))).toMatchObject({ code: "timeout", status: 0 });
+      });
+    }
+  });
+
+  test("a connection dropped mid-body is an error, also right after a newline", async () => {
+    for (const head of [`Content-Length: ${PATCH.length + 50}\r\n\r\n`, `Transfer-Encoding: chunked\r\n\r\n${PATCH.length.toString(16)}\r\n`]) {
+      const server = Bun.listen({
+        port: 0,
+        hostname: "127.0.0.1",
+        socket: {
+          data(socket) {
+            socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\n${head}`), PATCH]));
+            socket.end();
+          },
+        },
+      });
+      try {
+        const err = await failure(new GiteaApi(`http://127.0.0.1:${server.port}`, TOKEN).getPullDiff("orch/app", 7));
+        expect(err).toMatchObject({ code: null, message: expect.stringContaining("failed") });
+      } finally {
+        server.stop(true);
+      }
+    }
+  });
+
+  test("a redirect is refused, not followed", async () => {
+    const paths: string[] = [];
+    const respond = (req: Request) => {
+      paths.push(new URL(req.url).pathname);
+      return paths.length === 1 ? Response.redirect("/elsewhere", 302) : new Response(PATCH);
+    };
+    await served(respond, async (api) => {
+      await failure(api.getPullDiff("orch/app", 7));
+      expect(paths).toEqual(["/api/v1/repos/orch/app/pulls/7.diff"]);
+    });
+  });
+});
+
 describe("gitea runner RPCs", () => {
   type Host = "github" | "gitea";
   const tokenCall = (runId: string, repo = "orch/app", access: "read" | "write" = "write", host: Host = "gitea") =>

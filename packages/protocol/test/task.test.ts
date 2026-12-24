@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AssignedRun,
+  copyUpstream,
   integrationBranch,
   integrationKey,
   isSafeBranch,
@@ -10,9 +11,11 @@ import {
   RunOverrides,
   sameRepo,
   ServerMessage,
+  TaskCopy,
   storedIntegrationKey,
   type TaskRepo,
   taskRepoRef,
+  TaskHandoff,
   TaskSettings,
   wrapUntrustedData,
 } from "../src";
@@ -97,6 +100,51 @@ describe("task repositories", () => {
     expect(local.error?.issues[0]).toMatchObject({ path: ["repos", 0, "localPath"], message: expect.stringContaining("runner clones") });
   });
 
+  test("only a GitHub repository without a clone can be copied, and only a Gitea one is a copy", () => {
+    const copy = repos({ github: "acme/app", copy: true }).data!.repos[0]!;
+    const stored = repos({ host: "gitea", github: "orch/copy", upstream: "acme/app" }).data!.repos[0]!;
+    expect([copy, stored, { host: "github" as const, github: "acme/app" }].map(copyUpstream)).toEqual(["acme/app", "acme/app", null]);
+    expect(repos({ host: "gitea", github: "orch/app", copy: true }).success).toBe(false);
+    expect(repos({ github: "acme/app", copy: true, localPath: "/a" }).success).toBe(false);
+    expect(repos({ github: "acme/app", upstream: "acme/other" }).success).toBe(false);
+    expect(repos({ github: "acme/app", copy: true, upstream: "acme/app" }).success).toBe(false);
+    expect(repos({ host: "gitea", github: "orch/copy", upstream: "acme/.." }).success).toBe(false);
+  });
+
+  test("an upstream is listed once, in whatever form", () => {
+    const copy = { github: "acme/app", copy: true };
+    const stored = { host: "gitea", github: "orch/copy", upstream: "Acme/App" };
+    const forms = [copy, stored, { github: "ACME/app" }, { github: "acme/app", localPath: "/a" }];
+    for (const a of [copy, stored]) for (const b of forms) expect(repos(a, b).success).toBe(false);
+    // A Gitea repository of the upstream's name is another repository.
+    expect(repos(copy, { host: "gitea", github: "acme/app" }, { github: "acme/other", copy: true }).success).toBe(true);
+  });
+
+  test("a handoff names its patch file and needs every field", () => {
+    const handoff = {
+      upstream: "acme/app",
+      title: "Fix the parser",
+      body: "Why and how.",
+      baseSha: "a".repeat(40),
+      defaultBranch: "main",
+      branch: "fix-parser",
+      patchFile: "app.patch",
+      prUrl: "https://git.test/orch/copy/pulls/1",
+    };
+    expect(TaskHandoff.parse(handoff)).toEqual(handoff);
+    for (const key of Object.keys(handoff)) expect(TaskHandoff.safeParse({ ...handoff, [key]: undefined }).success).toBe(false);
+    for (const patchFile of ["../app.patch", "diff --git a/x b/x\n"]) expect(TaskHandoff.safeParse({ ...handoff, patchFile }).success).toBe(false);
+    for (const prUrl of ["javascript:alert(1)", "orch/copy/pulls/1"]) expect(TaskHandoff.safeParse({ ...handoff, prUrl }).success).toBe(false);
+  });
+
+  test("a copy may carry the text of its handoff", () => {
+    const copy = { upstream: "acme/app", repo: "orch/copy", status: "ready", attempt: "1" };
+    const handoff = { title: "Fix the parser", body: "" };
+    expect(TaskCopy.parse(copy)).not.toHaveProperty("handoff");
+    expect(TaskCopy.parse({ ...copy, handoff }).handoff).toEqual(handoff);
+    expect(TaskCopy.safeParse({ ...copy, handoff: { title: "Fix the parser" } }).success).toBe(false);
+  });
+
   test("comparison and integration keys go by host and name; stored entries without a host are GitHub", () => {
     const stored = { github: "acme/app", localPath: "/src/app" } as TaskRepo;
     const gitea: TaskRepo = { host: "gitea", github: "acme/app" };
@@ -124,6 +172,12 @@ describe("ManagerToolCall", () => {
     expect(ManagerToolCall.safeParse({ name: "merge_pr", args: { repo: "acme/app", number: 0 } }).success).toBe(false);
     expect(ManagerToolCall.safeParse({ name: "shell", args: {} }).success).toBe(false);
     expect(ManagerToolCall.safeParse({ name: "ask_user", args: { question: "Pick", choices: [{ id: "a", label: "A" }] } }).success).toBe(false);
+  });
+
+  test("import_repo takes one GitHub owner/name", () => {
+    const parse = (args: unknown) => ManagerToolCall.safeParse({ name: "import_repo", args });
+    expect(parse({ repo: "acme/app" }).data).toEqual({ name: "import_repo", args: { repo: "acme/app" } });
+    for (const repo of ["https://github.com/acme/app", "acme", "acme/..", undefined]) expect(parse({ repo }).success).toBe(false);
   });
 
   test("respond_intervention: a message needs a session and text, like the REST body", () => {

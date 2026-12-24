@@ -53,6 +53,7 @@ export function taskRow(r: typeof schema.tasks.$inferSelect): TaskRow {
     settings: r.settings,
     integration: r.integration,
     scratchRepo: r.scratchRepo,
+    copies: r.copies,
     managerRunId: r.managerRunId,
     inboxAckedSeq: r.inboxAckedSeq,
     createdAt: r.createdAt,

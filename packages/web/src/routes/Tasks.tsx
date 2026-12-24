@@ -9,12 +9,13 @@ import { ApiRequestError, api, errorMessage } from "../api";
 import { PathPicker } from "../components/PathPicker";
 import { HarnessModelPickers } from "../components/ModelPickers";
 import { useToast } from "../components/Toast";
-import { withRepoHost } from "../gitHost";
+import { taskRepoLabel, withCopy, withRepoHost } from "../gitHost";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
+import { reduceGitHubUrl } from "../upstream";
 
 /**
- * One repo row of the form: `owner/name` and, on GitHub, optionally the host path of a local clone. The host select
- * only shows when the server has a Gitea.
+ * One repo row of the form: `owner/name` and, on GitHub, optionally the host path of a local clone or work on a private
+ * copy. The host select and the copy checkbox only show when the server has a Gitea.
  */
 function RepoRow({
   repo,
@@ -47,10 +48,10 @@ function RepoRow({
         aria-label={repo.host === "gitea" ? "Gitea repository" : "GitHub repository"}
         className="mono"
         value={repo.github}
-        onChange={(e) => onChange({ ...repo, github: e.target.value })}
+        onChange={(e) => onChange({ ...repo, github: repo.host === "gitea" ? e.target.value : reduceGitHubUrl(e.target.value) })}
       />
-      {repo.host === "gitea" ? (
-        <span className="grow small muted">cloned by the runner</span>
+      {repo.host === "gitea" || repo.copy ? (
+        <span className="grow small muted">{repo.copy ? "copied to Gitea" : "cloned by the runner"}</span>
       ) : (
         <>
           <input
@@ -69,6 +70,25 @@ function RepoRow({
       <button type="button" className="icon-btn" aria-label="Remove repository" onClick={onRemove}>
         <Trash2 size={14} aria-hidden />
       </button>
+      {gitea && repo.host !== "gitea" && (
+        <div className="repo-copy">
+          <label className="field inline">
+            <input
+              type="checkbox"
+              checked={repo.copy ?? false}
+              onChange={(e) => {
+                setPicking(false);
+                onChange(withCopy(repo, e.target.checked));
+              }}
+            />
+            <span>Work in a private copy</span>
+          </label>
+          <p className="small muted">
+            Copies the repository to Gitea and never writes to GitHub; you get a patch for your own fork. Public repositories
+            only.
+          </p>
+        </div>
+      )}
       {picking && (
         <PathPicker
           initialPath={repo.localPath ?? ""}
@@ -341,7 +361,7 @@ export function Tasks() {
                 </Link>
               </div>
               <div role="cell" className="cell-meta small muted">
-                {t.settings.repos.map((r) => (r.host === "gitea" ? `gitea: ${r.github}` : r.github)).join(", ")}
+                {t.settings.repos.map(taskRepoLabel).join(", ")}
               </div>
               <div role="cell" className="cell-created">
                 <RelativeTime ts={t.updatedAt} />

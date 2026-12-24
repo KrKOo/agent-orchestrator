@@ -42,6 +42,23 @@ export function neutralizeClosingKeywords(text: string): string {
   return text.replace(CLOSING_KEYWORD_RE, "$&\u200b");
 }
 
+const CLOSING_KEYWORD = String.raw`(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+`;
+/** A line (maybe a list item) of nothing but closing keywords and bare `#n` references. */
+const CLOSING_LINE_RE = new RegExp(
+  String.raw`^[ \t]*(?:[-*+][ \t]+)?${CLOSING_KEYWORD}#\d+(?:[ \t]*,[ \t]*(?:${CLOSING_KEYWORD})?#\d+)*[ \t]*\.?[ \t\r]*$`,
+  "i",
+);
+
+/**
+ * Removes the lines that only close bare `#n` issues, for text that goes to another repository, where the numbers mean
+ * other issues. `owner/name#n` and every other line stay as they are.
+ */
+export function stripClosingLines(text: string): string {
+  const lines = text.split("\n");
+  const kept = lines.filter((line) => !CLOSING_LINE_RE.test(line));
+  return kept.length === lines.length ? text : kept.join("\n").trimEnd();
+}
+
 /** Neutralize mentions, then truncate to at most `max` chars (ending with `…` when cut). */
 export function neutralizeMentions(text: string, max = MAX_MESSAGE_CHARS): string {
   const out = text.replaceAll("@", MENTION_BREAK);
