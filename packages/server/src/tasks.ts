@@ -5,6 +5,7 @@ import {
   integrationBranch,
   sameRepo,
   scratchRepoName,
+  storedIntegrationKey,
   taskRepoRef,
   validateFlow,
   UNTRUSTED_PREAMBLE,
@@ -726,10 +727,11 @@ export class TaskService {
     this.publish(taskId, { t: "run", run: runRow(this.run(runId)!) });
   }
 
-  /** Records a repository's integration branch once it exists (and the final PR once opened); `key` is its `integrationKey`. */
-  noteIntegration(taskId: string, key: string, entry: { branch?: string; finalPr?: { number: number; url: string } }): void {
+  /** Records a repository's integration branch once it exists (and the final PR once opened). */
+  noteIntegration(taskId: string, repo: TaskRepo, entry: { branch?: string; finalPr?: { number: number; url: string } }): void {
     const task = this.get(taskId);
     if (!task) return;
+    const key = storedIntegrationKey(task.integration, repo);
     const prev = task.integration[key] ?? { branch: integrationBranch(taskId) };
     const integration: TaskIntegration = {
       ...task.integration,
