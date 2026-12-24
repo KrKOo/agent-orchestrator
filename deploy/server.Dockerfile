@@ -26,6 +26,10 @@ COPY packages/web/package.json packages/web/
 RUN bun install --frozen-lockfile --production --filter @orch/server
 
 FROM oven/bun:1
+# git copies public GitHub repositories to the configured Gitea (task repositories with `copy`).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production \
     ORCH_SERVER_CONFIG=/data/orch.server.json

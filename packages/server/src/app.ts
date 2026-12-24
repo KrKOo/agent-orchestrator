@@ -12,6 +12,7 @@ import { oauthRoutes } from "./auth/github-oauth";
 import { passwordRoutes } from "./auth/password";
 import { requireSession, sessionUser } from "./auth/session";
 import { DEFAULT_MAX_CONCURRENT_PER_REPO, type ServerConfig } from "./config";
+import { CopyService, type CopyOptions } from "./copies";
 import { createDb, type Db } from "./db";
 import type { AppDeps } from "./deps";
 import { GiteaApi } from "./gitea/api";
@@ -46,6 +47,8 @@ export interface DepsOptions {
   giteaFetch?: typeof fetch;
   /** Pause between the Gitea client's re-reads of an unsettled pull request; tests set 0. */
   giteaRecheckMs?: number;
+  /** Remotes, limits and temp dir of repository copies; tests use local repositories. */
+  copies?: Partial<CopyOptions>;
 }
 
 /**
@@ -61,7 +64,13 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   // The task service starts manager runs through the whole deps object, which does not exist yet at
   // construction time; the closure reads it lazily on the first call.
   const deps = {} as AppDeps;
-  const tasks = new TaskService({ db, hub, gitea: config.gitea, startManagerRun: (task) => startManagerRun(deps, task) });
+  const tasks = new TaskService({
+    db,
+    hub,
+    gitea: config.gitea,
+    startManagerRun: (task) => startManagerRun(deps, task),
+    startCopy: (taskId, upstream) => deps.copies.start(taskId, upstream),
+  });
   const manager = new ManagerService(tasks);
   deps.config = config;
   deps.db = db;
@@ -77,6 +86,13 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.webDist = opts.webDist ?? DEFAULT_WEB_DIST;
   deps.themes = new ThemeStore(opts.builtinThemesDir ?? DEFAULT_THEMES_DIR, config.ui.themesDir);
   deps.tasks = tasks;
+  deps.copies = new CopyService({
+    tasks,
+    config: config.gitea,
+    gitea: deps.gitea,
+    dataDir: config.dataDir,
+    options: { upstreamUrl: gh?.webBaseUrl ?? "https://github.com", ...opts.copies },
+  });
   deps.manager = manager;
   // The scheduler resolves each manager run's context at assign time (`ManagerContext` brief).
   deps.scheduler.managerContext = (taskId) => {

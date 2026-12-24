@@ -1,5 +1,6 @@
 import type { Webhooks } from "@octokit/webhooks";
 import type { ServerConfig } from "./config";
+import type { CopyService } from "./copies";
 import type { Db } from "./db";
 import type { GiteaApi } from "./gitea/api";
 import type { GitHubApi } from "./github/api";
@@ -34,6 +35,8 @@ export interface AppDeps {
   themes: ThemeStore;
   /** Task chat + manager bookkeeping (issue #34). */
   tasks: TaskService;
+  /** Gitea copies of upstream repositories; `main.ts` resumes and stops it. */
+  copies: CopyService;
   /** Task projections and inbox delivery; attached to the hub by `createDeps`. */
   manager: ManagerService;
   /** Matrix room bridge (issue #66); null without a `matrix` config. `main.ts` starts and stops it. */
