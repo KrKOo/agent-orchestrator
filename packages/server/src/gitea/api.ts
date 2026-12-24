@@ -5,6 +5,11 @@ import type { GitHubRef, PullStatus } from "../github/api";
 /** Deadline of a request, body included: a hung instance must not hold a run's RPC forever. */
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_CHARS = 500;
+/** Limits of a pull request's patch: Gitea computes it while the request waits, and it is held in memory. */
+const DIFF_TIMEOUT_MS = 5 * 60_000;
+const DIFF_MAX_BYTES = 50 * 1024 * 1024;
+/** How every non-empty git patch starts. */
+const DIFF_START = Buffer.from("diff --git ");
 /** Gitea's default `MAX_RESPONSE_ITEMS`: it silently cuts larger pages down to it. */
 const PAGE_SIZE = 50;
 const MAX_PAGES = 60;
@@ -18,11 +23,14 @@ const DIRTY_RECHECK_PAUSES = 3;
 const WIP_TITLE = /^\s*(WIP:|\[WIP\])/i;
 
 export class GiteaError extends Error {
-  /** `status` is the HTTP status; 0 for network failures and timeouts. `code` is null for every other failure. */
+  /**
+   * `status` is the HTTP status; 0 for network failures and timeouts. `code` is null for every other failure; only
+   * `getPullDiff` tells a `timeout` apart.
+   */
   constructor(
     message: string,
     readonly status: number,
-    readonly code: "not_found" | "already_exists" | null = null,
+    readonly code: "not_found" | "already_exists" | "timeout" | null = null,
   ) {
     super(message);
     this.name = "GiteaError";
@@ -148,6 +156,30 @@ function requiredChecksPass(contexts: string[], statuses: CommitStatus[]): boole
 
 function isDraft(pr: PullResponse): boolean {
   return pr.draft ?? WIP_TITLE.test(pr.title);
+}
+
+/** The body of `res`, or null (and the download is stopped) when it is larger than `max` bytes. */
+async function readBody(res: Response, max: number): Promise<Buffer<ArrayBuffer> | null> {
+  if (Number(res.headers.get("content-length")) > max) {
+    void res.body?.cancel().catch(() => {});
+    return null;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (res.body) {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks, size);
 }
 
 function toRepo(r: z.infer<typeof RepoResponse>): GiteaRepo {
@@ -352,6 +384,37 @@ export class GiteaApi {
     return null;
   }
 
+  /**
+   * The patch of a pull request, open or merged, byte for byte (it may hold binary files and any encoding), complete or
+   * not at all: a failure is a `GiteaError`, with `code` `timeout` past the deadline. Empty when nothing changed.
+   */
+  async getPullDiff(repo: string, number: number, limits: { timeoutMs?: number; maxBytes?: number } = {}): Promise<Buffer<ArrayBuffer>> {
+    const { timeoutMs = DIFF_TIMEOUT_MS, maxBytes = DIFF_MAX_BYTES } = limits;
+    const path = `${repoPath(repo)}/pulls/${number}.diff?binary=true`;
+    const what = `Gitea GET ${path}`;
+    const signal = AbortSignal.timeout(timeoutMs);
+    let res: Response;
+    let body: Buffer<ArrayBuffer> | null;
+    try {
+      res = await this.fetchFn(`${this.url}/api/v1${path}`, {
+        headers: { Accept: "text/plain", Authorization: `token ${this.token}` },
+        // See `request`.
+        redirect: "error",
+        signal,
+      });
+      body = await readBody(res, maxBytes);
+    } catch (err) {
+      if (signal.aborted) throw new GiteaError(`${what} took longer than ${timeoutMs / 1000} seconds`, 0, "timeout");
+      throw new GiteaError(`${what} failed: ${this.clean(err instanceof Error ? err.message : String(err))}`, 0);
+    }
+    if (!res.ok) throw this.responseError(what, res.status, body?.toString() ?? "");
+    if (body === null) throw new GiteaError(`${what}: the patch is larger than ${maxBytes / 1024 / 1024} MiB`, res.status);
+    // Anything else is a login or error page of a proxy, or was cut off.
+    const complete = body.subarray(0, DIFF_START.length).equals(DIFF_START) && body.at(-1) === 0x0a;
+    if (body.length > 0 && !complete) throw new GiteaError(`${what} → ${res.status}: the response is not a complete patch`, res.status);
+    return body;
+  }
+
   private getPull(repo: string, number: number): Promise<PullResponse> {
     return this.request("GET", `${repoPath(repo)}/pulls/${number}`, PullResponse);
   }
@@ -427,10 +490,26 @@ export class GiteaApi {
     throw new GiteaError(`Gitea GET ${path} has more than ${MAX_PAGES} pages; cannot evaluate them all`, 0);
   }
 
+  /** Error texts reach run transcripts and logs; a proxy or a fetch error could echo the request. */
+  private clean(text: string): string {
+    return text.split(this.token).join("[redacted]").slice(0, MAX_ERROR_CHARS);
+  }
+
+  /** The error for a response with a failure status and body `text`. */
+  private responseError(what: string, status: number, text: string): GiteaError {
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    const detail = this.clean(ErrorBody.safeParse(json).data?.message || text);
+    const code = status === 404 ? "not_found" : status === 409 ? "already_exists" : null;
+    return new GiteaError(`${what} → ${status}${detail ? `: ${detail}` : ""}`, status, code);
+  }
+
   private async request<T>(method: "GET" | "POST", path: string, schema: z.ZodType<T>, body?: unknown): Promise<T> {
     const what = `Gitea ${method} ${path}`;
-    // Error texts reach run transcripts and logs; a proxy or a fetch error could echo the request.
-    const clean = (text: string): string => text.split(this.token).join("[redacted]").slice(0, MAX_ERROR_CHARS);
     let res: Response;
     let text: string;
     try {
@@ -449,18 +528,14 @@ export class GiteaApi {
       });
       text = await res.text();
     } catch (err) {
-      throw new GiteaError(`${what} failed: ${clean(err instanceof Error ? err.message : String(err))}`, 0);
+      throw new GiteaError(`${what} failed: ${this.clean(err instanceof Error ? err.message : String(err))}`, 0);
     }
+    if (!res.ok) throw this.responseError(what, res.status, text);
     let json: unknown;
     try {
       json = JSON.parse(text);
     } catch {
       json = undefined;
-    }
-    if (!res.ok) {
-      const detail = clean(ErrorBody.safeParse(json).data?.message || text);
-      const code = res.status === 404 ? "not_found" : res.status === 409 ? "already_exists" : null;
-      throw new GiteaError(`${what} → ${res.status}${detail ? `: ${detail}` : ""}`, res.status, code);
     }
     const parsed = schema.safeParse(json);
     if (!parsed.success) {

@@ -287,6 +287,20 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
 - `autoMergeFinal` (default off): let the manager merge into the default branch. Off, you merge the final PR.
 - `managerModels`, `allowNetworkModes` (network modes of flows the manager creates), `maxParallelRuns` (default 3).
 
+The manager's tools (`repo` arguments take a `host` when the name alone is ambiguous):
+
+| Tool | What it does |
+|---|---|
+| `list_flows`, `get_flow`, `validate_flow`, `create_flow` | Read the flows in the task's scope; check a definition and save a new flow for the task |
+| `start_run`, `list_runs`, `get_run`, `cancel_run`, `retry_run` | Start and follow child runs of the task |
+| `respond_intervention`, `respond_permission` | Answer the requests of runs the manager handles |
+| `create_scratch_repo` | Create the task's scratch repository (needs Gitea) |
+| `import_repo` | Add a private copy of a public GitHub repository to the task (needs Gitea); returns at once, a chat event reports the end |
+| `create_issue`, `get_issue`, `comment_issue` | Work with issues of the task's repositories; `get_issue` also reads the GitHub upstream of a copy, without credentials |
+| `get_pr_status`, `merge_pr`, `resolve_conflicts` | Follow, squash-merge and rebase the task's own pull requests |
+| `open_final_pr` | Open the pull request from the integration branch into the default branch; on a copy also store its text for the upstream |
+| `ask_user`, `complete_task` | Ask you something; finish the task |
+
 **Merging.** Each task gets an integration branch `orch/task-<id>` per repository. Code runs (flows on a
 writable worktree of the local clone, or on a writable `github_repo` workspace) start from it and open their PRs into it
 (per-run overrides; flow definitions stay unchanged). The manager squash-merges those PRs one at a time; a conflicting PR
@@ -310,7 +324,7 @@ work on a private copy of that public GitHub repository, `<org>/copy-<task id>-<
 upstream without credentials and pushes its branches and tags there; pull request refs and Git LFS objects are not copied,
 and later upstream commits do not arrive. The setting is stored as `{host: "gitea", github: "<the copy>", upstream:
 "owner/name"}`; send it back like that when you change the settings. There is no field for it in the New task form: use the
-API, or `matrix.taskSettings`.
+API or `matrix.taskSettings`, or ask the manager in the chat to work on the repository, which adds the copy with `import_repo`.
 
 - None of the task's own runs starts on a copy before it is complete. If it is the first repository, the manager waits for
   it too. Flows you start yourself are not checked: do not point one at an unfinished copy, since the server overwrites the
@@ -321,6 +335,23 @@ API, or `matrix.taskSettings`.
 - The server needs `git`, access to github.com, and free space in its temp directory (`TMPDIR`, default `/tmp`) for a bare
   clone of each running copy (at most two at once, 30 minutes each). Runners and sandboxes never contact the upstream.
 - Nothing deletes a copy on Gitea, also not when the repository leaves the task.
+- Nothing is written to the upstream. The manager can only read its issues, without credentials.
+- Code runs on a copy always start from the integration branch and open their PRs into it, also with `merge: "direct"`.
+- The manager never merges the final PR of a copy: `autoMergeFinal` has no effect there, and you need not merge it either.
+  **Take to GitHub** on the task page is the way out: it has the pull request text the manager wrote for the upstream, and
+  the patch, to apply in your own fork. The orchestrator cannot push there.
+
+The handoff over the API (`upstream` in any casing; also for done and archived tasks, and after the repository left the task):
+
+- `GET /api/tasks/:id/handoff?upstream=owner/name`: title and body, the upstream commit the patch applies to (`baseSha`), a
+  branch and a file name, and the link of the final PR. `404` for an unknown task or copy; `409` while there is no final PR,
+  or no text for it (the manager then has to call `open_final_pr` again).
+- `GET /api/tasks/:id/handoff/patch?upstream=owner/name`: the patch of the final PR as a file, binary files included, also
+  after you merged that PR in Gitea. `404` for an unknown task or copy; `409` without a final PR or when it changes nothing;
+  `502` when Gitea fails or is not usable, or the patch is over 50 MiB or malformed; `504` after 5 minutes.
+
+Both need a session (`401`) and answer errors as `{error}`. If you merge the final PR and the work goes on, the patch does not
+include the later commits.
 
 **Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
 private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through

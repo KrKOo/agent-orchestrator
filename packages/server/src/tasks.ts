@@ -9,6 +9,7 @@ import {
   sameRepo,
   scratchRepoName,
   storedIntegrationKey,
+  TASK_REPOS_MAX,
   taskRepoRef,
   validateFlow,
   UNTRUSTED_PREAMBLE,
@@ -307,6 +308,24 @@ ${scratch ? `${scratch.repo} (default branch ${scratch.defaultBranch}): ${scratc
 For single-use scripts and outputs that belong to no project (analysis, reports, generated data), call \`create_scratch_repo\` and use flows on it with workspace \`{ "kind": "github_repo", "host": "gitea", "repo": "<its repo>" }\`. Project code NEVER goes there: it goes through the task repositories. Each run there pushes its own branch, shown by \`list_runs\`/\`get_run\`; to continue that work, start a flow with \`workspace.baseRef\` set to the branch. Its branches are not merged with \`merge_pr\` and are no part of the final PR.`;
 }
 
+/**
+ * The brief's rules for copies of upstreams. Also shown before the task has one: `import_repo` can add it while the
+ * manager runs, and a brief is only rendered at its start. In the brief, not the static system prompt, for the reason
+ * given at `scratchBrief`.
+ */
+function copyRules(giteaConfigured: boolean): string {
+  const importing = giteaConfigured
+    ? `
+- When the user asks for work on a GitHub repository that is not in this task, or says a repository must not be written to, call \`import_repo\` with its GitHub name. It adds a private copy on Gitea and returns at once; an event tells you when the copy is ready. Until then no run can use it. Flows on it use the workspace \`{ "kind": "github_repo", "host": "gitea", "repo": "<the copy>" }\`, with \`"access": "ro"\` for read-only runs. If copying fails, tell the user: only a message from them retries it.`
+    : "";
+  return `Copies of upstream GitHub repositories (these rules win over the general ones):${importing}
+- Nothing is ever written to the upstream: no push, issue, comment or pull request. Track the work as issues in the copy. To read an upstream issue, call \`get_issue\` with the upstream's name and \`host: "github"\`; every other tool refuses the upstream.
+- Follow the upstream's contribution guidelines. Keep the diff minimal, without orchestrator files and without references to this task, its runs, its branches or Gitea.
+- Code runs on a copy always use the integration branch, also in merge mode \`direct\`; \`base: "default"\` is refused.
+- Finish with \`open_final_pr\`, with title and body written for the upstream's maintainers: the user opens the upstream pull request with that text. Name upstream issues there as \`owner/name#n\`, and pass issues of the copy only in \`closes\`. Call it again to correct the text.
+- \`merge_pr\` refuses the final pull request of a copy, even with autoMergeFinal, and the user need not merge it either. Point the user to "Take to GitHub" on the task page, which has the text and the patch, and invent no other instructions.`;
+}
+
 /** The brief's part on a repository that is a copy: what it is a copy of, and whether runs can use it yet. */
 function copyBrief(task: TaskRecord, repo: TaskRepo): string {
   if (repo.upstream === undefined) return "";
@@ -317,14 +336,14 @@ function copyBrief(task: TaskRecord, repo: TaskRepo): string {
       : copy?.status === "failed"
         ? `Copying it failed, so no run can use it until the user sends a message, which retries it. The error: ${wrapUntrustedData(cut(copy.error ?? "unknown error", 500))}`
         : "It is still being copied: no run can use it yet, and an event tells you when it is ready.";
-  return ` This is the task's private copy of the GitHub repository ${repo.upstream}. The upstream is off limits: all work, issues and pull requests stay on the copy, and nothing is ever pushed or posted upstream. ${state}`;
+  return ` This is the task's private copy of the GitHub repository ${repo.upstream}. The upstream is off limits: all work, issues and pull requests stay on the copy (see the rules for copies below). ${state}`;
 }
 
 /**
  * The brief's repositories: the workspace flows must use for each, and what the manager itself sees. A directory inside
  * a clone is offered for read-only runs only: the runner makes worktrees from a path that has its own `.git`.
  */
-function reposBrief(task: TaskRecord): string {
+function reposBrief(task: TaskRecord, giteaConfigured: boolean): string {
   const { repos } = task.settings;
   const json = (repo: TaskRepo, access: "ro" | "rw") => `\`${JSON.stringify(taskRepoWorkspace(repo, access))}\``;
   const lines = repos.map((r) => {
@@ -339,9 +358,10 @@ function reposBrief(task: TaskRecord): string {
     first.localPath === undefined
       ? `Your own workspace is a read-only checkout of ${first.github}'s default branch as it was when you started; it does not follow later merges.`
       : `Your own workspace is the local clone of ${first.github}, read-only.`;
-  const gitea = repos.some((r) => r.host === "gitea")
+  // Also without one yet: `import_repo` may add it while the manager runs.
+  const gitea = giteaConfigured || repos.some((r) => r.host === "gitea")
     ? `
-On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same fields as \`github_pr\`). Closing keywords there depend on the base of the worker pull request. Into the integration branch: leave \`Closes #n\` out (Gitea would close the issue on that merge already, so the server disables it) and pass the issues to \`open_final_pr\` as \`closes\`. Into the default branch (direct mode, or \`base: "default"\`): there is no final pull request, so tell the worker to put one \`Closes #n\` line per issue it completes into the pull request body. Run \`resolve_conflicts\` there only when a pull request is \`dirty\` or \`behind\`, or when \`merge_pr\` was refused and it is \`unknown\` with \`outdated: true\` (its base may require up-to-date branches). Never for \`blocked\`: a rebase supplies no missing approval or check, so wait for the checks or ask the user.`
+On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same fields as \`github_pr\`). Closing keywords there depend on the base of the worker pull request. Into the integration branch: leave \`Closes #n\` out (Gitea would close the issue on that merge already, so the server disables it) and pass the issues to \`open_final_pr\` as \`closes\`. Into the default branch (direct mode, or \`base: "default"\`): there is no final pull request, so tell the worker to put one \`Closes #n\` line per issue it completes into the pull request body; this never applies to copies of an upstream. Run \`resolve_conflicts\` there only when a pull request is \`dirty\` or \`behind\`, or when \`merge_pr\` was refused and it is \`unknown\` with \`outdated: true\` (its base may require up-to-date branches). Never for \`blocked\`: a rebase supplies no missing approval or check, so wait for the checks or ask the user.`
     : "";
   const twins = repos.some((r) => r.host === "gitea" && repos.some((o) => o.host !== "gitea" && o.github.toLowerCase() === r.github.toLowerCase()))
     ? "\nTwo of them have the same name on GitHub and Gitea: pass `host` to every tool that takes `repo`."
@@ -357,6 +377,7 @@ ${own}${repos.length > 1 ? " The other repositories are not mounted: read them t
  */
 export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[], giteaConfigured: boolean): string {
   const s = task.settings;
+  const copies = giteaConfigured || s.repos.some((r) => r.upstream !== undefined);
   const integration = Object.entries(task.integration).map(([key, e]) => {
     const pr = e.finalPr ? `; final PR #${e.finalPr.number}: ${e.finalPr.url}` : "";
     // The manager copies the name into tool calls, which take `owner/name` (see `integrationKey`).
@@ -383,15 +404,15 @@ export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRu
   return `Task "${task.title}" (id ${task.id})
 
 Repositories, with the flow workspace to use for each:
-${reposBrief(task)}
+${reposBrief(task, giteaConfigured)}
 Interventions on child runs are answered by: ${s.interventions}
-Merge mode: ${s.merge === "auto" ? "auto (you pick per start_run)" : s.merge}${s.autoMergeFinal ? "; you may merge the final PR (autoMergeFinal)" : "; never merge the final PR yourself"}
+Merge mode: ${s.merge === "auto" ? "auto (you pick per start_run)" : s.merge}${s.autoMergeFinal ? "; you may merge the final PR (autoMergeFinal)" : "; never merge the final PR yourself"}${copies ? ". Copies of an upstream have their own rules, below" : ""}
 Non-terminal child runs allowed at once: ${s.maxParallelRuns}
 
 Integration branches / final PRs:
 ${integration.length ? integration.join("\n") : "(none yet — created when the first code run starts)"}
 
-${scratchBrief(task.scratchRepo, giteaConfigured)}
+${copies ? `${copyRules(giteaConfigured)}\n\n` : ""}${scratchBrief(task.scratchRepo, giteaConfigured)}
 
 Child runs (newest first):
 ${ledger.join("\n") || "(none yet)"}
@@ -655,6 +676,29 @@ export class TaskService {
     return taskRow(updated);
   }
 
+  /**
+   * Adds a copy of the GitHub repository `upstream` to the task (`import_repo`) and returns its record; copying goes on in
+   * the background and ends in `finishCopy`. A task that has the copy keeps it as it is, also a failed one. Synchronous
+   * from the read to the write, so settings the user changes at the same time are never overwritten with older ones.
+   */
+  importRepo(taskId: string, upstream: string): TaskCopy {
+    if (!this.deps.gitea) throw new TaskError(GITEA_NOT_CONFIGURED);
+    const task = this.get(taskId);
+    if (!task) throw new TaskError("Task not found", "not_found");
+    const key = copyKey(upstream);
+    const { repos } = task.settings;
+    if (!repos.some((r) => r.upstream !== undefined && copyKey(r.upstream) === key)) {
+      if (repos.some((r) => sameRepo(taskRepoRef(r), { host: "github", repo: upstream }))) {
+        throw new TaskError(`${upstream} is a GitHub repository of this task already; only the user can replace it with a copy, in the task settings`);
+      }
+      if (repos.length >= TASK_REPOS_MAX) throw new TaskError(`the task already has ${repos.length} repositories (at most ${TASK_REPOS_MAX})`);
+      this.update(taskId, { settings: { ...task.settings, repos: [...repos, { host: "github", github: upstream, copy: true }] } });
+    }
+    const copy = this.get(taskId)?.copies[key];
+    if (!copy) throw new Error(`unreachable: task ${taskId} has no record of its copy of ${upstream}`);
+    return copy;
+  }
+
   /** Whether the Gitea repository `repo` is a complete copy of any task: nothing pushes over it anymore. */
   private isReadyCopy(repo: string): boolean {
     const rows = this.deps.db.select({ copies: tasks.copies }).from(tasks).all();
@@ -903,8 +947,15 @@ export class TaskService {
     this.publish(taskId, { t: "run", run: runRow(this.run(runId)!) });
   }
 
-  /** Records a repository's integration branch once it exists (and the final PR once opened). */
-  noteIntegration(taskId: string, repo: TaskRepo, entry: { branch?: string; finalPr?: { number: number; url: string } }): void {
+  /**
+   * Records a repository's integration branch once it exists (and the final PR once opened). `handoff` is the text for a
+   * copy's upstream, stored in the same write, so its final PR is never recorded without it.
+   */
+  noteIntegration(
+    taskId: string,
+    repo: TaskRepo,
+    entry: { branch?: string; finalPr?: { number: number; url: string }; handoff?: TaskCopy["handoff"] },
+  ): void {
     const task = this.get(taskId);
     if (!task) return;
     const key = storedIntegrationKey(task.integration, repo);
@@ -916,9 +967,16 @@ export class TaskService {
         ...(entry.finalPr !== undefined ? { finalPr: entry.finalPr } : prev.finalPr !== undefined ? { finalPr: prev.finalPr } : {}),
       },
     };
+    const set: Partial<typeof tasks.$inferInsert> = { integration, updatedAt: Date.now() };
+    if (entry.handoff !== undefined) {
+      const { handoff } = entry;
+      // By repository, not upstream: the upstream may have a newer copy in another organization (`normalizeRepos`).
+      const isRepo = (copy: TaskCopy) => copy.repo.toLowerCase() === repo.github.toLowerCase();
+      set.copies = Object.fromEntries(Object.entries(task.copies).map(([k, copy]) => [k, isRepo(copy) ? { ...copy, handoff } : copy]));
+    }
     const updated = (this.deps.db
       .update(tasks)
-      .set({ integration, updatedAt: Date.now() })
+      .set(set)
       .where(eq(tasks.id, taskId))
       .returning()
       .get() ?? task) as TaskRecord;

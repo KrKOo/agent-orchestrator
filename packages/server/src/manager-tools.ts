@@ -2,6 +2,7 @@
 // write path. Everything is checked against the calling manager run's task — child runs of the task
 // only, the task's repos and its Gitea scratch repository only — before the underlying run operation or API call runs.
 import {
+  copyKey,
   fetchedBranchRef,
   integrationBranch,
   isGitHubInput,
@@ -32,12 +33,12 @@ import type { AppDeps } from "./deps";
 import { GiteaError } from "./gitea/api";
 import { GITEA_NOT_CONFIGURED, isTaskScratchWorkspace } from "./gitea/workspace";
 import { parsePullUrl } from "./github/api";
-import { neutralizeClosingKeywords, neutralizeMentions } from "./github/sanitize";
-import { giteaPullNumber, isMergeRefusal, parseIssueRef, repoApi } from "./repo-api";
+import { neutralizeClosingKeywords, neutralizeMentions, stripClosingLines } from "./github/sanitize";
+import { getUpstreamIssue, giteaPullNumber, isMergeRefusal, parseIssueRef, repoApi } from "./repo-api";
 import { RESOLVE_CONFLICTS_FLOW_ID, resolveConflictsDefinition } from "./builtin-flows";
 import { isTerminal } from "./runs";
 import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
-import { childPrUrls, repoCopy } from "./tasks";
+import { childPrUrls, repoCopy, TaskError } from "./tasks";
 
 const { flows, runSteps, runs } = schema;
 
@@ -271,10 +272,17 @@ function overrideBranch(name: string, what: string): string {
 }
 
 /**
- * The branch a code run starts from and opens its PR into: `base` when given, else the task's merge mode's. A base
- * the merge mode forbids throws.
+ * The branch a code run on `entry` starts from and opens its PR into: `base` when given, else the task's merge mode's. A
+ * base the merge mode forbids throws. A copy uses the integration branch in every mode: its default branch stays the
+ * upstream's, and its final PR is the whole change the user takes there.
  */
-function codeRunBase(task: TaskRecord, base: "integration" | "default" | undefined): "integration" | "default" {
+function codeRunBase(task: TaskRecord, entry: TaskRepo, base: "integration" | "default" | undefined): "integration" | "default" {
+  if (entry.upstream !== undefined) {
+    if (base === "default") {
+      throw new ManagerToolError(`${entry.github} is a copy of ${entry.upstream}: its runs always use the integration branch, base "default" is not possible`);
+    }
+    return "integration";
+  }
   const effective = base ?? (task.settings.merge === "direct" ? "default" : "integration");
   if (task.settings.merge === "direct" && effective === "integration") {
     throw new ManagerToolError('merge mode "direct" forbids base "integration"');
@@ -300,7 +308,7 @@ async function childOverrides(
   base: "integration" | "default" | undefined,
 ): Promise<RunOverrides> {
   const repo = entry.github;
-  const effective = codeRunBase(task, base);
+  const effective = codeRunBase(task, entry, base);
   const api = await repoApi(deps, taskRepoRef(entry), "write");
   if (effective === "default") {
     const def = overrideBranch(await api.getDefaultBranch(), "default branch");
@@ -313,7 +321,7 @@ async function childOverrides(
     const sha = await api.getBranchSha(def);
     if (sha === null) throw new ManagerToolError(`default branch ${def} of ${repo} not found`);
     // After the reads: an integration branch only for a task that still merges through one.
-    if (codeRunBase(taskBeforeWrite(deps, runId, entry), base) !== "integration") throw new ManagerToolError(MERGE_MODE_CHANGED);
+    if (codeRunBase(taskBeforeWrite(deps, runId, entry), entry, base) !== "integration") throw new ManagerToolError(MERGE_MODE_CHANGED);
     await api.createBranch(branch, sha);
   }
   deps.tasks.noteIntegration(task.id, entry, { branch });
@@ -362,7 +370,7 @@ async function startChildRun(
     assertChildCapacity(deps, live);
     // The base the overrides are built for; the final check below compares it against the task as it is then.
     const codeRepo = isWritableWorktree(definition.workspace) ? repo : null;
-    const base = codeRepo ? codeRunBase(live, opts.base) : null;
+    const base = codeRepo ? codeRunBase(live, codeRepo, opts.base) : null;
     const overrides: RunOverrides = {
       ...(repo?.localPath !== undefined ? { workspaceRoot: repo.localPath } : {}),
       ...(codeRepo ? await childOverrides(deps, scope.run.id, live, codeRepo, opts.base) : {}),
@@ -386,7 +394,7 @@ async function startChildRun(
             if (!sameTaskRepo(now.repo, repo)) {
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
-            if (base !== null && codeRunBase(now.live, opts.base) !== base) throw new ManagerToolError(MERGE_MODE_CHANGED);
+            if (codeRepo && codeRunBase(now.live, codeRepo, opts.base) !== base) throw new ManagerToolError(MERGE_MODE_CHANGED);
           },
         },
       },
@@ -460,8 +468,24 @@ function namedRepo(task: TaskRecord, { repo, host }: { repo: string; host?: Repo
 }
 
 /**
+ * The GitHub upstream of one of the task's copies when a `get_issue` call names it, else null. Only `get_issue` resolves
+ * upstreams; every other tool goes through `namedRepo` or `taskRepo`, which refuse them.
+ */
+function namedUpstream(task: TaskRecord, { repo, host }: { repo: string; host?: RepoHost }): string | null {
+  if (host === "gitea") return null;
+  const { repos } = task.settings;
+  const upstream = repos.find((r) => r.upstream !== undefined && copyKey(r.upstream) === copyKey(repo))?.upstream;
+  if (upstream === undefined) return null;
+  if (host === undefined && repos.some((r) => sameRepo(taskRepoRef(r), { host: "gitea", repo }))) {
+    throw new ManagerToolError(`${repo} is the GitHub upstream of a copy and a Gitea repository of this task: pass host "github" or "gitea"`);
+  }
+  return upstream;
+}
+
+/**
  * Squash-merges one orchestrator PR (head `orch/*` in the same repo) into the task's integration branch.
- * PRs into the default branch (the final PR, or a direct-mode worker PR) only with `autoMergeFinal`.
+ * PRs into the default branch (the final PR, or a direct-mode worker PR) only with `autoMergeFinal`, and never in a
+ * copy: its change leaves through the handoff.
  */
 async function mergePr(deps: ManagerToolDeps, scope: ManagerScope, entry: TaskRepo, number: number): Promise<unknown> {
   const { task } = scope;
@@ -477,6 +501,11 @@ async function mergePr(deps: ManagerToolDeps, scope: ManagerScope, entry: TaskRe
   // After the reads, right before the merge: the task as it is now decides (status, repo, autoMergeFinal).
   const live = taskBeforeWrite(deps, scope.run.id, entry);
   if (pr.base.ref === defaultBranch) {
+    if (entry.upstream !== undefined) {
+      throw new ManagerToolError(
+        `the final pull request of a copy is not merged here: its change goes to ${entry.upstream}. Point the user to "Take to GitHub" on the task page`,
+      );
+    }
     if (!live.settings.autoMergeFinal) throw new ManagerToolError("merging into the default branch requires the autoMergeFinal setting");
   } else if (pr.base.ref !== integration) {
     throw new ManagerToolError(`PR base must be the task integration branch ${integration}`);
@@ -600,6 +629,10 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
 /**
  * Opens (once) the final PR from the task's integration branch into the default branch. Merges into a
  * non-default branch close no issues, so the final PR carries one `Closes #n` line per issue.
+ *
+ * On a copy the title and body are also stored as the text of the upstream pull request (`TaskCopy.handoff`), by every
+ * call, so a repeated one updates it. Stored without `Closes #n` lines, whose numbers mean other issues there, and
+ * without neutralized mentions: the user posts the text, and the invisible characters would damage names like `@types/node`.
  */
 async function openFinalPr(
   deps: ManagerToolDeps,
@@ -612,17 +645,23 @@ async function openFinalPr(
   const { task } = scope;
   const integration = integrationOf(task, entry);
   if (!integration) throw new ManagerToolError(`${entry.github} has no integration branch yet: no code run started there`);
-  if (integration.finalPr) return integration.finalPr;
+  /** The tool's result for the final PR, once that and a copy's text are recorded (in one write). */
+  const finish = (finalPr: { number: number; url: string }, recorded: boolean): unknown => {
+    if (entry.upstream === undefined) {
+      if (!recorded) deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr });
+      return finalPr;
+    }
+    deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr, handoff: { title, body: stripClosingLines(body) } });
+    return { ...finalPr, taskUrl: `${deps.config.publicUrl}/tasks/${task.id}` };
+  };
+  if (integration.finalPr) return finish(integration.finalPr, true);
   const api = await repoApi(deps, taskRepoRef(entry), "write");
   const def = await api.getDefaultBranch();
   const open = await api.findOpenPull(integration.branch, def);
-  if (open) {
-    deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr: open });
-    return open;
-  }
+  if (open) return finish(open, false);
   // After the reads, right before the PR is opened: the task as it is now (another call may have opened it).
   const recorded = integrationOf(taskBeforeWrite(deps, scope.run.id, entry), entry)?.finalPr;
-  if (recorded) return recorded;
+  if (recorded) return finish(recorded, true);
   const closesLines = [...new Set(closes)].map((n) => `Closes #${n}`).join("\n");
   const created = await api.createPullRequest({
     head: integration.branch,
@@ -631,9 +670,25 @@ async function openFinalPr(
     body: neutralizeMentions(closesLines ? `${body}\n\n${closesLines}` : body, BODY_MAX),
     draft: false,
   });
-  deps.tasks.noteIntegration(task.id, entry, { branch: integration.branch, finalPr: created });
   console.log(`[manager] task ${task.id}: opened final PR ${entry.github}#${created.number}`);
-  return created;
+  return finish(created, false);
+}
+
+/** Adds a Gitea copy of `upstream` to the task (`TaskService.importRepo`); copying goes on in the background. */
+function importRepo(deps: ManagerToolDeps, task: TaskRecord, upstream: string): unknown {
+  try {
+    const copy = deps.tasks.importRepo(task.id, upstream);
+    return {
+      repo: copy.repo,
+      host: "gitea",
+      upstream: copy.upstream,
+      status: copy.status,
+      ...(copy.status === "failed" ? { error: wrapUntrustedData(copy.error ?? "unknown error") } : {}),
+    };
+  } catch (err) {
+    if (err instanceof TaskError) throw new ManagerToolError(err.message);
+    throw err;
+  }
 }
 
 /**
@@ -783,6 +838,9 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
     case "create_scratch_repo": {
       return createScratchRepo(deps, task);
     }
+    case "import_repo": {
+      return importRepo(deps, task, call.args.repo);
+    }
     // ---- Issues and pull requests ----------------------------------------------------------------
     case "create_issue": {
       const entry = namedRepo(task, call.args);
@@ -795,7 +853,11 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
       return { url: issue.url, number: issue.number };
     }
     case "get_issue": {
-      const issue = await (await repoApi(deps, taskRepoRef(namedRepo(task, call.args)), "read")).getIssue(call.args.number);
+      const upstream = namedUpstream(task, call.args);
+      const issue =
+        upstream !== null
+          ? await getUpstreamIssue(deps, upstream, call.args.number)
+          : await (await repoApi(deps, taskRepoRef(namedRepo(task, call.args)), "read")).getIssue(call.args.number);
       // Issue text is repository data (anyone can file issues): wrapped, delimiters neutralised.
       const comments = issue.comments?.slice(-ISSUE_COMMENTS_MAX).map((c) => ({
         author: c.author,

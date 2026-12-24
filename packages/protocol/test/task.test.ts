@@ -174,6 +174,12 @@ describe("ManagerToolCall", () => {
     expect(ManagerToolCall.safeParse({ name: "ask_user", args: { question: "Pick", choices: [{ id: "a", label: "A" }] } }).success).toBe(false);
   });
 
+  test("import_repo takes one GitHub owner/name", () => {
+    const parse = (args: unknown) => ManagerToolCall.safeParse({ name: "import_repo", args });
+    expect(parse({ repo: "acme/app" }).data).toEqual({ name: "import_repo", args: { repo: "acme/app" } });
+    for (const repo of ["https://github.com/acme/app", "acme", "acme/..", undefined]) expect(parse({ repo }).success).toBe(false);
+  });
+
   test("respond_intervention: a message needs a session and text, like the REST body", () => {
     const ids = { runId: "r1", requestId: "q1", stepId: "gate" };
     const answer = (args: Record<string, unknown>) => ManagerToolCall.safeParse({ name: "respond_intervention", args: { ...ids, ...args } }).success;
