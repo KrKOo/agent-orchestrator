@@ -294,6 +294,10 @@ describe("manager loop", () => {
     await runJob(run, deps, new AbortController().signal);
 
     expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+    // Only the first turn is the step's input: prompt, brief and first inbox batch.
+    const reported = ofType(events, "step.input");
+    expect(reported).toHaveLength(1);
+    expect(reported[0]!.payload.fields).toEqual([{ name: "prompt", text: "Manage. Then handle the next items.\n\nB\n\nfirst item" }]);
     const replies = ofType(events, "manager.reply").map((e) => e.payload.text);
     // Two turns: the first (with `first item`), then one drained batch turn, then the idle exit.
     expect(replies).toHaveLength(2);
