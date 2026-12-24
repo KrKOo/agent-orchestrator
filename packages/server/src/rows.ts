@@ -39,6 +39,7 @@ export function runRow(r: typeof schema.runs.$inferSelect): RunRow {
     taskId: r.taskId,
     role: r.role,
     interventionHandler: r.interventionHandler,
+    pushedHead: r.pushedHead,
   };
 }
 
@@ -51,6 +52,7 @@ export function taskRow(r: typeof schema.tasks.$inferSelect): TaskRow {
     createdBy: r.createdBy,
     settings: r.settings,
     integration: r.integration,
+    scratchRepo: r.scratchRepo,
     managerRunId: r.managerRunId,
     inboxAckedSeq: r.inboxAckedSeq,
     createdAt: r.createdAt,

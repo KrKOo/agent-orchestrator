@@ -48,7 +48,7 @@ spec:
             - name: ORCH_SERVER_CONFIG
               value: /etc/orch/orch.server.json
             # Secrets, all optional: the server's config validation reports whichever its config needs and lacks.
-            {{- range $name, $key := dict "ORCH_SESSION_SECRET" "session-secret" "ORCH_AUTH_PASSWORD" "auth-password" "ORCH_GITHUB_TOKEN" "github-token" "ORCH_GITHUB_CLIENT_SECRET" "github-client-secret" "ORCH_GITHUB_WEBHOOK_SECRET" "github-webhook-secret" "ORCH_MATRIX_ACCESS_TOKEN" "matrix-access-token" }}
+            {{- range $name, $key := dict "ORCH_SESSION_SECRET" "session-secret" "ORCH_AUTH_PASSWORD" "auth-password" "ORCH_GITHUB_TOKEN" "github-token" "ORCH_GITHUB_CLIENT_SECRET" "github-client-secret" "ORCH_GITHUB_WEBHOOK_SECRET" "github-webhook-secret" "ORCH_MATRIX_ACCESS_TOKEN" "matrix-access-token" "ORCH_GITEA_TOKEN" "gitea-token" }}
             - name: {{ $name }}
               valueFrom:
                 secretKeyRef: { name: {{ $secret }}, key: {{ $key }}, optional: true }

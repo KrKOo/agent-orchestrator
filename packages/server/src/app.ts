@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, normalize, sep } from "node:path";
-import { THEME_COOKIE, type MeResponse, type ThemesResponse } from "@orch/protocol";
+import { THEME_COOKIE, type GiteaInfo, type MeResponse, type ThemesResponse } from "@orch/protocol";
 import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
@@ -14,6 +14,7 @@ import { requireSession, sessionUser } from "./auth/session";
 import { DEFAULT_MAX_CONCURRENT_PER_REPO, type ServerConfig } from "./config";
 import { createDb, type Db } from "./db";
 import type { AppDeps } from "./deps";
+import { GiteaApi } from "./gitea/api";
 import { GitHubApi } from "./github/api";
 import { CheckReporter } from "./github/checks";
 import { credentialsFromConfig, type GitHubCredentials } from "./github/credentials";
@@ -41,6 +42,8 @@ export interface DepsOptions {
   builtinThemesDir?: string;
   /** Homeserver `fetch` of the Matrix bridge; tests inject a fake. */
   matrixFetch?: typeof fetch;
+  /** `fetch` of the Gitea API client; tests inject a fake. */
+  giteaFetch?: typeof fetch;
 }
 
 /**
@@ -68,6 +71,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.credentials = opts.credentials ?? credentialsFromConfig(gh);
   deps.github = opts.github ?? (gh ? new GitHubApi(fetch, gh.apiBaseUrl, gh.webBaseUrl) : new GitHubApi());
   deps.webhooks = gh?.kind === "app" ? new Webhooks({ secret: gh.webhookSecret }) : null;
+  deps.gitea = config.gitea ? new GiteaApi(config.gitea.url, config.gitea.token, opts.giteaFetch) : null;
   deps.webDist = opts.webDist ?? DEFAULT_WEB_DIST;
   deps.themes = new ThemeStore(opts.builtinThemesDir ?? DEFAULT_THEMES_DIR, config.ui.themesDir);
   deps.tasks = tasks;
@@ -76,7 +80,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.scheduler.managerContext = (taskId) => {
     const task = deps.tasks.get(taskId);
     if (!task) return null;
-    return managerContext(db, task);
+    return managerContext(db, task, deps.gitea !== null);
   };
   deps.scheduler.managerAssigned = (runId) => manager.onManagerAssigned(runId);
   deps.checks = new CheckReporter(deps);
@@ -164,6 +168,12 @@ export function createApp(deps: AppDeps): Hono {
       // A configured theme whose file is gone is served as the built-in default; say so.
       defaultTheme: theme !== null && deps.themes.resolve(theme) !== null ? theme : null,
     };
+    return c.json(res);
+  });
+  app.get("/api/gitea", (c) => {
+    const { gitea } = deps.config;
+    // Field by field: the config object also holds the token.
+    const res: GiteaInfo | null = gitea ? { url: gitea.url, org: gitea.org } : null;
     return c.json(res);
   });
 

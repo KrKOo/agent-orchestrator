@@ -140,3 +140,44 @@ describe("matrix config", () => {
     });
   });
 });
+
+const GITEA = { url: "https://git.example.org/gitea/", org: "orch", token: "secret-token" };
+
+describe("gitea config", () => {
+  test("defaults to null; trims the URL's trailing slash and keeps its path prefix", () => {
+    expect(parseServerConfig({}, "/").gitea).toBeNull();
+    expect(parseServerConfig({ gitea: GITEA }, "/").gitea).toEqual({ ...GITEA, url: "https://git.example.org/gitea" });
+    expect(parseServerConfig({ gitea: { ...GITEA, url: "http://gitea:3000/" } }, "/").gitea?.url).toBe("http://gitea:3000");
+  });
+
+  test("ORCH_GITEA_TOKEN fills and overrides the token, only with a gitea block", () => {
+    const { token: _, ...block } = GITEA;
+    expect(loadServerConfig(write({ gitea: block }), { ORCH_GITEA_TOKEN: "env-token" }).gitea?.token).toBe("env-token");
+    expect(loadServerConfig(write({ gitea: GITEA }), { ORCH_GITEA_TOKEN: "env-token" }).gitea?.token).toBe("env-token");
+    expect(loadServerConfig(write({}), { ORCH_GITEA_TOKEN: "env-token" }).gitea).toBeNull();
+  });
+
+  test("rejects unusable values without echoing the token", () => {
+    const bad: [Record<string, unknown>, RegExp][] = [
+      [{ url: "ssh://git.example.org" }, /gitea\.url/],
+      [{ url: "git.example.org" }, /gitea\.url/],
+      [{ url: "https://bot:secret-token@git.example.org" }, /gitea\.url/],
+      [{ url: "https://git.example.org/?t=secret-token" }, /gitea\.url/],
+      [{ url: "https://git.example.org/#secret-token" }, /gitea\.url/],
+      [{ org: "a/b" }, /gitea\.org/],
+      [{ org: ".." }, /gitea\.org/],
+      [{ org: "" }, /gitea\.org/],
+      [{ token: "" }, /gitea\.token/],
+    ];
+    for (const [over, path] of bad) {
+      let message = "";
+      try {
+        parseServerConfig({ gitea: { ...GITEA, ...over } }, "/");
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      expect(message, JSON.stringify(over)).toMatch(path);
+      expect(message).not.toContain("secret-token");
+    }
+  });
+});

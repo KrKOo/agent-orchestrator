@@ -21,8 +21,12 @@ server:
   # Browser-facing origin (scheme, host, port). Browser WebSockets with another Origin are closed with 4403.
   # Empty: https://<ingress.host> (http:// without ingress.tls) when the ingress is enabled, else http://localhost:7800.
   publicUrl: ""
-  # Deep-merged into orch.server.json (auth, github, ui; see deploy/orch.server.example.json). The chart sets bind,
-  # dataDir, publicUrl and github.privateKeyPath. Secrets do not belong here: use `secrets` or `existingSecret`.
+  # Deep-merged into orch.server.json. auth, github, ui: see deploy/orch.server.example.json; matrix, gitea: see
+  # README.md, "GitHub App". The chart sets bind, dataDir, publicUrl and github.privateKeyPath. Secrets do not belong
+  # here: use `secrets` or `existingSecret`.
+  # `gitea: { url, org }` here lets flows run on that Gitea organization's repositories. It is independent of the
+  # top-level `gitea`, which deploys an instance. The url must be the address browsers use, and runners must reach it
+  # without redirects; a private CA must be in the runner image's system trust store.
   config: {}
   # Rendered into a Secret when existingSecret is empty; empty values are left out.
   secrets:
@@ -33,8 +37,9 @@ server:
     githubWebhookSecret: ""  # github.kind "app"
     githubAppPrivateKey: ""  # github.kind "app": PEM
     matrixAccessToken: ""    # a matrix block in config
+    giteaToken: ""           # a gitea block in config
   # Existing Secret with the keys session-secret, auth-password, github-token, github-client-secret,
-  # github-webhook-secret, github-app.pem, matrix-access-token (only those the config needs).
+  # github-webhook-secret, github-app.pem, matrix-access-token, gitea-token (only those the config needs).
   existingSecret: ""
   persistence:
     size: 5Gi
@@ -179,7 +184,7 @@ gitea:
       # TLS secret for server.domain in gitea.namespace, created beforehand or issued by cert-manager.
       secretName: gitea-tls
   networkPolicy:
-    # Ingress to the Gitea pod on 3000 only from the chart's runner pods and ingressFrom. Egress stays open
+    # Ingress to the Gitea pod on 3000 only from the chart's server and runner pods and ingressFrom. Egress stays open
     # (migrations from other forges).
     enabled: true
     # Extra peers allowed to reach Gitea on 3000 (the ingress controller).

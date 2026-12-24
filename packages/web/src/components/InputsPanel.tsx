@@ -18,8 +18,11 @@ import {
   type SelectOption,
   type ValueInputDef,
 } from "@orch/protocol";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Plus, Settings2, X } from "lucide-react";
+import { api } from "../api";
+import { convertPrSteps, hostOptions, isGitea, type WorkspaceChoice, workspaceChoice } from "../gitHost";
 import { BindInput, bindingsAfterInputChange, syncRoleBindings } from "./BindInput";
 import { HarnessModelPickers, ModelSelect } from "./ModelPickers";
 import { PathPicker } from "./PathPicker";
@@ -32,12 +35,22 @@ export const DEFAULT_LOCAL_WORKSPACE: LocalPathWorkspace = {
   access: "rw",
 };
 
-export const DEFAULT_GITHUB_REPO_WORKSPACE: GitHubRepoWorkspace = { kind: "github_repo", repo: "", access: "rw" };
+export const DEFAULT_GITHUB_REPO_WORKSPACE: GitHubRepoWorkspace = { kind: "github_repo", host: "github", repo: "", access: "rw" };
 
-/** Switches a non-PR flow's workspace kind, dropping the workspace bindings the new kind has no field for. */
-function withWorkspaceKind(def: FlowDefinition, kind: "local_path" | "github_repo"): FlowDefinition {
-  if (def.workspace.kind === kind) return def;
-  const next = { ...def, workspace: kind === "local_path" ? DEFAULT_LOCAL_WORKSPACE : DEFAULT_GITHUB_REPO_WORKSPACE };
+/**
+ * Switches a non-PR flow's workspace kind, dropping the workspace bindings the new kind has no field for. Between the
+ * two repository hosts the fields and bindings stay; pull request steps follow the host.
+ */
+export function withWorkspaceKind(def: FlowDefinition, choice: WorkspaceChoice): FlowDefinition {
+  const ws = def.workspace;
+  if (workspaceChoice(ws) === choice) return def;
+  if (choice === "local_path") return convertPrSteps(def, withWorkspace(def, DEFAULT_LOCAL_WORKSPACE));
+  const repo = ws.kind === "github_repo" ? ws : DEFAULT_GITHUB_REPO_WORKSPACE;
+  return convertPrSteps(def, withWorkspace(def, { ...repo, host: choice }));
+}
+
+function withWorkspace(def: FlowDefinition, workspace: FlowDefinition["workspace"]): FlowDefinition {
+  const next = { ...def, workspace };
   const bindings = Object.fromEntries(
     Object.entries(def.bindings ?? {}).filter(([path]) => !path.startsWith("workspace.") || flowBindableField(next, path).ok),
   );
@@ -53,20 +66,20 @@ const FORK_POLICY_LABEL: Record<GitHubPullRequestTrigger["forkPolicy"], string> 
 /**
  * Replaces the flow's inputs and keeps the workspace consistent with them: a pull request input implies the PR
  * checkout workspace (which has no fields to bind), auto approval and no open network; without one, a PR checkout
- * falls back to a local workspace.
+ * falls back to a local workspace. Pull request steps follow when that takes the flow off Gitea.
  */
 function withInputs(def: FlowDefinition, inputs: InputDef[]): FlowDefinition {
   if (pullRequestInputOf({ inputs })) {
     const network = def.sandbox.network;
     const bindings = Object.fromEntries(Object.entries(def.bindings ?? {}).filter(([path]) => !path.startsWith("workspace.")));
-    return {
+    return convertPrSteps(def, {
       ...def,
       inputs,
       workspace: { kind: "github_checkout" },
       approval: "auto",
       sandbox: network.mode === "open" ? { ...def.sandbox, network: { ...network, mode: "gateway_only" } } : def.sandbox,
       bindings: Object.keys(bindings).length ? bindings : undefined,
-    };
+    });
   }
   return { ...def, inputs, workspace: def.workspace.kind === "github_checkout" ? DEFAULT_LOCAL_WORKSPACE : def.workspace };
 }
@@ -84,7 +97,7 @@ function freePrKey(inputs: InputDef[]): string {
  * Switches the trigger kind. The pull request trigger fills the flow's PR input, so one is added when missing and
  * every other input becomes optional; returning to manual only changes the trigger.
  */
-function withTrigger(def: FlowDefinition, kind: FlowDefinition["trigger"]["kind"]): FlowDefinition {
+export function withTrigger(def: FlowDefinition, kind: FlowDefinition["trigger"]["kind"]): FlowDefinition {
   if (kind === def.trigger.kind) return def;
   if (kind === "manual") return { ...def, trigger: { kind: "manual" } };
   const others = def.inputs.map((i): InputDef => (i.type === "github_pull_request" ? i : { ...i, required: false }));
@@ -123,6 +136,7 @@ export function InputsPanel({
   const net = def.sandbox.network;
   const trigger = def.trigger;
   const prInput = pullRequestInputOf(def);
+  const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea });
   const setInputs = (inputs: InputDef[], base: FlowDefinition = def) => onChange(withInputs(base, inputs));
   /** Replaces input `idx`; its bindings follow a key rename unless another input shares the old or new key. */
   const setInput = (idx: number, next: InputDef) => {
@@ -336,11 +350,14 @@ export function InputsPanel({
             <label className="field">
               <span>Kind</span>
               <select
-                value={ws.kind}
-                onChange={(e) => onChange(withWorkspaceKind(def, e.target.value as "local_path" | "github_repo"))}
+                value={workspaceChoice(ws)}
+                onChange={(e) => onChange(withWorkspaceKind(def, e.target.value as WorkspaceChoice))}
               >
-                <option value="local_path">Local path (on the runner)</option>
-                <option value="github_repo">GitHub repository (cloned by the runner)</option>
+                {hostOptions(gitea.data, ws).map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
               </select>
             </label>
             {ws.kind === "github_repo" ? (
@@ -349,7 +366,7 @@ export function InputsPanel({
                   <span>Repository</span>
                   <input
                     className="mono"
-                    placeholder="owner/name"
+                    placeholder={isGitea(ws) ? `${gitea.data?.org ?? "organization"}/name` : "owner/name"}
                     value={ws.repo}
                     onChange={(e) => setRepo({ repo: e.target.value.trim() })}
                   />
@@ -378,6 +395,15 @@ export function InputsPanel({
                     {bind("workspace.access")}
                   </label>
                 </div>
+                {isGitea(ws) && gitea.data && (
+                  <p className="muted small">
+                    A repository of the organization <span className="mono">{gitea.data.org}</span> on{" "}
+                    <span className="mono">{gitea.data.url}</span>.
+                  </p>
+                )}
+                {isGitea(ws) && gitea.data === null && (
+                  <p className="error small">This server has no Gitea configured, so runs of this flow cannot start.</p>
+                )}
                 <p className="muted small">
                   Each run gets its own clone on the runner, on its own branch; results leave only through git push and
                   pull request steps.

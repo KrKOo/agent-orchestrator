@@ -131,6 +131,22 @@ See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOM
 
 A shared Gitea for flow artifacts and for repos without upstream write access runs as a separate compose project or on Kubernetes (`gitea.*` in the Helm chart `deploy/helm/agent-orchestrator/`, off by default): see [`deploy/gitea/README.md`](deploy/gitea/README.md).
 
+**Gitea repositories.** To run flows on them, add the instance to the server config, with the token in the config or in
+`ORCH_GITEA_TOKEN`:
+
+```json
+"gitea": { "url": "https://git.example.com", "org": "orch", "token": "<access token of a dedicated bot user>" }
+```
+
+- `url` is used by the server, the runners and your browser, so it must be the public address. `org` is the only
+  accepted repository owner.
+- The flow editor's workspace select then offers "Gitea repository", with `gitea_pr` as the pull request step. The run
+  view links the repository, the pushed branch and the pull request; its checkout command fetches the branch with your
+  own Gitea access. A task's sidebar links its scratch repository.
+- The token stays on the server and in host-side git of the runners, never in sandboxes or the browser. It is not
+  limited to one repository: see [Agent credentials](deploy/gitea/README.md#agent-credentials) for the bot's rights and
+  the token scopes.
+
 **Password login.** Without a GitHub App, protect the UI and API with one username and password
 ([`deploy/orch.server.password.example.json`](deploy/orch.server.password.example.json)):
 
@@ -190,8 +206,8 @@ In the editor, the "fixed value" select under each bindable field binds it, or c
 |`harness.model`, `harness.smolModel`, `harness.modelRoles.<role>`|model id|model, select|
 |`approval`|enum|select|
 |step `timeoutSec`; `loop` `maxIterations`|number|number, select|
-|step `freshSession` (prompt/skill/command); `github_pr` `draft`|boolean|boolean|
-|`skill` `skill`, `command`/`slash` `command`, `github_pr` `base`, `condition` `value`|string|text, select|
+|step `freshSession` (prompt/skill/command); `github_pr`/`gitea_pr` `draft`|boolean|boolean|
+|`skill` `skill`, `command`/`slash` `command`, `github_pr`/`gitea_pr` `base`, `condition` `value`|string|text, select|
 
 GitHub inputs cannot be bound, so PR text never becomes configuration. Saving checks that every value known up front
 (each bound input's `default` and `select` options) yields a valid flow, e.g. a `select` offering `open` network in a PR
@@ -240,7 +256,7 @@ GitHub issues, starts child runs of your flows (or flows it creates for the task
 their pull requests and finally opens one pull request for you to review. It never implements anything itself: it runs in
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
-flows whose workspace lies inside a task repository).
+flows whose workspace lies inside a task repository or is the task's scratch repository).
 
 Task settings (New task form, or `PATCH /api/tasks/:id`):
 
@@ -259,6 +275,11 @@ those PRs one at a time; a conflicting PR goes to the built-in **resolve-conflic
 its base, resolves the conflicts, runs the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever
 force-pushed or merged). Finally the manager opens one PR from the integration branch to the default branch with a
 `Closes #n` line per issue — merges into a non-default branch close no issues.
+
+**Scratch repository.** With Gitea configured on the server (`gitea` in the server config), the manager can create one
+private repository per task, `<org>/scratch-<task id>`, for single-use scripts and outputs; project code still goes through
+the task repositories. Child runs on it push their own branch `orch/<run id>`, and a later run continues from there with
+`workspace.baseRef`. The task page links it. Nothing deletes the repository, and there is no button to create one.
 
 **Lifecycle.** The manager is a run of its own (`builtin:manager`); it stops after 30 minutes without messages and is
 restarted on the next one with a summary of the task, its child runs and the chat so far. If it fails, the task shows
@@ -424,9 +445,9 @@ steps:
 - A loop step has no output of its own: templates cannot reference `{{steps.<loopId>…}}`.
 - **Forward refs**: a body step may use `{{steps.<later>.output}}` of a later step in the same (or an enclosing) body —
   the previous pass's output, empty on the first pass (like `{{steps.fix.output}}` in the review prompt above).
-- Bodies of different loops nest or are disjoint (crossing loops are rejected), and `github_pr` cannot run inside a loop
-  (it would open one PR per pass). Loops are allowed in pull request flows: they are bounded by `maxIterations` and step
-  timeouts.
+- Bodies of different loops nest or are disjoint (crossing loops are rejected), and `github_pr`/`gitea_pr` cannot run
+  inside a loop (it would open one PR per pass). Loops are allowed in pull request flows: they are bounded by
+  `maxIterations` and step timeouts.
 - The run view shows `n/max` badges on the body and an *Iteration n* divider in re-run steps' transcripts (both follow
   the innermost loop that has repeated, so a body step re-run by an outer pass is marked too). **Retrying** a run from
   inside a loop restarts that loop's counter at 1 (each attempt stays bounded).
@@ -455,7 +476,7 @@ steps:
 - An absent value (an optional input left out, a structured field never submitted) compares as empty text and is falsy;
   it does not fail the step. The condition's own output names the test, the branch it took and the value it saw.
 - A condition step has no output for templates. Steps outside a branch cannot reference steps inside it (they may have
-  been skipped), and `github_pr` needs a `git_push` that always runs before it.
+  been skipped), and `github_pr`/`gitea_pr` need a `git_push` that always runs before them.
 - Branches nest inside one branch of another condition (a chain of if / else-if puts the next condition in the
   else-block), and branches and loop bodies nest or are disjoint. A condition inside a loop body decides again on every pass.
 - **Retrying** from the condition step evaluates it again. Retrying from a step inside a branch runs that branch
@@ -561,7 +582,7 @@ missing field comes back as a tool error naming what to add. If the agent finish
 fails with an explicit error (retryable from the run view).
 
 Later steps consume the result as `{{steps.<id>.structured.<field>}}` in templates (string fields render raw, objects as
-JSON) and as dotted refs in `*From` fields: `git_commit.messageFrom`, `github_pr.titleFrom`/`bodyFrom` and
+JSON) and as dotted refs in `*From` fields: `git_commit.messageFrom`, `github_pr`/`gitea_pr` `titleFrom`/`bodyFrom` and
 `github_comment.bodyFrom` accept `"<stepId>"`, `"<stepId>.output"`, or `"<stepId>.structured.<field>"` — e.g. a PR-title flow:
 
 ```yaml
@@ -583,6 +604,11 @@ steps:
     titleFrom: gen.structured.title
     bodyFrom: gen.structured.body
 ```
+
+A `github_repo` workspace with `host: "gitea"` runs on a repository of the server's Gitea (`gitea` config block). It uses
+the same `git_push`, and `gitea_pr` in place of `github_pr`, with the same fields; each PR step is rejected on the other
+host. The runner host must reach the Gitea URL over http(s) without redirects, and a private CA must be in its system
+trust store, because the runner ignores the host's git config there.
 
 When a step declares fields, the editor's variable picker offers each `steps.<id>.structured.<field>` (and `*From` selects
 validate against the declared names). Steps without a declaration keep the permissive `steps.<id>.structured` access, so

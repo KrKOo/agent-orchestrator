@@ -1,4 +1,5 @@
 import {
+  type GiteaTokenResult,
   RunnerMessage,
   type RpcResult,
   type RunnerRpcCall,
@@ -9,7 +10,10 @@ import type { Hono } from "hono";
 import { upgradeWebSocket } from "hono/bun";
 import { createHash } from "node:crypto";
 import { schema } from "../db";
+import type { GiteaConfig } from "../config";
 import type { AppDeps } from "../deps";
+import type { GiteaApi } from "../gitea/api";
+import { GITEA_NOT_CONFIGURED, giteaWorkspaceError, isTaskScratchWorkspace } from "../gitea/workspace";
 import { dispatchManagerTool, ManagerToolError } from "../manager-tools";
 import { neutralizeMentions } from "../github/sanitize";
 import type { RunnerLink } from "../hub";
@@ -34,6 +38,32 @@ export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: str
 }
 
 /**
+ * The Gitea client and config for a live run that may access `repo` there, or null (forbidden): owner runs, only the
+ * workspace's own repository inside the configured organization (for a task run, only when that is its own task's
+ * scratch repository), and `write` only with workspace access `rw`. Throws when the run is entitled but the server has
+ * no Gitea configured.
+ */
+function giteaAccess(
+  deps: AppDeps,
+  run: typeof runs.$inferSelect,
+  repo: string,
+  access: "read" | "write",
+): { config: GiteaConfig; api: GiteaApi } | null {
+  const ws = run.definition.workspace;
+  if (run.trust !== "owner") return null;
+  if (ws.kind !== "github_repo" || ws.host !== "gitea" || repo.toLowerCase() !== ws.repo.toLowerCase()) return null;
+  if (run.taskId !== null) {
+    const task = deps.tasks.get(run.taskId);
+    if (!task || !isTaskScratchWorkspace(task, ws)) return null;
+  }
+  if (access === "write" && ws.access !== "rw") return null;
+  const config = deps.config.gitea;
+  if (!config || !deps.gitea) throw new Error(GITEA_NOT_CONFIGURED);
+  // Checked when the run was created too, but the server config may have changed since.
+  return giteaWorkspaceError(config, ws) === null ? { config, api: deps.gitea } : null;
+}
+
+/**
  * Answers a runner-initiated RPC; only the runner holding the (non-terminal) run may call.
  * - `github.token` `read`: owner runs, or untrusted runs for their own PR repository.
  * - `github.token` `write` and `github.createPullRequest`: owner runs only.
@@ -41,7 +71,9 @@ export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: str
  *   derives the repo from the clone's `origin`, so a workspace that is some other clone inside a task repo path
  *   must not reach outside the task (and around the manager's merge rules).
  * - `github_repo` runs: `github.token` and `github.createPullRequest` only for the workspace's own repository, and
- *   no `write` token when its access is `ro`.
+ *   no `write` token when its access is `ro`; neither at all when the workspace is on Gitea.
+ * - `gitea.token` and `gitea.createPullRequest`: only for the Gitea workspace of the run, which for a task run must be
+ *   its task's scratch repository (`giteaAccess`).
  * - `github.createComment`: a `github_comment` step of the run; the target issue/PR comes from the run's stored inputs.
  * - `manager.tool`: a manager run's tool call, authorized and dispatched by `manager-tools.ts`.
  * Everything else gets `forbidden`.
@@ -57,8 +89,10 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
     run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos.map((r) => r.github.toLowerCase()) ?? []);
   const repoAllowed = (repo: string) => taskRepos === null || taskRepos.includes(repo.toLowerCase());
   const ws = run.definition.workspace;
-  // A `github_repo` run works on one repository: tokens and PRs for any other are out of its scope.
-  const workspaceRepoAllowed = (repo: string) => ws.kind !== "github_repo" || repo.toLowerCase() === ws.repo.toLowerCase();
+  // A `github_repo` run works on one repository: GitHub tokens and PRs for any other are out of its scope, and so is
+  // the GitHub repository that happens to share its Gitea repository's name.
+  const workspaceRepoAllowed = (repo: string) =>
+    ws.kind !== "github_repo" || (ws.host !== "gitea" && repo.toLowerCase() === ws.repo.toLowerCase());
   try {
     switch (call.method) {
       case "manager.tool": {
@@ -101,6 +135,22 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
         const token = await deps.credentials.tokenFor(target.repo, access, ownRepo ? gh?.installationId : undefined);
         const body = neutralizeMentions(call.params.body.trim(), MAX_COMMENT_CHARS);
         const result = await deps.github.createIssueComment(token, target.repo, target.number, body);
+        return { t: "rpc.result", rpcId, ok: true, result };
+      }
+      case "gitea.token": {
+        const { repo, access } = call.params;
+        const gitea = giteaAccess(deps, run, repo, access);
+        if (!gitea) return forbidden;
+        // Gitea tokens cannot be limited to a repository: this one reaches everything its Gitea user can, for `read`
+        // calls too. Only the checks above tie it to the run, so the runner must keep it out of the sandbox.
+        const result: GiteaTokenResult = { token: gitea.config.token, url: gitea.config.url };
+        return { t: "rpc.result", rpcId, ok: true, result };
+      }
+      case "gitea.createPullRequest": {
+        const { repo, head, base, title, body, draft } = call.params;
+        const gitea = giteaAccess(deps, run, repo, "write");
+        if (!gitea) return forbidden;
+        const result = await gitea.api.createPullRequest({ repo, head, base, title, body, draft });
         return { t: "rpc.result", rpcId, ok: true, result };
       }
     }

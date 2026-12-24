@@ -24,6 +24,7 @@ const task = (over: Partial<TaskRow> = {}): TaskRow => ({
     maxParallelRuns: 3,
   },
   integration: {},
+  scratchRepo: null,
   managerRunId: null,
   inboxAckedSeq: 0,
   createdAt: 1,
@@ -64,6 +65,7 @@ const run = (over: Partial<RunRow> = {}): RunRow => ({
   taskId: "t1",
   role: "manager",
   interventionHandler: null,
+  pushedHead: null,
   ...over,
 });
 

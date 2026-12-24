@@ -2,6 +2,7 @@ import type {
   FlowDefinition,
   FlowOrigin,
   InterventionChoice,
+  PushedHead,
   RunGitHubInfo,
   RunnerCapabilities,
   RunOverrides,
@@ -9,6 +10,7 @@ import type {
   StepStatus,
   TaskEventKind,
   TaskIntegration,
+  TaskScratchRepo,
   TaskSettings,
   TaskStatus,
   WorkspaceInfo,
@@ -67,6 +69,8 @@ export const runs = sqliteTable(
     interventionHandler: text("intervention_handler").$type<"user" | "manager">(),
     /** Task child runs: workspace/push overrides sent with `job.assign`. */
     overrides: text("overrides", { mode: "json" }).$type<RunOverrides>(),
+    /** Last commit the run pushed to its own branch (`run.pushed`); kept across retries, sent with `job.assign`. */
+    pushedHead: text("pushed_head", { mode: "json" }).$type<PushedHead>(),
   },
   (t) => [
     index("runs_status_idx").on(t.status, t.createdAt),
@@ -150,6 +154,8 @@ export const tasks = sqliteTable("tasks", {
   settings: text("settings", { mode: "json" }).$type<TaskSettings>().notNull(),
   /** Per repo: integration branch once created, final PR once opened. */
   integration: text("integration", { mode: "json" }).$type<TaskIntegration>().notNull(),
+  /** Gitea scratch repository, once `create_scratch_repo` made it. */
+  scratchRepo: text("scratch_repo", { mode: "json" }).$type<TaskScratchRepo>(),
   /** Highest `task_messages.seq` the manager consumed (`manager.consumed`); later user/event rows are its inbox. */
   inboxAckedSeq: integer("inbox_acked_seq").notNull().default(0),
   /** Current (or last) manager run. */

@@ -18,11 +18,11 @@ Single instance with SQLite, independent of the orch control plane (`deploy/comp
 commands through `kubectl exec` (`$kg` in that section) instead of `$gc exec gitea`, and read `GITEA_DOMAIN` and
 `GITEA_ROOT_URL` as the chart values `gitea.server.domain` and `gitea.server.rootUrl`. `GITEA_SSH_PORT` has no
 equivalent: the chart is HTTP-only, git runs over HTTPS through the Ingress, or over the in-cluster Service from the
-chart's own runner pods.
+chart's own runner pods. That in-cluster address is unsuitable as `gitea.url`: the web UI builds its links from it, and
+browsers cannot open it.
 
-The orchestrator has no Gitea integration: `git_push` and `github_pr` steps only target GitHub. Agents use Gitea
-indirectly; the runner host (or an operator on it) clones from and pushes to Gitea. Orchestrator-native Gitea
-push/PR steps are out of scope.
+Flows run directly on its repositories once the server knows the instance ("Agent credentials"): the runner clones a
+`github_repo` workspace with `host: "gitea"`, `git_push` pushes the run's branch and `gitea_pr` opens the pull request.
 
 All commands run from the repository root. Shorthand used below:
 
@@ -104,8 +104,9 @@ without `--admin`, or from Site Administration → User Accounts.
 
 ## Agent credentials
 
-Runs never see a Gitea credential. The gateway bearer is the only secret inside a sandbox, so a Gitea token stays
-on the runner host and is used by host-side git only.
+Sandboxes never see a Gitea credential. The server holds one token, for its own API calls (scratch repositories, pull
+requests) and for the runners: a runner asks for it when it clones or pushes, uses it in host-side git only and does not
+write it to disk.
 
 1. Bot user (no admin, no web login needed):
 
@@ -114,66 +115,110 @@ on the runner host and is used by host-side git only.
      --username orch-bot --email orch-bot@<GITEA_DOMAIN> --random-password
    ```
 
-2. As admin in the web UI: create organization `orch`, a team (e.g. `runners`) with **Write** permission on
-   **selected repositories only**, add `orch-bot` to it, and add only the repos the runners need.
+2. As admin in the web UI: create organization `orch` and a team (e.g. `runners`) with `orch-bot` in it, **Write**
+   permission on **selected repositories only**, and only the repos flows need. For task scratch repositories the team
+   also needs the right to create repositories in the organization.
 
-3. One token per runner host:
+3. The server's token ("Server token" below), then the `gitea` block in the server config:
 
-   ```sh
-   $gc exec gitea gitea --config /etc/gitea/app.ini admin user generate-access-token \
-     --username orch-bot --token-name runner-<host> --scopes write:repository --raw
+   ```json
+   "gitea": { "url": "https://git.example.com", "org": "orch" }
    ```
 
-4. Store it on the runner host, for the user the runner runs as, in a git credential store with mode 0600:
+   with the token in `ORCH_GITEA_TOKEN` (or as `token` in the block; keep the file owner-readable only then). With
+   `deploy/compose.yml`, put `ORCH_GITEA_TOKEN=…` in `deploy/.env` (gitignored; `chmod 600`). Restart the server; under
+   compose a changed variable needs `up -d`, not `restart`. The flow editor now offers "Gitea repository (cloned by the
+   runner)" as a workspace.
 
-   ```sh
-   git config --global credential.https://git.example.com.helper store
-   umask 077
-   printf 'https://orch-bot:%s@git.example.com\n' '<token>' >> ~/.git-credentials
-   chmod 600 ~/.git-credentials
-   ```
-
-   Never put the token in flow inputs, templates, prompts, sandbox env or `sandbox.network.allow`, and never in a
-   remote URL: the repo's `.git` (including `.git/config`) is mounted into worktree sandboxes. The runner's own
-   GitHub pushes run with `credential.helper=` and are unaffected.
+- **One `url` for the server, the runners and browsers.** Use `GITEA_ROOT_URL`: the web UI builds its repository, branch
+  and pull request links and the checkout command from it. An in-cluster Service URL works for pods but breaks those
+  links. It must answer without redirects (http to https included).
+- **`org` is the only accepted owner**: a workspace repo outside it is rejected.
+- **The token is not limited to one repository.** It reaches everything `orch-bot` can. The server decides per run which
+  repository it is handed out for, but a runner host that holds it could use it for the others: run only trusted runners
+  and keep the bot's team narrow.
+- Never put the token in flow inputs, templates, prompts, sandbox env, `sandbox.network.allow` or a remote URL.
+- Upgrade the server and all runners together to the version that brings Gitea support: the wire protocol changed.
 
 Revoke a token by deleting it under orch-bot's Settings → Applications (as admin: Site Administration → User
 Accounts → orch-bot), or rotate it by generating a new one first.
 
+### Server token
+
+```sh
+$gc exec gitea gitea --config /etc/gitea/app.ini admin user generate-access-token \
+  --username orch-bot --token-name orch-server --scopes write:repository,write:organization --raw
+```
+
+`write:organization` and the team's right to create repositories are for the task scratch repositories
+(`scratch-<task id>`); without them the manager's `create_scratch_repo` fails, with Gitea's error. Scratch repositories
+are never deleted automatically.
+
+These scopes follow Gitea's documentation and have not been checked against a live instance. Before relying on them, run
+one flow that pushes and opens a pull request, and one task that creates a scratch repository.
+
+### Manual pushes from a runner host (optional)
+
+Flows on a Gitea workspace do not need this. It is for pushing by hand from a `local_path` clone on a runner host: give
+that host its own token (`--token-name runner-<host> --scopes write:repository`) and store it for that user in a git
+credential store with mode 0600:
+
+```sh
+git config --global credential.https://git.example.com.helper store
+umask 077
+printf 'https://orch-bot:%s@git.example.com\n' '<token>' >> ~/.git-credentials
+chmod 600 ~/.git-credentials
+```
+
+Never put it in a remote URL: the repo's `.git` (including `.git/config`) is mounted into worktree sandboxes. The
+runner's own GitHub and Gitea git ignores this store.
+
 ## Runner network reachability
 
-- Runner hosts reach Gitea at `GITEA_ROOT_URL` (HTTPS through the proxy) or, with compose only, over SSH on
-  `GITEA_SSH_PORT`. Firewall the SSH port (and 443 if the instance is not meant to be public) to runner hosts and
-  admins. On Kubernetes, SSH is disabled: Gitea is reachable over HTTPS through the Ingress, and from the chart's
-  runner pods over its in-cluster Service.
-- Check from each runner host: `curl -fsS https://git.example.com/api/healthz`.
-- Sandboxes reach only ports 80/443 of domains in the flow's `sandbox.network.allow` (mode `allowlist`); never
-  `:3000`, SSH, or an IP. Allowing `GITEA_DOMAIN` there would also need a credential inside the sandbox, so don't:
-  clone and push happen on the host.
+- The server and every runner host reach Gitea at the configured `url` (`GITEA_ROOT_URL`), directly over http(s). For
+  runs the runner follows no redirects and ignores the host's git config, so a private CA must be in the system trust
+  store of the runner host (`http.sslCAInfo` has no effect).
+- SSH (`GITEA_SSH_PORT`, compose only) is for people; runs never use it. Firewall it (and 443 if the instance is not
+  meant to be public) to runner hosts, the server, admins and the users who review. On Kubernetes, SSH is disabled.
+- Check from the server and each runner host: `curl -fsS https://git.example.com/api/healthz`.
+- Sandboxes never reach Gitea: clone and push happen on the host. Do not add `GITEA_DOMAIN` to `sandbox.network.allow`:
+  it would only be useful with a credential inside the sandbox.
 
 ## Workflows
 
+Both use a flow with the workspace "Gitea repository" (`kind: github_repo`, `host: gitea`, `repo: orch/<name>`):
+
+```yaml
+name: Publish a report
+workspace: { kind: github_repo, host: gitea, repo: orch/artifacts }
+harness: { id: omp, model: <provider>/<model> }
+steps:
+  - id: work
+    kind: prompt
+    name: Work
+    prompt: "Write the report to report.md."
+    structured:
+      fields:
+        - { name: title, description: "One-line commit and PR title" }
+        - { name: body, description: "PR description" }
+  - { id: commit, kind: git_commit, name: Commit, messageFrom: work.structured.title }
+  - { id: push, kind: git_push, name: Push }
+  - { id: pr, kind: gitea_pr, name: PR, titleFrom: work.structured.title, bodyFrom: work.structured.body }
+```
+
+The run's details panel links the repository, the pushed branch (`orch/<run id, lowercased>`) and the pull request. The
+copy button next to the branch gives a command that fetches it into a clone you already have. The command carries no
+credentials: it needs your own access to the Gitea repository.
+
 ### A. Publish outputs
 
-1. Create the repo in Gitea (web UI, owner `orch`): `orch/artifacts`, or one repo per task, and give the `runners`
-   team access to it.
-2. Clone it on the runner host inside one of the runner's `allowedRoots`:
+- **From a flow**: create the repo in Gitea (web UI, owner `orch`, initialized with a README so there is a branch to
+  start from), e.g. `orch/artifacts`, give the `runners` team access to it, and run a flow like the one above.
+- **From a task**: nothing to create. When a task needs a place for single-use scripts or outputs, its manager creates
+  the private `orch/scratch-<task id>` and runs its child runs there; the task's sidebar links it. There is no button
+  for it in the UI.
 
-   ```sh
-   git clone https://git.example.com/orch/artifacts.git /srv/work/artifacts
-   git -C /srv/work/artifacts remote rename origin gitea
-   ```
-
-3. Run a flow with a `local_path` workspace on `/srv/work/artifacts` (`isolation: worktree`) that ends with a
-   `git_commit` step and **no** `git_push` (it is GitHub-only). The commit lands on the run's branch
-   `orch/<run id, lowercased>` (`<id>` below), shown in the run view.
-4. Push and review:
-
-   ```sh
-   git -C /srv/work/artifacts push gitea orch/<id>
-   ```
-
-   then open a pull request from `orch/<id>` in Gitea.
+Review and merge the pull request in Gitea.
 
 ### B. Repos without upstream write access
 
@@ -187,24 +232,21 @@ Accounts → orch-bot), or rotate it by generating a new one first.
    git -C /tmp/<project>.git push https://git.example.com/orch/<project>.git --tags
    ```
 
-2. Clone it from Gitea on the runner host and keep upstream as a second remote:
+   Give the `runners` team access to it.
+2. Run flows on `orch/<project>` as above and review their pull requests in Gitea.
+3. To land a change upstream, fetch the reviewed branch with the run's checkout command, push it to your own fork and
+   open the PR there with your own account. The orchestrator never holds upstream credentials.
+4. Keep Gitea's `main` in sync with upstream, from any clone of yours with both remotes:
 
    ```sh
-   git clone https://git.example.com/orch/<project>.git /srv/work/<project>
-   git -C /srv/work/<project> remote rename origin gitea
-   git -C /srv/work/<project> remote add upstream https://github.com/<upstream>/<project>.git
+   git clone https://git.example.com/orch/<project>.git && cd <project>
+   git remote rename origin gitea
+   git remote add upstream https://github.com/<upstream>/<project>.git
+   git fetch upstream
+   git push gitea upstream/main:refs/heads/main
    ```
 
-3. Run flows on it as in A; push the run branch with `git -C /srv/work/<project> push gitea orch/<id>` and review it
-   in Gitea.
-4. To land it upstream, the user pushes the reviewed branch to their own fork and opens the PR there with their own
-   account. The orchestrator never holds upstream credentials.
-5. Keep Gitea's `main` in sync with upstream:
-
-   ```sh
-   git -C /srv/work/<project> fetch upstream
-   git -C /srv/work/<project> push gitea upstream/main:refs/heads/main
-   ```
+   This push needs `main` to be a fast-forward: merge reviewed work upstream first, or keep it on other branches.
 
 ## Backup and restore
 

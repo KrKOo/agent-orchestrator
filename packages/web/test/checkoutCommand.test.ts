@@ -17,4 +17,16 @@ describe("checkoutCommand", () => {
     const ws: WorkspaceInfo = { path: "/runner/worktrees/01ABC", branch: "orch/01abc" };
     expect(checkoutCommand(ws)).toBe("cd /runner/worktrees/01ABC");
   });
+
+  test("Gitea: fetches the pushed branch by URL, shell-quoted", () => {
+    const ws: WorkspaceInfo = { path: "/runner/worktrees/01ABC", branch: "orch/01abc", repo: "orch/app" };
+    expect(checkoutCommand(ws, { url: "https://git.test/it's/orch/app.git", branch: "orch/$(id)" })).toBe(
+      `git fetch 'https://git.test/it'\\''s/orch/app.git' 'orch/$(id)' && git checkout -b 'orch/$(id)' FETCH_HEAD`,
+    );
+  });
+
+  test("Gitea with nothing to fetch: cd, never a fetch from the reader's origin", () => {
+    const ws: WorkspaceInfo = { path: "/runner/worktrees/01ABC", branch: "orch/01abc", repo: "orch/app" };
+    expect(checkoutCommand(ws, null)).toBe("cd /runner/worktrees/01ABC");
+  });
 });

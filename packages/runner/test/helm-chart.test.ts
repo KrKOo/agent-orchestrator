@@ -355,14 +355,19 @@ describe.skipIf(!helm)("helm chart", () => {
     }
   });
 
-  test("Gitea admits only runner pods and the ingress controller, on 3000", () => {
+  test("Gitea admits only the server, runner pods and the ingress controller, on 3000", () => {
     const objs = render("-f", EXAMPLE, "-f", GITEA);
     const policy = one(objs, "NetworkPolicy", isGitea);
     const deployment = one(objs, "Deployment", isGitea);
     expect(deployment.spec!.template!.metadata.labels).toMatchObject(policy.spec!.podSelector!.matchLabels);
     expect(policy.spec!.policyTypes).toEqual(["Ingress"]);
-    const runnerLabels = { "app.kubernetes.io/name": "agent-orchestrator", "app.kubernetes.io/instance": "rel", "app.kubernetes.io/component": "runner" };
+    const podLabels = (component: string) => ({ "app.kubernetes.io/name": "agent-orchestrator", "app.kubernetes.io/instance": "rel", "app.kubernetes.io/component": component });
+    const runnerLabels = podLabels("runner");
     expect(policy.spec!.ingress).toEqual([
+      {
+        from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "orch" } }, podSelector: { matchLabels: podLabels("server") } }],
+        ports: [{ protocol: "TCP", port: 3000 }],
+      },
       // Namespace and pod labels in one peer: sandbox and egress pods in the runners' namespace do not match.
       {
         from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "orch-sandboxes" } }, podSelector: { matchLabels: runnerLabels } }],
@@ -371,13 +376,16 @@ describe.skipIf(!helm)("helm chart", () => {
       { from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "ingress-nginx" } } }], ports: [{ protocol: "TCP", port: 3000 }] },
     ]);
     for (const sts of find(objs, "StatefulSet")) expect(sts.spec!.template!.metadata.labels).toMatchObject(runnerLabels);
+    const server = one(objs, "Deployment", (o) => !isGitea(o));
+    expect(server.metadata.namespace).toBe("orch");
+    expect(server.spec!.template!.metadata.labels).toMatchObject(podLabels("server"));
     expect(podSpec(deployment).containers[0]!.ports).toEqual([{ name: "http", containerPort: 3000, protocol: "TCP" }]);
   });
 
   test("no ConfigMap carries a secret, and the chart renders no Secret for Gitea", () => {
     const sentinels: Record<string, string> = {};
     const args = ["-f", GITEA, "--set", "runners.list[0].name=a", "--set", "runners.list[0].id=R1"];
-    for (const key of ["sessionSecret", "authPassword", "githubToken", "githubClientSecret", "githubWebhookSecret", "githubAppPrivateKey", "matrixAccessToken"]) {
+    for (const key of ["sessionSecret", "authPassword", "githubToken", "githubClientSecret", "githubWebhookSecret", "githubAppPrivateKey", "matrixAccessToken", "giteaToken"]) {
       sentinels[key] = `sentinel-${key}-7f3a9c`;
       args.push("--set", `server.secrets.${key}=${sentinels[key]}`);
     }
@@ -417,6 +425,7 @@ describe.skipIf(!helm)("helm chart", () => {
       [["--set", "gitea.enabled=true", "--set", "gitea.image.tag=latest"], "gitea.image.tag must pin a version"],
       [["--set", "gitea.enabled=true", "--set", "gitea.server.rootUrl=https://other.example.com/"], "must equal gitea.server.domain"],
       [["--set", "gitea.enabled=true", "--set", "gitea.service.ssh.port=22"], "gitea.service.ssh: SSH is disabled"],
+      [["--set", "server.config.gitea.token=t"], "server.config must not hold secrets"],
     ] as const) {
       const { code, out } = run(["template", "rel", CHART, "-n", "orch", ...args]);
       expect(code).not.toBe(0);

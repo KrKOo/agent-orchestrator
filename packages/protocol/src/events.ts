@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { HarnessModels, InterventionAction, InterventionChoice } from "./flow";
+import { BranchName, HarnessModels, InterventionAction, InterventionChoice } from "./flow";
 
 /** `awaiting_input`: an intervention step is paused for the user (the runner still holds the run). */
 export const RUN_STATUSES = ["queued", "awaiting_approval", "assigned", "running", "awaiting_input", "succeeded", "failed", "cancelled"] as const;
@@ -27,6 +27,13 @@ export const Finding = z.object({
   ruleId: z.string().max(100).optional(),
 });
 export type Finding = z.infer<typeof Finding>;
+
+/** Full commit id (sha1 or sha256 object format). */
+export const GitSha = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+
+/** What a run last pushed to its own branch. */
+export const PushedHead = z.object({ branch: BranchName, sha: GitSha });
+export type PushedHead = z.infer<typeof PushedHead>;
 
 /** Raw ACP `SessionUpdate`; rendered by the UI as-is. */
 export const SessionUpdate = z.looseObject({ sessionUpdate: z.string() });
@@ -67,7 +74,7 @@ export const RunEvent = z.discriminatedUnion("type", [
     payload: z.object({
       status: RunStatus,
       error: z.string().optional(),
-      /** Set on `running`: host workspace (worktree or direct path), orchestrator branch, and GitHub origin repo if any. */
+      /** Set on `running`: host workspace (worktree or direct path), orchestrator branch, and origin repo if any. */
       workspace: z.object({ path: z.string(), branch: z.string().optional(), repo: z.string().optional() }).optional(),
       /** Set on the server's retry `queued` event: steps from this one on were reset to pending. */
       resumeFromStepId: z.string().optional(),
@@ -94,6 +101,11 @@ export const RunEvent = z.discriminatedUnion("type", [
     type: z.literal("run.models"),
     payload: z.object({ models: HarnessModels, applied: z.enum(["live", "restart"]) }),
   }),
+  /**
+   * The run pushed its own branch (not a `pushBranch`/`forcePush` override). The server keeps the last one and sends
+   * it back with a retry (`AssignedRun.pushedHead`), which may land on a runner that never saw the push.
+   */
+  z.object({ ...base, type: z.literal("run.pushed"), payload: PushedHead }),
   z.object({
     ...base,
     type: z.literal("step.finished"),

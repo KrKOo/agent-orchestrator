@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RunEvent, RunStatus } from "./events";
+import { PushedHead, RunEvent, RunStatus } from "./events";
 import { FlowDefinition, HarnessModels, InterventionAction } from "./flow";
 import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./task";
 
@@ -14,8 +14,11 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 9: tasks: manager runs (`AssignedRun.manager`, `manager.inbox`, `manager.tool` RPC, `manager.*` events),
  *    per-run `overrides`, `maxManagers` capability.
  * 10: `github_repo` workspaces (an older runner cannot parse a `job.assign` carrying one).
+ * 11: `github_repo` workspaces on Gitea (`host`; an older runner would clone the GitHub repository of that name),
+ *     `gitea.token` and `gitea.createPullRequest` RPCs.
+ * 12: `run.pushed` events and `AssignedRun.pushedHead` (a step-0 retry on another runner can replace the run's branch).
  */
-export const WIRE_PROTOCOL = 10;
+export const WIRE_PROTOCOL = 12;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
@@ -84,6 +87,11 @@ export const AssignedRun = z.object({
   manager: z.object({ taskId: z.string(), context: ManagerContext }).optional(),
   /** Workspace and push overrides of task child runs (see `RunOverrides`). */
   overrides: RunOverrides.optional(),
+  /**
+   * Last `run.pushed` of the run: what it left on its own branch. A retry from step 0 may land on a runner without
+   * the previous attempt's run dir, and needs the sha as the lease for replacing that branch.
+   */
+  pushedHead: PushedHead.optional(),
 });
 export type AssignedRun = z.infer<typeof AssignedRun>;
 
@@ -112,6 +120,15 @@ export type CreatePullRequestParams = z.infer<typeof CreatePullRequestParams>;
 export interface CreatePullRequestResult {
   url: string;
   number: number;
+}
+
+/** Both hosts take the same token and pull request params; `gitea.*` is valid only for a run on a Gitea workspace. */
+export const GiteaTokenParams = GitHubTokenParams;
+export type GiteaTokenParams = z.infer<typeof GiteaTokenParams>;
+export interface GiteaTokenResult {
+  token: string;
+  /** Base URL of the Gitea instance, from the server config; no trailing slash. */
+  url: string;
 }
 
 /**
@@ -174,6 +191,9 @@ export const RunnerRpcCall = z.discriminatedUnion("method", [
     params: CreatePullRequestParams,
   }),
   z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("github.createComment"), params: CreateCommentParams }),
+  z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("gitea.token"), params: GiteaTokenParams }),
+  /** `base: null`: the repository's default branch. */
+  z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("gitea.createPullRequest"), params: CreatePullRequestParams }),
   z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("manager.tool"), params: ManagerToolParams }),
 ]);
 export type RunnerRpcCall = z.infer<typeof RunnerRpcCall>;

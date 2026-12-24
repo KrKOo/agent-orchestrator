@@ -1,5 +1,5 @@
 // Pure reducer turning a run's event log into the view model rendered by RunView.
-import { TERMINAL_STATUSES, type Finding, type HarnessModels, type InterventionChoice, type InterventionSession, type RunEvent, type RunStatus, type StepStatus, type SubagentBlock, type WorkspaceInfo } from "@orch/protocol";
+import { TERMINAL_STATUSES, type Finding, type HarnessModels, type InterventionChoice, type InterventionSession, type PushedHead, type RunEvent, type RunStatus, type StepStatus, type SubagentBlock, type WorkspaceInfo } from "@orch/protocol";
 
 export interface ToolCallView {
   toolCallId: string;
@@ -105,6 +105,8 @@ export interface RunViewState {
   name?: string;
   error?: string;
   workspace?: WorkspaceInfo;
+  /** Last push of the run's own branch; a retry keeps it, since the branch is still on the remote. */
+  pushedHead?: PushedHead;
   currentStepId?: string;
   steps: Record<string, StepView>;
   /** Step ids in the order their first event arrived (the run's execution order). */
@@ -589,6 +591,8 @@ export function applyRunEvent(state: RunViewState, ev: RunEvent): RunViewState {
     case "manager.reply":
     case "manager.consumed":
       return s;
+    case "run.pushed":
+      return { ...s, pushedHead: ev.payload };
   }
 }
 

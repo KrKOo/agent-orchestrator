@@ -9,6 +9,17 @@ const ev = (e: Omit<RunEvent, "seq" | "runId" | "ts">): RunEvent =>
 const chunk = (sessionUpdate: string, text: string) =>
   ev({ type: "acp.update", stepId: "a", payload: { update: { sessionUpdate, content: { type: "text", text } } } });
 
+test("run.pushed keeps the last push, also across a retry", () => {
+  seq = 0;
+  const pushed = (sha: string) => ev({ type: "run.pushed", payload: { branch: "orch/x", sha: sha.repeat(40) } });
+  const s = applyRunEvents(initialRunViewState, [
+    pushed("a"),
+    pushed("b"),
+    ev({ type: "run.status", payload: { status: "queued", resumeFromStepId: "a" } }),
+  ]);
+  expect(s.pushedHead).toEqual({ branch: "orch/x", sha: "b".repeat(40) });
+});
+
 describe("applyRunEvents", () => {
   test("coalesces chunks, merges tool calls, replaces plans, tracks subagents and dialogs", () => {
     seq = 0;

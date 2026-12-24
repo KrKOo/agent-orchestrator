@@ -601,6 +601,23 @@ describe("scheduler per-repo cap", () => {
     expect(deps.runs.get(a[2]!)!.status).toBe("assigned");
   });
 
+  test("runs on a Gitea repository of the same name are not counted", () => {
+    const deps = testDeps({
+      config: { ...APP_CONFIG, github: { ...APP_CONFIG.github, maxConcurrentPerRepo: 1 } },
+      credentials: new FakeCredentials(),
+    });
+    connectRunner(deps, "r1", caps({ acceptUntrusted: true, allowedRoots: [], maxConcurrentJobs: 10 }));
+    const definition = flowDef({
+      workspace: { kind: "github_repo", host: "gitea", repo: "o/r" },
+      steps: [{ id: "p", name: "P", kind: "prompt", prompt: "x" }],
+    });
+    const gitea = [1, 2].map((n) => addRun(deps, { definition, createdAt: n }));
+    const github = { repo: "o/r", number: 1, headSha: "h", baseSha: "b" };
+    const pr = addRun(deps, { trust: "untrusted", triggerKind: "github", definition: prFlowDef(), github, createdAt: 3 });
+    deps.scheduler.kick();
+    for (const id of [...gitea, pr]) expect(deps.runs.get(id)!.status).toBe("assigned");
+  });
+
   test("manual PR runs count toward and respect the per-repo cap", () => {
     const deps = testDeps({
       config: { ...APP_CONFIG, github: { ...APP_CONFIG.github, maxConcurrentPerRepo: 1 } },

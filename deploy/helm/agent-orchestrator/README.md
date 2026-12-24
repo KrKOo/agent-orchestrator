@@ -100,7 +100,17 @@ The server reads these from `ORCH_SESSION_SECRET`, `ORCH_GITHUB_TOKEN`, `ORCH_GI
 Secret from values instead (they then live in the Helm release).
 
 `auth.mode: password` takes its `password` from `auth-password` (`ORCH_AUTH_PASSWORD`) and its `sessionSecret` from
-`session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`).
+`session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`),
+a `gitea` block its `token` from `gitea-token` (`ORCH_GITEA_TOKEN`).
+
+`server.config.gitea` (`url`, `org`) names the one Gitea organization the server accepts workspaces from. It is
+independent of the top-level `gitea.*` values, which deploy an instance: set it by hand for that instance too. One `url`
+is meant for the server, the runners and the user's browser, so use the browser-facing address (the Ingress), reachable
+from the server and runner pods. The in-cluster Service URL works for the pods but breaks the web UI's repository, branch
+and pull request links and its checkout command. Runners clone from and push to it: it must answer them without redirects
+(e.g. http to https), and a private CA must be in the runner image's system trust store, because the host's git config is
+ignored there. The token reaches everything its Gitea user can, so use a dedicated user limited to that organization
+(["Agent credentials"](#agent-credentials)).
 
 See [`ci/example-values.yaml`](ci/example-values.yaml) for a complete production-shaped values file.
 
@@ -234,12 +244,15 @@ workspace that is or contains one is refused at run start. `skillDirs` default t
 - **Sandbox baseline**: a deny-all policy for every `orch.role=sandbox` pod; policies are additive, so it only
   matters if a per-run policy is missing.
 - **Server** (`server.networkPolicy.enabled`): ingress on 7800 from the chart's runner pods and `ingressFrom`.
-- **Gitea** (`gitea.networkPolicy.enabled`): ingress on 3000 from the chart's runner pods (runners' namespace and
-  runner pod labels together, so sandbox and egress pods do not match) and `gitea.networkPolicy.ingressFrom`.
+- **Gitea** (`gitea.networkPolicy.enabled`): ingress on 3000 from the chart's server pod, its runner pods (runners'
+  namespace and runner pod labels together, so sandbox and egress pods do not match) and
+  `gitea.networkPolicy.ingressFrom`.
 
 ## Upgrading
 
 - Upgrade the server before the Kubernetes runners: an older server drops a hello that advertises `kubernetes`.
+- The version with Gitea workspaces changes the wire protocol: upgrade the server and **all** runners, bare-host ones
+  included, together.
 - A runner StatefulSet replaces its pod by deleting it first. Its live runs end; on start the new pod deletes the
   runner's leftover sandbox objects.
 - The server Deployment uses `Recreate`: expect a short outage per upgrade.
@@ -293,7 +306,8 @@ namespace, and the fixed claim name lets this release adopt the volume of an old
 - **The release namespace is allowed.** The chart has no Role for the server (the runners' Role is its only RBAC),
   and neither the server pod nor the Gitea pod mounts a service account token, so neither can read the other's
   Secret or exec into the other's pod. Network access is limited by each pod's own NetworkPolicy: the server admits
-  runner pods and the ingress controller on 7800, Gitea admits runner pods and the ingress controller on 3000.
+  runner pods and the ingress controller on 7800, Gitea admits the server, runner pods and the ingress controller on
+  3000.
   What remains is people: anyone with namespace-wide RBAC there sees both the server's Secret (GitHub credentials,
   session secret) and `gitea-secrets`. Keep the default `<release namespace>-gitea` unless both audiences are the
   same.
@@ -393,41 +407,42 @@ Security → Two-Factor Authentication). Registration is disabled; create furthe
 
 ### Agent credentials
 
-Same model as compose ([`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials)): runs
-never see a Gitea credential; tokens live with the runner, outside every sandbox.
+Same model as compose ([`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials), with what
+the token can reach): the server holds one token and hands it to runners for clone and push; sandboxes never see it.
 
 1. Bot user: `$kg admin user create --username orch-bot --email orch-bot@<domain> --random-password`
 2. As admin in the web UI: organization `orch`, a team (e.g. `runners`) with **Write** permission on **selected
-   repositories only**, `orch-bot` in it, and only the repos the runners need.
-3. One token per runner:
+   repositories only** and the right to create repositories (task scratch repositories), `orch-bot` in it, and only the
+   repos flows need.
+3. The server's token (scopes: [`deploy/gitea/README.md#server-token`](../../gitea/README.md#server-token)):
 
    ```sh
-   $kg admin user generate-access-token --username orch-bot --token-name runner-<name> \
-     --scopes write:repository --raw
+   $kg admin user generate-access-token --username orch-bot --token-name orch-server \
+     --scopes write:repository,write:organization --raw
    ```
 
-4. Store it in the git credential store of the runner user:
-   - Bare-host runner: step 4 of [`deploy/gitea/README.md#agent-credentials`](../../gitea/README.md#agent-credentials).
-   - Runner of this chart: its `$HOME` is `/data/home` on its PVC, which no sandbox mounts (keep `/data/home` and
-     `/data` out of `config.allowedRoots`). From a shell in the runner pod
-     (`kubectl exec -it -n orch-runners orch-agent-orchestrator-runner-<name>-0 -- bash`), with the in-cluster URL:
+   Put it under the key `gitea-token` in the server's Secret (`server.existingSecret`, or `server.secrets.giteaToken`).
+4. In `my-values.yaml`, then `helm upgrade`:
 
-     ```sh
-     url=http://gitea-http.orch-gitea.svc.cluster.local:3000
-     git config --global "credential.$url.helper" store
-     umask 077
-     read -rs token && printf 'http://orch-bot:%s@%s\n' "$token" "${url#http://}" >> ~/.git-credentials
-     chmod 600 ~/.git-credentials
-     ```
+   ```yaml
+   server:
+     config:
+       gitea:
+         url: https://git.example.com   # gitea.server.rootUrl
+         org: orch
+   ```
 
-     That URL is plain HTTP inside the cluster network (limited by Gitea's NetworkPolicy to runner pods); use the
-     public `rootUrl` instead if the cluster network is not trusted.
+   With `server.existingSecret` and an unchanged config, restart the server pod to pick the token up ("Upgrading").
+
+Runners need no Gitea credential of their own. Only for manual pushes from a `local_path` clone on a bare-host runner,
+see "Manual pushes from a runner host" in [`deploy/gitea/README.md`](../../gitea/README.md#manual-pushes-from-a-runner-host-optional).
 
 ### Git access (HTTP only)
 
-- Clone and push over `https://<gitea.server.domain>/<owner>/<repo>.git` through the Ingress, or, from the chart's
-  runner pods, `http://gitea-http.<gitea namespace>.svc.cluster.local:3000/<owner>/<repo>.git` (`helm install`
-  prints both).
+- Clone and push over `https://<gitea.server.domain>/<owner>/<repo>.git` through the Ingress; runs use
+  `server.config.gitea.url`. The chart's server and runner pods can also reach
+  `http://gitea-http.<gitea namespace>.svc.cluster.local:3000` (`helm install` prints both), but that URL is no good as
+  `server.config.gitea.url` ("GitHub App").
 - SSH is off: `GITEA__server__START_SSH_SERVER=false` keeps the built-in SSH server from starting, and
   `GITEA__server__DISABLE_SSH=true` hides SSH clone URLs. Both are managed settings, so `extraSettings` cannot turn
   SSH back on.
@@ -435,11 +450,18 @@ never see a Gitea credential; tokens live with the runner, outside every sandbox
 
 ### Runner network reachability
 
-- Runners of this chart reach the Service directly; Gitea's NetworkPolicy admits their pods only, never sandbox or
-  egress pods in the same namespace.
+- The server pod and the runners of this chart must reach `server.config.gitea.url`, so from inside the cluster through
+  the Ingress. Check it in a pod of each (the images have no `curl`); it must print 200:
+
+  ```sh
+  bun -e 'console.log((await fetch("https://<gitea.server.domain>/api/healthz", { redirect: "manual" })).status)'
+  ```
+
+- Gitea's NetworkPolicy also admits these pods directly on 3000, never sandbox or egress pods in the runners'
+  namespace.
 - Bare-host runners reach Gitea only at `gitea.server.rootUrl`, through the Ingress. If the instance is not meant to
-  be public, limit the Ingress to runner hosts and admins (e.g. ingress-nginx
-  `nginx.ingress.kubernetes.io/whitelist-source-range`).
+  be public, limit the Ingress to runner hosts, the cluster's own egress addresses, admins and reviewers (e.g.
+  ingress-nginx `nginx.ingress.kubernetes.io/whitelist-source-range`).
 - Sandboxes never reach Gitea: clone and push happen in the runner, as with compose
   ([`deploy/gitea/README.md#runner-network-reachability`](../../gitea/README.md#runner-network-reachability)).
 

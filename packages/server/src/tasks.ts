@@ -16,6 +16,7 @@ import {
   type TaskIntegration,
   type TaskMessage,
   type TaskRow,
+  type TaskScratchRepo,
   type TaskStreamItem,
   type UpdateTaskBody,
 } from "@orch/protocol";
@@ -168,11 +169,12 @@ function inboxBatches(items: TaskMessage[]): TaskMessage[][] {
 }
 
 /**
- * The PR URLs a child run's `github_pr` steps produced (each step's output is its PR URL), in step order. A flow
- * may open several PRs, so every step counts, not just the first.
+ * The PR URLs a child run's PR steps produced (each step's output is its PR URL), in step order. A flow may open
+ * several PRs, so every step counts, not just the first. Callers that act on the PRs through GitHub pass
+ * `["github_pr"]`: a Gitea PR URL can look exactly like a GitHub one.
  */
-export function childPrUrls(db: Db, run: RunRecord): string[] {
-  const ids = run.definition.steps.filter((s) => s.kind === "github_pr").map((s) => s.id);
+export function childPrUrls(db: Db, run: RunRecord, kinds: readonly ("github_pr" | "gitea_pr")[] = ["github_pr", "gitea_pr"]): string[] {
+  const ids = run.definition.steps.filter((s) => kinds.some((kind) => kind === s.kind)).map((s) => s.id);
   if (ids.length === 0) return [];
   const outputs = new Map(
     db
@@ -186,11 +188,22 @@ export function childPrUrls(db: Db, run: RunRecord): string[] {
 }
 
 /**
- * Renders the manager's brief: settings, integration branches/final PRs, the child run ledger and the
+ * The brief's scratch repository section. The guidance is here and not in the static system prompt, so a manager on a
+ * server without Gitea is never told to use a tool that can only fail.
+ */
+function scratchBrief(scratch: TaskRecord["scratchRepo"], giteaConfigured: boolean): string {
+  if (!giteaConfigured) return "Scratch repositories are unavailable: this server has no Gitea configured.";
+  return `Scratch repository (Gitea):
+${scratch ? `${scratch.repo} (default branch ${scratch.defaultBranch}): ${scratch.url}` : "(none — create_scratch_repo creates it)"}
+For single-use scripts and outputs that belong to no project (analysis, reports, generated data), call \`create_scratch_repo\` and use flows on it with workspace \`{ "kind": "github_repo", "host": "gitea", "repo": "<its repo>" }\`. Project code NEVER goes there: it goes through the task repositories. Each run there pushes its own branch, shown by \`list_runs\`/\`get_run\`; to continue that work, start a flow with \`workspace.baseRef\` set to the branch. Its branches are not merged with \`merge_pr\` and are no part of the final PR.`;
+}
+
+/**
+ * Renders the manager's brief: settings, integration branches/final PRs, the scratch repository, the child run ledger and the
  * chat history up to the consumed seq. Agent sessions never resume, so a restarted manager rehydrates
  * from this.
  */
-export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[]): string {
+export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[], giteaConfigured: boolean): string {
   const s = task.settings;
   const repos = s.repos.map((r) => `- ${r.github} (${r.localPath})`).join("\n");
   const integration = Object.entries(task.integration).map(([repo, e]) => {
@@ -226,6 +239,8 @@ Non-terminal child runs allowed at once: ${s.maxParallelRuns}
 Integration branches / final PRs:
 ${integration.length ? integration.join("\n") : "(none yet — created when the first code run starts)"}
 
+${scratchBrief(task.scratchRepo, giteaConfigured)}
+
 Child runs (newest first):
 ${ledger.join("\n") || "(none yet)"}
 
@@ -238,7 +253,7 @@ ${history || "(no messages yet)"}`;
  * `manager` row (replies and `ask_user` questions get seqs after the items they answer, so a seq cut would drop
  * them) plus the consumed `user`/`event` rows; unconsumed ones are left out because they arrive via `manager.inbox`.
  */
-export function managerContext(db: Db, task: TaskRecord): ManagerContext {
+export function managerContext(db: Db, task: TaskRecord, giteaConfigured: boolean): ManagerContext {
   const messages = db
     .select()
     .from(taskMessages)
@@ -257,7 +272,7 @@ export function managerContext(db: Db, task: TaskRecord): ManagerContext {
     .where(and(eq(runs.taskId, task.id), eq(runs.role, "worker")))
     .orderBy(desc(runs.createdAt))
     .all();
-  return { taskId: task.id, title: task.title, brief: brief(db, task, messages, childRuns) };
+  return { taskId: task.id, title: task.title, brief: brief(db, task, messages, childRuns, giteaConfigured) };
 }
 
 /**
@@ -422,6 +437,7 @@ export class TaskService {
       createdBy,
       settings: body.settings,
       integration: {},
+      scratchRepo: null,
       inboxAckedSeq: 0,
       managerRunId: null,
       createdAt: now,
@@ -664,6 +680,12 @@ export class TaskService {
       .returning()
       .get() ?? task) as TaskRecord;
     this.publishTask(updated);
+  }
+
+  /** Records the task's scratch repository once it exists on Gitea. */
+  noteScratchRepo(taskId: string, scratchRepo: TaskScratchRepo): void {
+    const updated = this.deps.db.update(tasks).set({ scratchRepo, updatedAt: Date.now() }).where(eq(tasks.id, taskId)).returning().get();
+    if (updated) this.publishTask(updated);
   }
 
   /** The manager asked something (`ask_user`) or stopped: user attention is needed. */

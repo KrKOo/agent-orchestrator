@@ -38,6 +38,7 @@ import { ApiRequestError, api, errorMessage } from "../api";
 import { DEFAULT_LOCAL_WORKSPACE, InputsPanel } from "../components/InputsPanel";
 import { KIND_LABEL, conditionSubtitle, loopStopSubtitle, StepPanel } from "../components/StepPanel";
 import { RunDialog } from "../components/RunDialog";
+import { stepKindsFor, workspaceLabel } from "../gitHost";
 import { KindIcon } from "../components/icons";
 import { Modal, Popover, Skeleton, usePageTitle } from "../ui";
 import { useToast } from "../components/Toast";
@@ -107,6 +108,7 @@ function newStep(kind: StepKind, id: string, def: FlowDefinition, at: number): S
     case "git_push":
       return { ...base, kind };
     case "github_pr":
+    case "gitea_pr":
       return { ...base, kind, titleFrom: lastAgent, bodyFrom: lastAgent, draft: false };
     case "intervention":
       return { id, name: KIND_LABEL[kind], kind, message: "" };
@@ -302,7 +304,7 @@ function settingsSubtitle(def: FlowDefinition): string {
   }
   if (pullRequestInputOf(def)) return "manual · pull request checkout";
   const ws = def.workspace;
-  if (ws.kind === "github_repo") return ws.repo ? `${ws.repo}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
+  if (ws.kind === "github_repo") return ws.repo ? `${workspaceLabel(ws)}${ws.baseRef ? `@${ws.baseRef}` : ""}` : "(choose a repository)";
   return ws.kind === "local_path" ? ws.path || "(choose a workspace path)" : "manual";
 }
 
@@ -325,6 +327,7 @@ function stepSubtitle(step: Step, def: FlowDefinition): string {
     case "git_push":
       return "push run branch";
     case "github_pr":
+    case "gitea_pr":
       return `title ${step.titleFrom || "?"} · body ${step.bodyFrom || "?"}`;
     case "intervention":
       return step.choices ? `choices: ${step.choices.map((c) => c.label || c.id).join(" / ")}` : step.message?.split("\n")[0] || "wait for user";
@@ -869,7 +872,12 @@ export function FlowEditor() {
       )}
 
       {insertAt !== null && (
-        <AddStepDialog at={insertAt} onPick={(kind) => insertStep(kind, insertAt)} onClose={() => setInsertAt(null)} />
+        <AddStepDialog
+          at={insertAt}
+          workspace={draft.workspace}
+          onPick={(kind) => insertStep(kind, insertAt)}
+          onClose={() => setInsertAt(null)}
+        />
       )}
       {blocker.state === "blocked" && blockerOpen && (
         <Modal
@@ -947,19 +955,30 @@ const KIND_HELP: Record<StepKind, string> = {
   shell: "Run a bash command in the sandbox; its stdout feeds later steps",
   git_snapshot: "Record the workspace and diff it against the previous pass or the run start (for incremental reviews)",
   git_commit: "Commit the worktree with a generated message",
-  git_push: "Push the run branch to GitHub",
+  git_push: "Push the run branch to GitHub or Gitea",
   github_pr: "Open a pull request from the run branch",
+  gitea_pr: "Open a pull request on Gitea from the run branch",
   intervention: "Pause and chat with the run's agent sessions, then continue",
   github_comment: "Post a comment on an issue or pull request input",
   loop: "Jump back to an earlier step: repeat a fixed count, until a value is truthy/falsy, or ask each time",
   condition: "Branch on a value: run a then-block, optionally an else-block; the other branch is skipped",
 };
 
-/** "Add step" dialog: a filter box plus the 2-column kind grid; arrows move focus, Enter picks. */
-function AddStepDialog({ at, onPick, onClose }: { at: number; onPick: (kind: StepKind) => void; onClose: () => void }) {
+/** "Add step" dialog: a filter box plus the 2-column grid of kinds the workspace takes; arrows move focus, Enter picks. */
+function AddStepDialog({
+  at,
+  workspace,
+  onPick,
+  onClose,
+}: {
+  at: number;
+  workspace: FlowDefinition["workspace"];
+  onPick: (kind: StepKind) => void;
+  onClose: () => void;
+}) {
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const kinds = STEP_KINDS.filter(
+  const kinds = stepKindsFor(workspace).filter(
     (kind) => KIND_LABEL[kind].toLowerCase().includes(needle) || KIND_HELP[kind].toLowerCase().includes(needle),
   );
   const onGridKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {

@@ -1,9 +1,9 @@
 // REST response shapes shared by the server (`/api/*`) and the web UI.
 // Timestamps are epoch milliseconds.
 import { z } from "zod";
-import { RunEvent, type Finding, RunStatus, type StepStatus } from "./events";
+import { RunEvent, type Finding, type PushedHead, RunStatus, type StepStatus } from "./events";
 import { type FlowDefinition, HarnessModels } from "./flow";
-import { TaskIntegration, TaskMessage, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
+import { TaskIntegration, TaskMessage, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
 /** `user`: written in the UI; `manager`: created by a task's manager (`taskId` set); `builtin`: shipped. */
@@ -30,7 +30,7 @@ export interface RunGitHubInfo {
   checkRunId?: number;
 }
 
-/** Where a run's code lives: host workspace path, orchestrator branch, GitHub origin repo. */
+/** Where a run's code lives: host workspace path, orchestrator branch, origin repo (`owner/name`) on GitHub or Gitea. */
 export interface WorkspaceInfo {
   path: string;
   branch?: string;
@@ -65,6 +65,8 @@ export interface RunRow {
   role: "manager" | "worker" | null;
   /** Task child runs: who answers the run's interventions and permission requests. */
   interventionHandler: "user" | "manager" | null;
+  /** Last commit the run pushed to its own branch, if any. */
+  pushedHead: PushedHead | null;
 }
 
 /** `GET /api/runs` returns at most this many rows per page; a full page means there may be more. */
@@ -181,6 +183,17 @@ export interface MeResponse {
   user: { id: string; login: string } | null;
 }
 
+/**
+ * `GET /api/gitea`: the server's Gitea, null when none is configured. Only what the UI needs for links and the
+ * workspace picker; the access token never leaves the server.
+ */
+export interface GiteaInfo {
+  /** Base URL without a trailing slash; may carry a path prefix. */
+  url: string;
+  /** Organization every workspace repository belongs to. */
+  org: string;
+}
+
 /** `POST /auth/login` (password auth mode); answered with `MeResponse` on success, 401 otherwise. */
 export const LoginBody = z.object({ username: z.string(), password: z.string() });
 export type LoginBody = z.infer<typeof LoginBody>;
@@ -201,6 +214,8 @@ export interface TaskRow {
   createdBy: string | null;
   settings: TaskSettings;
   integration: TaskIntegration;
+  /** The task's Gitea scratch repository; null until the manager creates it. */
+  scratchRepo: TaskScratchRepo | null;
   /** The current (or last) manager run; null before the first one. */
   managerRunId: string | null;
   /** Highest task message seq the manager consumed. */

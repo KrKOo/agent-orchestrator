@@ -7,10 +7,20 @@ import { join } from "node:path";
 import { type AssignedRun, FlowDefinition, type GitHubTokenParams } from "@orch/protocol";
 import { ulid } from "ulid";
 import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
-import { PUSH_BUNDLE_FILE, pushBundle } from "../src/git";
+import { PUSH_BUNDLE_FILE, pushBundle, type PushBundleOptions } from "../src/git";
+import { bundleInSandbox } from "../src/job";
 import { mountToSubPath } from "../src/sandbox/kubernetes";
-import type { Mount } from "../src/sandbox/types";
-import { forcePushLease, orchBranch, prepareWorkspace, repoCacheDir, resolveWorkspacePath, type WorkspaceContext } from "../src/workspace";
+import { type Mount, type Sandbox, sinkToWritable } from "../src/sandbox/types";
+import {
+  forcePushLease,
+  orchBranch,
+  ownBranchPushLease,
+  type PreparedWorkspace,
+  prepareWorkspace,
+  repoCacheDir,
+  resolveWorkspacePath,
+  type WorkspaceContext,
+} from "../src/workspace";
 
 let root: string;
 let config: RunnerConfig;
@@ -58,6 +68,22 @@ function wctx(runId: string): WorkspaceContext & { calls: GitHubTokenParams[] } 
   };
 }
 
+/** The Gitea counterpart: `gitea.token` reports `url`, while git runs against the same local remote. */
+function giteaCtx(runId: string, url = "https://gitea.test"): WorkspaceContext & { methods: string[] } {
+  const methods: string[] = [];
+  return {
+    methods,
+    runDir: join(config.dataDir, "runs", runId),
+    rpc: async <T>(method: string) => {
+      methods.push(method);
+      return { token: "gitea-read", url } as T;
+    },
+    gitUrl: "https://github.invalid",
+    giteaGitUrl: `file://${ghRoot}`,
+    log: () => {},
+  };
+}
+
 function repoRun(workspace: Record<string, unknown> = {}, over: Partial<AssignedRun> = {}, steps: unknown[] = []): AssignedRun {
   const definition = FlowDefinition.parse({
     name: "gh",
@@ -67,6 +93,47 @@ function repoRun(workspace: Record<string, unknown> = {}, over: Partial<Assigned
   });
   return { runId: ulid(), trust: "owner", definition, inputs: {}, ...over };
 }
+
+/** Runs the sandbox side of a push for real, on the host. */
+const hostSandbox: Sandbox = {
+  exec: (argv, cwd) => {
+    const proc = Bun.spawn(argv, { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
+  },
+  writeFiles: async () => {},
+  destroy: async () => {},
+};
+
+/** `git_push` of a run's own branch as the job does it: export in the "sandbox", then push from the quarantine. */
+async function pushRun(ws: PreparedWorkspace, runDir: string, over: Partial<PushBundleOptions> = {}): Promise<string> {
+  const bundleFile = join(runDir, PUSH_BUNDLE_FILE);
+  const { cacheObjects, fetched } = ws.pushInSandbox!;
+  await bundleInSandbox(hostSandbox, ws.hostPath, bundleFile, fetched.map((f) => f.sha), new AbortController().signal);
+  return pushBundle({
+    runDir,
+    bundleFile,
+    repo: ws.repo!,
+    branch: ws.branch!,
+    token: "write-token",
+    baseUrl: `file://${ghRoot}`,
+    cacheObjects,
+    fetched,
+    leaseSha: null,
+    log: () => {},
+    ...over,
+  });
+}
+
+/** A commit the agent makes in the sandbox; returns its sha. */
+function agentCommit(ws: PreparedWorkspace, file: string): string {
+  writeFileSync(join(ws.hostPath, file), `${file}\n`);
+  sh(ws.hostPath, "git", "add", "-A");
+  sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+  return sh(ws.hostPath, "git", "rev-parse", "HEAD");
+}
+
+const remoteSha = (branch: string, repo = "widget"): string =>
+  sh(root, "git", "--git-dir", join(ghRoot, "acme", `${repo}.git`), "rev-parse", `refs/heads/${branch}`);
 
 beforeAll(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "wsghrepo-")));
@@ -255,23 +322,15 @@ describe("github_repo workspace", () => {
     const ctx = wctx(run.runId);
     const ws = await prepareWorkspace(run, config, ctx);
     expect(ws.commitInSandbox).toBe(true);
-    expect(ws.pushInSandbox).toBe(true);
+    const cacheObjects = join(repoCacheDir(config, "acme/widget"), "objects");
+    expect(ws.pushInSandbox).toEqual({ cacheObjects, fetched: [{ branch: "main", sha: remoteSha("main") }] });
     const cache = repoCacheDir(config, "acme/widget");
     const refsBefore = sh(cache, "git", "for-each-ref");
     const objectsBefore = filesUnder(join(cache, "objects")).sort();
-    // The agent's commit, made in the sandbox.
-    writeFileSync(join(ws.hostPath, "new.txt"), "new\n");
-    sh(ws.hostPath, "git", "add", "-A");
-    sh(ws.hostPath, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "agent change");
-    const sha = sh(ws.hostPath, "git", "rev-parse", "HEAD");
+    const sha = agentCommit(ws, "new.txt");
 
     // The sandbox exports; the host only opens the destination. No host git runs on the run repo.
-    const bundleFile = join(ctx.runDir, PUSH_BUNDLE_FILE);
-    mkdirSync(ctx.runDir, { recursive: true });
-    const bundle = Bun.spawnSync(["git", "bundle", "create", bundleFile, "HEAD"], { cwd: ws.hostPath, stdout: "pipe", stderr: "pipe" });
-    expect(bundle.stderr.toString()).toBe("");
-    expect(bundle.exitCode).toBe(0);
-    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+    const pushed = await pushRun(ws, ctx.runDir);
 
     expect(pushed).toBe(sha);
     expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(sha);
@@ -333,10 +392,333 @@ describe("github_repo workspace", () => {
 
     // The production path never runs host git on the run repo. The quarantine only reads the bundle the sandbox
     // exported, so the same planted metadata is irrelevant and A's own commit is pushed to A's run branch.
-    const pushed = await pushBundle(ctx.runDir, bundleFile, ws.repo!, ws.branch!, "write-token", undefined, null, `file://${ghRoot}`);
+    const pushed = await pushBundle({
+      runDir: ctx.runDir,
+      bundleFile,
+      repo: ws.repo!,
+      branch: ws.branch!,
+      token: "write-token",
+      baseUrl: `file://${ghRoot}`,
+      ...ws.pushInSandbox!,
+      leaseSha: null,
+      log: () => {},
+    });
     expect(pushed).toBe(aSha);
     expect(sh(root, "git", "--git-dir", join(ghRoot, "acme", "widget.git"), "rev-parse", `refs/heads/${ws.branch}`)).toBe(aSha);
     expect(aSha).not.toBe(bSha);
+  });
+
+  test("a push sends only the run's own objects, also after the base branch moved on", async () => {
+    const big = join(ghRoot, "acme", "big.git");
+    const bigWork = join(root, "big-work");
+    mkdirSync(bigWork);
+    sh(root, "git", "init", "-q", "--bare", "-b", "main", big);
+    // Keep every received pack, so `in-pack` counts what pushes sent.
+    sh(big, "git", "config", "receive.unpackLimit", "1");
+    sh(bigWork, "git", "init", "-q", "-b", "main");
+    const commit = (n: number) => {
+      writeFileSync(join(bigWork, `f${n}.txt`), `${n}\n`);
+      sh(bigWork, "git", "add", ".");
+      sh(bigWork, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", `c${n}`);
+    };
+    for (let n = 0; n < 30; n++) commit(n);
+    sh(bigWork, "git", "push", "-q", big, "main");
+    const received = () => Number(/^in-pack: (\d+)$/m.exec(sh(big, "git", "count-objects", "-v"))![1]);
+    expect(received()).toBe(90);
+
+    const run = repoRun({ repo: "acme/big" });
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    const base = remoteSha("main", "big");
+    commit(30);
+    sh(bigWork, "git", "push", "-q", big, "main");
+    const cache = repoCacheDir(config, "acme/big");
+    const refsBefore = sh(cache, "git", "for-each-ref");
+
+    const sha = agentCommit(ws, "agent.txt");
+    const before = received();
+    const logs: string[] = [];
+    expect(await pushRun(ws, ctx.runDir, { log: (text) => logs.push(text) })).toBe(sha);
+    expect(remoteSha(ws.branch!, "big")).toBe(sha);
+    expect(received() - before).toBeLessThan(10);
+    expect(logs).toEqual([]);
+    // The bundle leaves the base out too: it names it as a prerequisite.
+    expect(readFileSync(join(ctx.runDir, PUSH_BUNDLE_FILE), "latin1")).toContain(`\n-${base} `);
+    // The moved tip went into the quarantine, not into the shared cache.
+    expect(sh(cache, "git", "for-each-ref")).toBe(refsBefore);
+  });
+
+  test("a run without a commit of its own pushes its branch at the base commit", async () => {
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    expect(await pushRun(ws, ctx.runDir)).toBe(remoteSha("main"));
+    expect(remoteSha(ws.branch!)).toBe(remoteSha("main"));
+  });
+
+  test("a continuing resume pushes with the recorded base, or everything when the record is missing or invalid", async () => {
+    const run = repoRun();
+    const ctx = wctx(run.runId);
+    const { fetched } = (await prepareWorkspace(run, config, ctx)).pushInSandbox!;
+    const record = join(ctx.runDir, "push-base.json");
+    const resumed = { ...run, resume: { fromStepIdx: 1, prior: [] } };
+    expect((await prepareWorkspace(resumed, config, ctx)).pushInSandbox!.fetched).toEqual(fetched);
+
+    const breakRecord = [() => rmSync(record), () => writeFileSync(record, JSON.stringify([{ branch: "main", sha: "--all" }]))];
+    let leaseSha: string | null = null;
+    for (const [i, breakIt] of breakRecord.entries()) {
+      breakIt();
+      const ws = await prepareWorkspace(resumed, config, ctx);
+      expect(ws.pushInSandbox!.fetched).toEqual([]);
+      const sha = agentCommit(ws, `resumed-${i}.txt`);
+      expect(await pushRun(ws, ctx.runDir, { leaseSha })).toBe(sha);
+      expect(remoteSha(ws.branch!)).toBe(sha);
+      leaseSha = sha;
+    }
+  });
+
+  test("a base branch deleted since the run started does not fail the push", async () => {
+    sh(work, "git", "checkout", "-q", "-b", "doomed", "main");
+    pushCommit("doomed", "doomed.txt");
+    const run = repoRun({ baseRef: "doomed" });
+    const ctx = wctx(run.runId);
+    const ws = await prepareWorkspace(run, config, ctx);
+    sh(join(ghRoot, "acme", "widget.git"), "git", "update-ref", "-d", "refs/heads/doomed");
+    const sha = agentCommit(ws, "after-delete.txt");
+    const logs: string[] = [];
+    expect(await pushRun(ws, ctx.runDir, { log: (text) => logs.push(text) })).toBe(sha);
+    expect(remoteSha(ws.branch!)).toBe(sha);
+    expect(logs).toEqual([expect.stringContaining("Could not fetch doomed before the push")]);
+  });
+
+  describe("over http", () => {
+    /** Git honors `http_proxy`; the loopback server must be reached directly. */
+    const saved = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+    beforeAll(() => {
+      process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1";
+    });
+    afterAll(() => {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+    const basic = Buffer.from("x-access-token:write-token").toString("base64");
+
+    test("a failed tip fetch is logged without the token, even when the remote echoes it", async () => {
+      const seen: (string | null)[] = [];
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          seen.push(req.headers.get("authorization"));
+          return new Response(`denied: write-token ${req.headers.get("authorization")}\n`, { status: 403, headers: { "content-type": "text/plain" } });
+        },
+      });
+      const run = repoRun();
+      const ctx = wctx(run.runId);
+      const ws = await prepareWorkspace(run, config, ctx);
+      agentCommit(ws, "http.txt");
+      const logs: string[] = [];
+      const push = pushRun(ws, ctx.runDir, { baseUrl: `http://127.0.0.1:${server.port}`, log: (text) => logs.push(text) });
+      await expect(push).rejects.toThrow("403");
+      expect(seen[0]).toBe(`basic ${basic}`);
+      // The remote's text reached the log, so the redaction had something to remove.
+      expect(logs).toEqual([expect.stringContaining("denied: *** basic ***")]);
+      expect(logs[0]).not.toContain("write-token");
+      expect(logs[0]).not.toContain(basic);
+    });
+
+    test("an abort during the tip fetch ends the push", async () => {
+      const abort = new AbortController();
+      let requests = 0;
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => {
+          requests++;
+          abort.abort();
+          // Git's transport helper outlives the killed git until the server answers.
+          return new Response("gone", { status: 503 });
+        },
+      });
+      const run = repoRun();
+      const ctx = wctx(run.runId);
+      const ws = await prepareWorkspace(run, config, ctx);
+      agentCommit(ws, "abort.txt");
+      const logs: string[] = [];
+      const over = { baseUrl: `http://127.0.0.1:${server.port}`, signal: abort.signal, log: (text: string) => void logs.push(text) };
+      await expect(pushRun(ws, ctx.runDir, over)).rejects.toThrow();
+      expect(requests).toBe(1);
+      expect(logs).toEqual([]);
+      expect(existsSync(join(ctx.runDir, "push-quarantine.git"))).toBe(false);
+    });
+
+    /** A server that redirects everything to `target`, and one that records whether anything followed. */
+    function redirecting() {
+      const seen: (string | null)[] = [];
+      const followed: string[] = [];
+      const target = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          followed.push(req.url);
+          return new Response("nothing here", { status: 404 });
+        },
+      });
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) => {
+          seen.push(req.headers.get("authorization"));
+          const { pathname, search } = new URL(req.url);
+          return Response.redirect(`http://127.0.0.1:${target.port}${pathname}${search}`, 302);
+        },
+      });
+      return {
+        url: `http://127.0.0.1:${server.port}`,
+        targetUrl: `http://127.0.0.1:${target.port}`,
+        seen,
+        followed,
+        [Symbol.asyncDispose]: async () => {
+          await Promise.all([server.stop(true), target.stop(true)]);
+        },
+      };
+    }
+    const messageOf = (p: Promise<unknown>): Promise<string> => p.then(() => "", (err: unknown) => (err as Error).message);
+
+    test("Gitea git follows no redirect, even when the host's git config asks for it", async () => {
+      await using r = redirecting();
+      const gitconfig = join(root, "redirect.gitconfig");
+      writeFileSync(gitconfig, `[http "${r.url}"]\n\tfollowRedirects = true\n`);
+      const saved = process.env.GIT_CONFIG_GLOBAL;
+      process.env.GIT_CONFIG_GLOBAL = gitconfig;
+      try {
+        const run = repoRun({ host: "gitea" });
+        const failed = await messageOf(prepareWorkspace(run, config, { ...giteaCtx(run.runId, r.url), giteaGitUrl: undefined }));
+        expect(failed).not.toBe("");
+        expect(r.seen).toEqual([`basic ${Buffer.from("x-access-token:gitea-read").toString("base64")}`]);
+        expect(r.followed).toEqual([]);
+
+        const pushRunRun = repoRun({ host: "gitea" });
+        const ctx = giteaCtx(pushRunRun.runId);
+        const ws = await prepareWorkspace(pushRunRun, config, ctx);
+        agentCommit(ws, "redirect.txt");
+        const logs: string[] = [];
+        const pushFailed = await messageOf(pushRun(ws, ctx.runDir, { gitea: true, baseUrl: r.url, log: (text) => logs.push(text) }));
+        expect(pushFailed).not.toBe("");
+        expect(r.seen).toContain(`basic ${basic}`);
+        expect(r.followed).toEqual([]);
+        for (const text of [failed, pushFailed, ...logs]) {
+          for (const secret of ["gitea-read", "write-token", basic]) expect(text).not.toContain(secret);
+        }
+
+        // GitHub redirects renamed repositories, so there they are still followed. Also shows the server above redirects.
+        const gh = repoRun({ repo: "acme/renamed" });
+        await messageOf(prepareWorkspace(gh, config, { ...wctx(gh.runId), gitUrl: r.url }));
+        expect(r.followed).not.toEqual([]);
+      } finally {
+        if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+        else process.env.GIT_CONFIG_GLOBAL = saved;
+      }
+    });
+
+    test("Gitea git ignores the config of a repository around the data dir", async () => {
+      await using r = redirecting();
+      // E.g. dotfiles kept in a git repo at $HOME. The run dir is no repo itself, so git would discover this one.
+      const home = join(root, "dotfiles");
+      const runDir = join(home, "data", "runs", "r1");
+      mkdirSync(runDir, { recursive: true });
+      sh(home, "git", "init", "-q");
+      const pushedHead = { branch: "orch/r1", sha: mainSha };
+      for (const [key, value] of [
+        [`http.${r.url}.followRedirects`, "true"],
+        [`url.${r.targetUrl}/.insteadOf`, `${r.url}/`],
+      ] as const) {
+        sh(home, "git", "config", key, value);
+        const url = `${r.url}/acme/widget.git`;
+        expect(await messageOf(ownBranchPushLease(runDir, url, "orch/r1", "write-token", pushedHead, { gitea: true })), key).not.toBe("");
+        expect(r.followed, key).toEqual([]);
+      }
+      // Both requests reached the configured server, so the checks above are not vacuous.
+      expect(r.seen).toEqual([`basic ${basic}`, `basic ${basic}`]);
+    });
+
+    test("a clone error does not repeat the token the server echoes", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (req) =>
+          new Response(`denied: gitea-read ${req.headers.get("authorization")}\n`, { status: 403, headers: { "content-type": "text/plain" } }),
+      });
+      const run = repoRun({ host: "gitea" });
+      const ctx = { ...giteaCtx(run.runId, `http://127.0.0.1:${server.port}`), giteaGitUrl: undefined };
+      const failed = await messageOf(prepareWorkspace(run, config, ctx));
+      expect(failed).toContain("denied: *** basic ***");
+      expect(failed).not.toContain("gitea-read");
+    });
+  });
+
+  describe('host "gitea"', () => {
+    test("clones and pushes like GitHub, from its own cache, without the token on disk", async () => {
+      const run = repoRun({ host: "gitea" });
+      const ctx = giteaCtx(run.runId, "https://Gitea.test/git/");
+      const ws = await prepareWorkspace(run, config, ctx);
+      expect(ctx.methods).toEqual(["gitea.token"]);
+      expect(ws.giteaUrl).toBe("https://gitea.test/git");
+      const cache = repoCacheDir(config, "acme/widget", ws.giteaUrl);
+      expect(readFileSync(join(ws.hostPath, ".git", "objects", "info", "alternates"), "utf8")).toBe(`${join(cache, "objects")}\n`);
+      expect(ws.mounts).toContainEqual({ hostPath: cache, containerPath: cache, readonly: true });
+      expect(sh(ws.hostPath, "git", "rev-parse", "HEAD")).toBe(remoteSha("main"));
+
+      const sha = agentCommit(ws, "gitea.txt");
+      expect(await pushRun(ws, ctx.runDir, { gitea: true })).toBe(sha);
+      expect(remoteSha(ws.branch!)).toBe(sha);
+
+      const secrets = ["gitea-read", "write-token"].flatMap((t) => [t, Buffer.from(`x-access-token:${t}`).toString("base64")]);
+      for (const file of [cache, ws.hostPath, ctx.runDir].flatMap(filesUnder)) {
+        const text = readFileSync(file, "latin1");
+        expect(secrets.some((s) => text.includes(s)), file).toBe(false);
+      }
+    });
+
+    test("equal names on GitHub and on different Gitea servers have separate caches under repos/", () => {
+      const dirs = [undefined, "https://a.test", "https://b.test", "https://a.test/git"].map((url) => repoCacheDir(config, "Acme/Widget", url));
+      expect(new Set(dirs).size).toBe(4);
+      expect(dirs[0]).toBe(join(config.dataDir, "repos", "acme", "widget.git"));
+      for (const dir of dirs.slice(1)) expect(dir.startsWith(join(config.dataDir, "repos", "@gitea", ""))).toBe(true);
+      // No GitHub owner can be named like the Gitea subtree.
+      expect(() => repoRun({ repo: "@gitea/widget" })).toThrow();
+    });
+
+    test("only a plain http(s) base URL is used, and the error does not repeat it", async () => {
+      for (const url of [`file://${ghRoot}`, "ssh://git@h.test", "ext::sh -c id", "nope", "https://user:hunter2@h.test", "https://h.test/?token=hunter2"]) {
+        const run = repoRun({ host: "gitea" });
+        // `giteaGitUrl` stays set: the test origin must not bypass the check.
+        const failed = await prepareWorkspace(run, config, giteaCtx(run.runId, url)).then(() => "", (err: unknown) => (err as Error).message);
+        expect(failed, url).toContain("The server's Gitea URL");
+        expect(failed).not.toContain(url);
+        expect(failed).not.toContain("hunter2");
+        expect(existsSync(join(config.dataDir, "worktrees", run.runId))).toBe(false);
+      }
+    });
+
+    test("a continuing resume keeps the recorded URL without an RPC; a retry from step 0 takes the new one", async () => {
+      const run = repoRun({ host: "gitea" });
+      const first = await prepareWorkspace(run, config, giteaCtx(run.runId));
+      const moved = giteaCtx(run.runId, "https://moved.test");
+      const resumed = await prepareWorkspace({ ...run, resume: { fromStepIdx: 1, prior: [] } }, config, moved);
+      expect(moved.methods).toEqual([]);
+      expect(resumed.giteaUrl).toBe(first.giteaUrl!);
+      expect(resumed.pushInSandbox).toEqual(first.pushInSandbox!);
+
+      writeFileSync(join(moved.runDir, "gitea-url"), "file:///etc");
+      await expect(prepareWorkspace({ ...run, resume: { fromStepIdx: 1, prior: [] } }, config, moved)).rejects.toThrow("retry from the first step");
+
+      const restarted = await prepareWorkspace({ ...run, resume: { fromStepIdx: 0, prior: [] } }, config, moved);
+      expect(restarted.giteaUrl).toBe("https://moved.test");
+      expect(restarted.pushInSandbox!.cacheObjects).toBe(join(repoCacheDir(config, "acme/widget", "https://moved.test"), "objects"));
+    });
   });
 
   test("orchBranch uses the full run id so same-millisecond runs do not collide", () => {
