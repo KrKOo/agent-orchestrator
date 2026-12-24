@@ -305,8 +305,9 @@ The manager's tools (`repo` arguments take a `host` when the name alone is ambig
 writable worktree of the local clone, or on a writable `github_repo` workspace) start from it and open their PRs into it
 (per-run overrides; flow definitions stay unchanged). The manager squash-merges those PRs one at a time; a conflicting PR
 goes to the built-in **resolve-conflicts** run, which rebases the PR branch onto its base, resolves the conflicts, runs
-the checks and pushes with `--force-with-lease` (only `orch/*` branches are ever force-pushed or merged). Finally the manager
-opens one PR from the integration branch to the default branch with a
+the checks and pushes with `--force-with-lease`. Runs and the manager only ever force-push or merge `orch/*` branches; the
+server also force-pushes the branches and tags of a copy (see below) while it makes the copy, before any of the task's
+runs can start on it. Finally the manager opens one PR from the integration branch to the default branch with a
 `Closes #n` line per issue — on GitHub, merges into a non-default branch close no issues.
 
 **Gitea repositories.** Issues, the integration branch, squash merges, resolve-conflicts and the final PR work as on
@@ -333,9 +334,10 @@ a GitHub repository, or ask the manager in the chat to work on the repository, w
   or reopen it. If it is the first repository, the chat says why it failed and the task shows "needs input".
 - An upstream can be listed once per task: as a copy or as the GitHub repository itself.
 - The server needs `git`, access to github.com, and free space in its temp directory (`TMPDIR`, default `/tmp`) for a bare
-  clone of each running copy (at most two at once, 30 minutes each). Runners and sandboxes never contact the upstream.
+  clone of each running copy (at most two at once, 30 minutes each). The server makes the copy, not a runner or a sandbox.
 - Nothing deletes a copy on Gitea, also not when the repository leaves the task.
-- Nothing is written to the upstream. The manager can only read its issues, without credentials.
+- Nothing in the orchestrator writes to the upstream, and no GitHub credentials reach a sandbox. The manager can only read
+  its issues, without credentials.
 - Code runs on a copy always start from the integration branch and open their PRs into it, also with `merge: "direct"`.
 - The manager never merges the final PR of a copy: `autoMergeFinal` has no effect there, and you need not merge it either.
   **Take to GitHub** on the task page is the way out: it has the pull request text the manager wrote for the upstream, and

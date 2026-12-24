@@ -421,8 +421,8 @@ the token can reach): the server holds one token and hands it to runners for clo
 
 1. Bot user: `$kg admin user create --username orch-bot --email orch-bot@<domain> --random-password`
 2. As admin in the web UI: organization `orch`, a team (e.g. `runners`) with **Write** permission on **selected
-   repositories only** and the right to create repositories (task scratch repositories), `orch-bot` in it, and only the
-   repos flows need.
+   repositories only** and the right to create repositories (task scratch repositories and copies of upstream
+   repositories), `orch-bot` in it, and only the repos flows need.
 3. The server's token (scopes: [`deploy/gitea/README.md#server-token`](../../gitea/README.md#server-token)):
 
    ```sh

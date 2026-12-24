@@ -126,7 +126,10 @@ describe("handoff of a copy", () => {
     const { get } = setup({ copy: { handoff: undefined } });
     const res = await get("handoff");
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: expect.stringContaining("open_final_pr again") });
+    expect(await res.json()).toEqual({
+      error:
+        "The final pull request exists, but no title and description for Acme/App are stored. Ask the manager in the chat to call open_final_pr again.",
+    });
     expect((await get("handoff/patch")).status).toBe(200);
   });
 

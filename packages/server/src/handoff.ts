@@ -50,7 +50,10 @@ export function taskHandoff(deps: AppDeps, taskId: string, upstream: string | un
   const { copy, finalPr } = finishedCopy(deps, taskId, upstream);
   const { handoff, baseSha, defaultBranch } = copy;
   if (!handoff || baseSha === undefined || defaultBranch === undefined) {
-    throw new HandoffError(`No text for the pull request to ${copy.upstream} is stored: ask the manager to call open_final_pr again`, 409);
+    throw new HandoffError(
+      `The final pull request exists, but no title and description for ${copy.upstream} are stored. Ask the manager in the chat to call open_final_pr again.`,
+      409,
+    );
   }
   return {
     upstream: copy.upstream,
