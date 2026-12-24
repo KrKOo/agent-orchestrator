@@ -267,6 +267,17 @@ function flowToStart(deps: ManagerToolDeps, task: TaskRecord, args: ManagerToolC
   return { id: flow.id, version: flow.version, definition: flow.definition, checkNetwork: flow.taskId === task.id };
 }
 
+/**
+ * Whether the task's `allowNetworkModes` apply to a retry of a run of `flowId`: the flows `flowToStart` checks, judged
+ * by the flow as it is now. A promoted flow is the user's, so it is exempt like at a start. A deleted one no longer
+ * tells whose it was, so it is checked: the user can still retry the run themselves.
+ */
+function retryChecksNetwork(deps: ManagerToolDeps, flowId: string): boolean {
+  if (isBuiltinFlowId(flowId)) return STARTABLE_BUILTIN_FLOWS.some((b) => b.id === flowId);
+  const flow = deps.tasks.db.select({ taskId: flows.taskId }).from(flows).where(eq(flows.id, flowId)).get();
+  return !flow || flow.taskId !== null;
+}
+
 /** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps. */
 function inputSummary(def: FlowDefinition, input: InputDef): Record<string, unknown> {
   const sets = flowBindings(def)
@@ -991,6 +1002,8 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         if ((child.overrides?.workspaceRoot ?? null) !== (repo?.localPath ?? null)) {
           throw new ManagerToolError("the task's repositories changed since this run started; start a new run instead");
         }
+        // The user may have restricted the network modes since the run started.
+        if (retryChecksNetwork(deps, child.flowId)) checkNetworkMode(live, child.definition);
         const out = retryRun(deps, child.id, call.args.fromStepId);
         if (!out.ok) throw new ManagerToolError(opErrorMessage(out));
         return { ok: true };

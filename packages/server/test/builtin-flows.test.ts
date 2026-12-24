@@ -209,6 +209,87 @@ describe("start_run of built-in flows", () => {
   });
 });
 
+describe("retry_run and the task's network modes", () => {
+  const ALLOWLIST = { sandbox: { network: { mode: "allowlist", allow: ["pypi.org"] } } };
+  const REFUSED = 'network mode "allowlist" is not allowed for this task (allowed: gateway_only)';
+
+  /** A task that allowed `allowlist`, with helpers to fail a run, restrict the task and retry as its manager. */
+  function retrySetup() {
+    const env = setup();
+    const { deps, taskId, tool, start } = env;
+    const failed = async (args: ManagerToolCallOf<"start_run">["args"]) => {
+      const { id, definition } = await start(args);
+      expect(definition.sandbox.network.mode).toBe("allowlist");
+      deps.runs.terminate(id, "failed", "x");
+      return id;
+    };
+    const restrict = () => {
+      const { settings } = deps.tasks.get(taskId)!;
+      deps.tasks.update(taskId, { settings: { ...settings, allowNetworkModes: ["gateway_only"] } });
+    };
+    const createFlow = async (): Promise<string> => (await tool({ name: "create_flow", args: { definition: definition(ALLOWLIST) } })).flowId;
+    const retry = (runId: string) => tool({ name: "retry_run", args: { runId } });
+    const status = (runId: string) => deps.tasks.run(runId)!.status;
+    return { ...env, failed, restrict, createFlow, retry, status };
+  }
+  const investigate = { flowId: INVESTIGATE_FLOW_ID, inputs: { task: "x", network_mode: "allowlist" } };
+
+  test("a mode the task still allows is accepted", async () => {
+    const { failed, createFlow, retry, status } = retrySetup();
+    for (const args of [investigate, { flowId: await createFlow() }]) {
+      const run = await failed(args);
+      await retry(run);
+      expect(status(run)).toBe("queued");
+    }
+  });
+
+  test("after a restriction, runs of built-in and manager-created flows are refused; the user can still retry them", async () => {
+    const { deps, failed, restrict, createFlow, retry, status } = retrySetup();
+    const failedRuns = [await failed(investigate), await failed({ flowId: await createFlow() })];
+    restrict();
+    for (const run of failedRuns) {
+      await expect(retry(run)).rejects.toThrow(REFUSED);
+      expect(status(run)).toBe("failed");
+      const res = await createApp(deps).request(`/api/runs/${run}/retry`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      expect(res.status).toBe(200);
+      expect(status(run)).toBe("queued");
+    }
+  });
+
+  test("a restriction made while the retry is queued applies", async () => {
+    const { deps, taskId, failed, restrict, retry, status } = retrySetup();
+    const run = await failed(investigate);
+    const gate = Promise.withResolvers<void>();
+    const earlier = deps.tasks.serializeChildStart(taskId, () => gate.promise);
+    const queued = retry(run);
+    restrict();
+    gate.resolve();
+    await expect(queued).rejects.toThrow(REFUSED);
+    await earlier;
+    expect(status(run)).toBe("failed");
+  });
+
+  test("runs of user and promoted flows and of resolve-conflicts are exempt; a deleted flow's are not", async () => {
+    const { deps, taskId, failed, restrict, createFlow, retry, status } = retrySetup();
+    storeUserFlow(deps, "mine", ALLOWLIST);
+    const [promoted, deleted] = [await createFlow(), await createFlow()];
+    const user = await failed({ flowId: "mine" });
+    const promotedRun = await failed({ flowId: promoted });
+    const deletedRun = await failed({ flowId: deleted });
+    const resolve = addRun(deps, { taskId, role: "worker", status: "failed", flowId: "builtin:resolve-conflicts", definition: flowDef(definition(ALLOWLIST)) });
+    const app = createApp(deps);
+    expect((await app.request(`/api/flows/${promoted}/promote`, { method: "POST" })).status).toBe(200);
+    expect((await app.request(`/api/flows/${deleted}`, { method: "DELETE" })).status).toBe(204);
+    restrict();
+    for (const run of [user, promotedRun, resolve]) {
+      await retry(run);
+      expect(status(run)).toBe("queued");
+    }
+    await expect(retry(deletedRun)).rejects.toThrow(REFUSED);
+    expect(status(deletedRun)).toBe("failed");
+  });
+});
+
 describe("get_run", () => {
   const narration = "Looking at the next file. ".repeat(1_000);
   /** Stores what `stepId` of `runId` ended with and returns that step as `get_run` shows it. */
