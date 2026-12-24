@@ -1,12 +1,14 @@
-import type { CreateCommentResult, CreatePullRequestResult, GitHubIssueInput } from "@orch/protocol";
+import type { CreateCommentResult, CreatePullRequestResult, GitHubIssueInput, RepoHost } from "@orch/protocol";
 import type { CheckAnnotation, CheckConclusion } from "./report";
 
 // A trailing path, query or fragment (`/files`, `#discussion_r1`) is allowed; anything else after the number is not.
 const ISSUE_URL_RE = /^https:\/\/github\.com\/([^/?#]+)\/([^/?#]+)\/issues\/(\d+)(?:[/?#].*)?$/;
 const PR_URL_RE = /^https:\/\/github\.com\/([^/?#]+)\/([^/?#]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 
-/** An issue or pull request parsed from its github.com URL. */
+/** An issue or pull request by repository and number, e.g. parsed from its github.com URL. */
 export interface GitHubRef {
+  /** Set by callers that also know Gitea (`parseIssueRef`); absent means GitHub. */
+  host?: RepoHost;
   repo: string;
   number: number;
 }
@@ -102,6 +104,11 @@ export interface PullStatus {
   mergeable: boolean | null;
   /** GitHub `mergeable_state`: clean | dirty | blocked | behind | unstable | unknown | has_hooks | draft. */
   mergeableState: string;
+  /**
+   * Gitea only: the head of this open PR lacks commits of its base. A base that requires up-to-date branches refuses
+   * such a merge, but reads as `unknown`, not `behind`, for a token that may not read the protection rule.
+   */
+  outdated?: boolean;
   head: { ref: string; sha: string; repo: string | null };
   base: { ref: string; sha: string };
   /** Check runs and commit statuses of `head.sha`. */

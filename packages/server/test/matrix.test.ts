@@ -116,6 +116,25 @@ describe("MatrixService", () => {
     expect(binding(deps)).toBe(task!.id);
   });
 
+  test("taskSettings may name a repository without a local clone, also on Gitea; one the server cannot use is refused with the reason", async () => {
+    const { managerModels } = taskSettings;
+    const { deps, say } = setup({ taskSettings: { repos: [{ github: "acme/app" }], managerModels } });
+    await say("Add dark mode");
+    const [task] = deps.tasks.list(false);
+    expect(binding(deps)).toBe(task!.id);
+    expect(deps.tasks.run(task!.managerRunId!)!.definition.workspace).toEqual({ kind: "github_repo", host: "github", repo: "acme/app", access: "ro" });
+
+    const onGitea = { taskSettings: { repos: [{ host: "gitea", github: "orch/app" }], managerModels } };
+    const unconfigured = setup(onGitea);
+    expect((await unconfigured.say("Add dark mode"))[0]).toContain("Gitea is not configured");
+    expect(unconfigured.deps.tasks.list(true)).toHaveLength(0);
+
+    const gitea = setup(onGitea, { gitea: { url: "https://git.test", org: "orch", token: "t" } });
+    await gitea.say("Add dark mode");
+    const [created] = gitea.deps.tasks.list(false);
+    expect(gitea.deps.tasks.run(created!.managerRunId!)!.definition.workspace).toMatchObject({ host: "gitea", repo: "orch/app", access: "ro" });
+  });
+
   test("plain text in an unbound room without taskSettings gets a hint", async () => {
     const { deps, say } = setup();
     expect((await say("hello"))[0]).toContain("!use");

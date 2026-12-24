@@ -32,7 +32,7 @@ export function testDeps(
     ...(opts.credentials ? { credentials: opts.credentials } : {}),
     ...(opts.fetch ? { github: new GitHubApi(opts.fetch, TEST_API, TEST_WEB) } : {}),
     ...(opts.matrixFetch ? { matrixFetch: opts.matrixFetch } : {}),
-    ...(opts.giteaFetch ? { giteaFetch: opts.giteaFetch } : {}),
+    ...(opts.giteaFetch ? { giteaFetch: opts.giteaFetch, giteaRecheckMs: 0 } : {}),
   });
 }
 
@@ -144,7 +144,7 @@ export function addTask(deps: AppDeps, over: Partial<typeof schema.tasks.$inferI
       status: "active",
       createdBy: null,
       settings: {
-        repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }],
+        repos: [{ host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
         interventions: "manager",
         merge: "auto",
         autoMergeFinal: false,

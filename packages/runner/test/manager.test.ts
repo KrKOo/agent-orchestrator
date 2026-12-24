@@ -305,6 +305,46 @@ describe("manager loop", () => {
     expect(echoed).not.toContain("duplicate ignored");
   });
 
+  test("a read-only github_repo manager needs no allowedRoots, and each start sees the current default branch", async () => {
+    const remote = join(root, "gh", "acme", "app.git");
+    sh(root, "git", "clone", "-q", "--bare", repo, remote);
+    for (const file of ["one.txt", "two.txt"]) {
+      const work = join(root, `work-${file}`);
+      sh(root, "git", "clone", "-q", remote, work);
+      writeFileSync(join(work, file), "x\n");
+      sh(work, "git", "add", ".");
+      sh(work, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+      sh(work, "git", "push", "-q", "origin", "main");
+
+      const sandboxes = new FakeSandboxProvider();
+      const { deps, sent } = managerDeps(sandboxes);
+      const calls: unknown[] = [];
+      deps.config = { ...config, allowedRoots: [] };
+      deps.githubGitUrl = `file://${join(root, "gh")}`;
+      deps.rpc = async <T>(method: string, params: unknown) => {
+        calls.push({ method, params });
+        return { token: "tok" } as T;
+      };
+      const definition = FlowDefinition.parse({ ...managerDefinition("M"), workspace: { kind: "github_repo", repo: "acme/app", access: "ro" } });
+      const run = assignedManager("M", { taskId: "task1", title: "T", brief: "B" }, { definition });
+      const dir = join(config.dataDir, "worktrees", run.runId);
+      let seen = false;
+      sandboxes.onExec = () => {
+        seen ||= existsSync(join(dir, file));
+      };
+      await runJob(run, deps, new AbortController().signal, undefined, undefined);
+
+      expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+      expect(calls).toEqual([{ method: "github.token", params: { runId: run.runId, repo: "acme/app", access: "read" } }]);
+      expect(seen).toBe(true);
+      // A manager is never retried: its run repo must not pile up with every start.
+      expect(existsSync(dir)).toBe(false);
+      const repoMounts = sandboxes.specs[0]!.mounts.filter((m) => m.hostPath.startsWith(dir) || m.hostPath.startsWith(join(config.dataDir, "repos")));
+      expect(repoMounts.length).toBeGreaterThan(0);
+      expect(repoMounts.every((m) => m.readonly)).toBe(true);
+    }
+  });
+
   test("idle timeout exits succeeded", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, sent, events } = managerDeps(sandboxes);
@@ -436,6 +476,27 @@ describe("rejectReason: manager and overrides", () => {
     });
     await runJob(run, deps, new AbortController().signal);
     expect(sent).toEqual([{ t: "job.rejected", runId: run.runId, reason: "Manager runs need a read-only workspace" }]);
+    expect(sandboxes.specs).toHaveLength(0);
+  });
+
+  test("manager on a writable github_repo workspace rejected", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps, sent } = managerDeps(sandboxes);
+    const definition = FlowDefinition.parse({ ...managerDefinition("M"), workspace: { kind: "github_repo", repo: "acme/app", access: "rw" } });
+    const run = assignedManager("M", { taskId: "task1", title: "T", brief: "B" }, { definition });
+    await runJob(run, deps, new AbortController().signal);
+    expect(sent).toEqual([{ t: "job.rejected", runId: run.runId, reason: "Manager runs need a read-only workspace" }]);
+    expect(sandboxes.specs).toHaveLength(0);
+  });
+
+  test("untrusted manager on a github_repo workspace rejected", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps, sent } = managerDeps(sandboxes);
+    deps.config = { ...config, acceptUntrusted: true };
+    const definition = FlowDefinition.parse({ ...managerDefinition("M"), workspace: { kind: "github_repo", repo: "acme/app", access: "ro" } });
+    const run = assignedManager("M", { taskId: "task1", title: "T", brief: "B" }, { definition, trust: "untrusted" });
+    await runJob(run, deps, new AbortController().signal);
+    expect(sent).toEqual([{ t: "job.rejected", runId: run.runId, reason: "Untrusted runs cannot use a github_repo workspace" }]);
     expect(sandboxes.specs).toHaveLength(0);
   });
 

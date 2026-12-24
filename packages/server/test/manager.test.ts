@@ -20,7 +20,7 @@ import { handleRunnerRpc, RunnerSession } from "../src/ws/runner";
 import { appendTaskMessage, INBOX_FRAME_BYTES, managerContext } from "../src/tasks";
 
 const settings: TaskSettings = {
-  repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }],
+  repos: [{ host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
   interventions: "manager",
   merge: "integration",
   autoMergeFinal: false,
@@ -72,7 +72,7 @@ function addChild(deps: AppDeps, taskId: string, runnerId: string | null, over: 
 
 /** Records PR `acme/app#number` as the task's final PR, which makes it one the task's manager may act on. */
 function ownFinalPr(deps: AppDeps, taskId: string, number: number): void {
-  deps.tasks.noteIntegration(taskId, "acme/app", {
+  deps.tasks.noteIntegration(taskId, { host: "github", github: "acme/app" }, {
     branch: integrationBranch(taskId),
     finalPr: { number, url: `https://github.com/acme/app/pull/${number}` },
   });
@@ -650,7 +650,10 @@ describe("manager.tool authorization", () => {
     expect(listed.map((f) => f.flowId)).toEqual([inside]);
   });
 
-  test.each(["github", "gitea"])("github_repo flows on %s are hidden from the manager and refused for child runs", async (host) => {
+  test.each([
+    ["github", "task repository acme/app has a local clone"],
+    ["gitea", "is neither a repository of this task nor its Gitea scratch repository"],
+  ])("github_repo flows on %s are hidden and refused for a task repository with a local clone", async (host, refused) => {
     const deps = testDeps({ config: { gitea: { url: "https://git.test", org: "acme", token: "t" } } });
     const { managerRunId } = await createTask(deps, client(deps));
     const now = Date.now();
@@ -666,9 +669,7 @@ describe("manager.tool authorization", () => {
     await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId } })).rejects.toThrow(
       `flow ${flowId} not found`,
     );
-    await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId } })).rejects.toThrow(
-      "task runs use the task's local repositories or its Gitea scratch repository",
-    );
+    await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId } })).rejects.toThrow(refused);
   });
 
   test("a workspace path escaping the task repo with .. is rejected", async () => {
@@ -755,7 +756,7 @@ describe("manager.tool authorization", () => {
     void deps.tasks.serializeChildStart(taskId, () => gate.promise);
     const queued = dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId } });
 
-    deps.tasks.update(taskId, { settings: { ...settings, repos: [{ github: "acme/other", localPath: "/Users/me/Documents/other" }] } });
+    deps.tasks.update(taskId, { settings: { ...settings, repos: [{ host: "github", github: "acme/other", localPath: "/Users/me/Documents/other" }] } });
     gate.resolve();
 
     await expect(queued).rejects.toThrow("is not inside a task repository");
@@ -837,19 +838,25 @@ describe("manager.tool authorization", () => {
 
   test("comment_issue uses the pull-request token for PRs and the issues token for issues", async () => {
     const accesses: string[] = [];
+    const bodies: string[] = [];
     const deps = testDeps({
       credentials: { configured: true, tokenFor: async (_repo: string, access: string) => (accesses.push(access), `tok-${access}`) } as AppDeps["credentials"],
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith("/repos/acme/app/issues/5") && (init?.method ?? "GET") === "GET") return Response.json({ number: 5, pull_request: { url: "x" } });
         if (url.endsWith("/repos/acme/app/issues/6") && (init?.method ?? "GET") === "GET") return Response.json({ number: 6 });
-        if (url.endsWith("/comments") && init?.method === "POST") return Response.json({ html_url: "https://github.com/acme/app/issues/1#c" });
+        if (url.endsWith("/comments") && init?.method === "POST") {
+          bodies.push(JSON.parse(String(init.body)).body);
+          return Response.json({ html_url: "https://github.com/acme/app/issues/1#c" });
+        }
         return Response.json({ message: "Not Found" }, { status: 404 });
       }) as typeof fetch,
     });
     const { managerRunId } = await createTask(deps, client(deps));
-    await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 5, body: "on the PR" } });
+    await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 5, body: "fixes #6" } });
     expect(accesses.at(-1)).toBe("report");
+    // Only Gitea comments get their closing keywords broken.
+    expect(bodies).toEqual(["fixes #6"]);
     await dispatchManagerTool(deps, managerRunId, { name: "comment_issue", args: { repo: "acme/app", number: 6, body: "on the issue" } });
     expect(accesses.at(-1)).toBe("comment");
   });
@@ -919,7 +926,7 @@ describe("manager.tool authorization", () => {
       steps: [{ id: "p", name: "P", kind: "prompt", prompt: "look" }],
     });
     const failed = addChild(deps, taskId, null, { status: "failed", definition, overrides: { workspaceRoot: "/Users/me/Documents/repo" } });
-    deps.tasks.update(taskId, { settings: { ...settings, repos: [{ github: "acme/other", localPath: "/Users/me/Documents/other" }] } });
+    deps.tasks.update(taskId, { settings: { ...settings, repos: [{ host: "github", github: "acme/other", localPath: "/Users/me/Documents/other" }] } });
 
     await expect(dispatchManagerTool(deps, managerRunId, { name: "retry_run", args: { runId: failed } })).rejects.toThrow(
       "is not inside a task repository",
@@ -1198,7 +1205,7 @@ describe("task scratch repository", () => {
       const id = `flow-${i}`;
       const definition = scratchFlow(repo, host);
       storeFlow(deps, id, { workspace: definition.workspace, steps: definition.steps });
-      const refused = "task runs use the task's local repositories or its Gitea scratch repository";
+      const refused = "is neither a repository of this task nor its Gitea scratch repository";
       await expect(dispatchManagerTool(deps, managerRunId, { name: "get_flow", args: { flowId: id } })).rejects.toThrow("not found");
       await expect(dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId: id } })).rejects.toThrow(refused);
       await expect(dispatchManagerTool(deps, managerRunId, { name: "create_flow", args: { definition } })).rejects.toThrow(refused);
@@ -1217,7 +1224,7 @@ describe("task scratch repository", () => {
     storeFlow(deps, "own", { ...bound, workspace: scratchFlow(repo).workspace });
     storeFlow(deps, "shared", { ...bound, workspace: scratchFlow("orch/shared").workspace });
     const start = (flowId: string, value: string) => dispatchManagerTool(deps, managerRunId, { name: "start_run", args: { flowId, inputs: { repo: value } } });
-    await expect(start("own", "orch/shared")).rejects.toThrow("task runs use the task's local repositories");
+    await expect(start("own", "orch/shared")).rejects.toThrow("is neither a repository of this task");
     await start("shared", repo);
     const children = deps.db.select().from(schema.runs).where(eq(schema.runs.taskId, taskId)).all().filter((r) => r.role === "worker");
     expect(children.map((r) => r.definition.workspace)).toMatchObject([{ kind: "github_repo", host: "gitea", repo }]);

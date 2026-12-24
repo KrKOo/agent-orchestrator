@@ -39,14 +39,14 @@ function homeserver(): { fetch: typeof fetch; sent: Sent[] } {
   return { fetch: fn as typeof fetch, sent };
 }
 
-export function setup(matrix: Record<string, unknown> = {}): {
+export function setup(matrix: Record<string, unknown> = {}, config: Record<string, unknown> = {}): {
   deps: AppDeps;
   svc: MatrixService;
   sent: Sent[];
   say: (text: string, sender?: string, roomId?: string) => Promise<string[]>;
 } {
   const hs = homeserver();
-  const deps = testDeps({ config: { matrix: { ...MATRIX, ...matrix } }, matrixFetch: hs.fetch });
+  const deps = testDeps({ config: { ...config, matrix: { ...MATRIX, ...matrix } }, matrixFetch: hs.fetch });
   const svc = deps.matrix!;
   let eventNo = 0;
   /** Sends `text` into `roomId` and returns the bodies the bot sent in reaction (earlier queued sends excluded). */
