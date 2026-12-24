@@ -14,6 +14,7 @@ import {
   type RunnerMessage,
   type SnapshotOutput,
   SNAPSHOT_FILES_LIMIT,
+  STEP_INPUT_MAX_CHARS,
   UNTRUSTED_PREAMBLE,
   TERMINAL_STATUSES,
   type SessionUpdate,
@@ -628,6 +629,10 @@ describe("runJob", () => {
           method: "github.createPullRequest",
           params: { title: "Structured title", body: "Structured\nbody" },
         });
+        expect(ofType(events, "step.input").find((e) => e.stepId === "pr")!.payload.fields).toEqual([
+          { name: "title", text: "Structured title" },
+          { name: "body", text: "Structured\nbody" },
+        ]);
       } finally {
         await deps.mcp.stop();
       }
@@ -1074,7 +1079,7 @@ describe("runJob", () => {
     const run = assigned({
       steps: [
         { kind: "prompt", id: "impl", name: "Implement", prompt: "write hello.txt" },
-        { kind: "intervention", id: "gate", name: "Gate", message: "Review the change" },
+        { kind: "intervention", id: "gate", name: "Gate", message: "Review the change: {{steps.impl.output}}" },
         { kind: "prompt", id: "after", name: "After", prompt: "echo {{steps.gate.output}}" },
       ],
     });
@@ -1084,10 +1089,14 @@ describe("runJob", () => {
     const [first, second] = ofType(events, "intervention.request");
     expect(first!.payload).toEqual({
       requestId: first!.payload.requestId,
-      message: "Review the change",
+      message: "Review the change: Hello, world",
       sessions: [{ id: "agent", label: "Agent session (last step: Implement)", output: "Hello, world" }],
       session: "agent",
     });
+    // Reported once, not again for the request after the chat turn.
+    expect(ofType(events, "step.input").filter((e) => e.stepId === "gate").map((e) => e.payload.fields)).toEqual([
+      [{ name: "message", text: "Review the change: Hello, world" }],
+    ]);
     // The agent got exactly the user's text (the fake echoes prompts containing "echo").
     const reply = second!.payload.sessions[0]!.output;
     expect(reply).toMatch(/^Hello, world\n+echo tweak it$/);
@@ -1292,6 +1301,145 @@ describe("runJob", () => {
     return run;
   };
 
+  describe("step.input", () => {
+    /** `[stepId, {field: text}]` of every reported input, in order. */
+    const inputsOf = (events: RunEventDraft[]) =>
+      ofType(events, "step.input").map((e) => [e.stepId, Object.fromEntries(e.payload.fields.map((f) => [f.name, f.text]))]);
+
+    test("reports what each step received, after its start and with templates resolved", async () => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      deps.rpc = async <T>() => ({ url: "https://github.com/acme/widget/issues/1#c" }) as T;
+      const run = assigned(
+        {
+          inputs: [
+            { key: "task", label: "Task", type: "text" },
+            { key: "issue", label: "Issue", type: "github_issue" },
+          ],
+          steps: [
+            { kind: "prompt", id: "plan", name: "Plan", prompt: "echo {{inputs.task}}" },
+            { kind: "command", id: "msg", name: "Msg", command: "commit-msg", args: "for {{inputs.task}}" },
+            { kind: "slash", id: "rev", name: "Review", command: "review", args: "{{inputs.task}} " },
+            { kind: "shell", id: "sh", name: "Shell", command: 'printf %s "{{inputs.task}}"' },
+            { kind: "condition", id: "if", name: "If", ref: "steps.sh.output", op: "equals", value: "boot", thenEnd: "post" },
+            { kind: "github_comment", id: "post", name: "Post", target: "issue", bodyFrom: "sh" },
+            { kind: "loop", id: "again", name: "Again", to: "if", maxIterations: 1 },
+          ],
+        },
+        "owner",
+        { inputs: { task: "boot", issue: { url: "https://github.com/acme/widget/issues/1", repo: "acme/widget", number: 1, title: "T", body: "B" } } },
+      );
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+      expect(inputsOf(events)).toEqual([
+        ["plan", { prompt: "echo boot" }],
+        ["msg", { prompt: expect.stringContaining("Write a commit message. for boot"), args: "for boot" }],
+        ["rev", { prompt: "/review boot" }],
+        ["sh", { command: `export ORCH_REF_0='boot'\nprintf %s "\${ORCH_REF_0}"` }],
+        ["if", { value: "boot" }],
+        ["post", { body: "boot" }],
+      ]);
+      for (const e of ofType(events, "step.input")) {
+        const started = events.findIndex((s) => s.type === "step.started" && s.stepId === e.stepId);
+        const finished = events.findIndex((s) => s.type === "step.finished" && s.stepId === e.stepId);
+        expect(events.indexOf(e)).toBeGreaterThan(started);
+        expect(events.indexOf(e)).toBeLessThan(finished);
+      }
+      // The gateway token and MCP bearer reach the sandbox, never an event.
+      expect(JSON.stringify(ofType(events, "step.input"))).not.toMatch(/gw-token|Bearer|secret/);
+    });
+
+    test("a skill step reports its arguments and the full prompt around the skill's text", async () => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      const skills = join(root, "skills");
+      mkdirSync(join(skills, "tidy"), { recursive: true });
+      writeFileSync(join(skills, "tidy", "SKILL.md"), "---\nname: tidy\n---\nTidy the code.\n");
+      deps.library = new Library([skills], []);
+      await deps.library.scan();
+      const run = assigned({
+        inputs: [{ key: "dir", label: "Dir", type: "text" }],
+        steps: [{ kind: "skill", id: "tidy", name: "Tidy", skill: "tidy", args: "in {{inputs.dir}}" }],
+      }, "owner", { inputs: { dir: "src" } });
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+      const prompt = [
+        'Apply the skill "tidy" now. Follow its instructions exactly.',
+        '<skill name="tidy">',
+        "Tidy the code.",
+        "</skill>",
+        "[Skill directory: /orch/skills/tidy]",
+        "Arguments: in src",
+      ].join("\n");
+      expect(inputsOf(events)).toEqual([["tidy", { prompt, args: "in src" }]]);
+    });
+
+    test("a command's arguments are reported only when its file uses $ARGUMENTS", async () => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      const commands = join(root, "args-commands");
+      mkdirSync(commands);
+      writeFileSync(join(commands, "with.md"), "Check $ARGUMENTS now.\n");
+      writeFileSync(join(commands, "without.md"), "Check it.\n");
+      deps.library = new Library([], [commands]);
+      await deps.library.scan();
+      const run = assigned({
+        steps: ["with", "without"].map((command) => ({ kind: "command" as const, id: command, name: command, command, args: "{{inputs.task}}" })),
+        inputs: [{ key: "task", label: "Task", type: "text" }],
+      }, "owner", { inputs: { task: "boot" } });
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+      expect(inputsOf(events)).toEqual([
+        ["with", { prompt: expect.stringContaining("Check boot now."), args: "boot" }],
+        ["without", { prompt: expect.stringContaining("Check it.") }],
+      ]);
+    });
+
+    test("a template that fails to render reports nothing: the step starts and fails", async () => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      const run = assigned({
+        inputs: [{ key: "task", label: "Task", type: "text" }],
+        steps: [{ kind: "prompt", id: "a", name: "A", prompt: "Do {{inputs.task}}" }],
+      });
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "failed", error: "Unknown template variable: inputs.task" });
+      expect(ofType(events, "step.started").map((e) => e.stepId)).toEqual(["a"]);
+      expect(ofType(events, "step.input")).toEqual([]);
+    });
+
+    test("a loop's second pass reports its own text, resolved from the first pass's outputs", async () => {
+      const { deps, events } = harnessDeps(new FakeSandboxProvider());
+      const run = assigned({
+        steps: [
+          { kind: "prompt", id: "review", name: "Review", prompt: "Previous fix: [{{steps.fix.output}}]" },
+          { kind: "shell", id: "fix", name: "Fix", command: "printf fixed" },
+          { kind: "loop", id: "again", name: "Again", to: "review", maxIterations: 2 },
+        ],
+      });
+      await runJob(run, deps, new AbortController().signal);
+
+      expect(inputsOf(events).filter(([id]) => id === "review")).toEqual([
+        ["review", { prompt: "Previous fix: []" }],
+        ["review", { prompt: "Previous fix: [fixed]" }],
+      ]);
+    });
+
+    test("added submit instructions count as sent; a long prompt is cut and carries its full length", async () => {
+      const { deps, events } = harnessDeps(new FakeSandboxProvider());
+      const long = "x".repeat(STEP_INPUT_MAX_CHARS);
+      const run = assigned({
+        inputs: [{ key: "task", label: "Task", type: "text" }],
+        steps: [{ kind: "prompt", id: "a", name: "A", prompt: "{{inputs.task}}", structured: { fields: [{ name: "ok", description: "Ok" }] } }],
+      }, "owner", { inputs: { task: long } });
+      await runJob(run, deps, new AbortController().signal);
+
+      const [field] = ofType(events, "step.input")[0]!.payload.fields;
+      expect(field!.text).toBe(long);
+      expect(field!.fullLength).toBeGreaterThan(STEP_INPUT_MAX_CHARS + "submit_output".length);
+    });
+  });
+
   describe("loop steps", () => {
     /** Shell snippet: bumps the counter file `name` in the worktree and leaves the new count in `$n`. */
     const bump = (name: string) => `n=$(($(cat ${name} 2>/dev/null || echo 0) + 1)); echo $n > ${name}; `;
@@ -1479,6 +1627,10 @@ describe("runJob", () => {
       expect(requests.map((e) => [e.stepId, e.payload.message, e.payload.repeat])).toEqual([
         ["again", "Again after a1?", { toStepId: "a", iteration: 2, maxIterations: 3 }],
         ["again", "Again after a2?", { toStepId: "a", iteration: 3, maxIterations: 3 }],
+      ]);
+      expect(ofType(events, "step.input").filter((e) => e.stepId === "again").map((e) => e.payload.fields)).toEqual([
+        [{ name: "message", text: "Again after a1?" }],
+        [{ name: "message", text: "Again after a2?" }],
       ]);
       expect(finishedOf(events, "a").map((p) => p.output)).toEqual(["a1", "a2"]);
       expect(finishedOf(events, "again").map((p) => p.output)).toEqual(["Repeating from A (iteration 2 of 3)", "Stopped: continued at iteration 2 of 3"]);
@@ -2612,6 +2764,10 @@ describe("runJob: untrusted pull request runs", () => {
     expect(first).toContain(`\n${UNTRUSTED_PREAMBLE}\n\nread app.py and echo`);
     expect(second).toContain("\necho again");
     expect(second).not.toContain(UNTRUSTED_PREAMBLE);
+    expect(ofType(events, "step.input").map((e) => e.payload.fields)).toEqual([
+      [{ name: "prompt", text: `${UNTRUSTED_PREAMBLE}\n\nread app.py and echo` }],
+      [{ name: "prompt", text: "echo again" }],
+    ]);
     // The checkout is deleted after the run.
     expect(existsSync(checkout)).toBe(false);
     expect(sandboxes.destroyed).toBe(1);
@@ -2963,6 +3119,10 @@ describe("runJob: github_repo workspaces", () => {
     ]);
     // The commit ran in the sandbox, not as host git on the run repo.
     expect(sandboxes.argvs.some((a) => a[0] === "bash" && a[3] === "orch-commit" && a[4] === "Orch Test" && a[5] === "orch@test")).toBe(true);
+    expect(ofType(events, "step.input").slice(2).map((e) => [e.stepId, e.payload.fields])).toEqual([
+      ["commit", [{ name: "message", text: "Hello, world" }]],
+      ["push", [{ name: "branch", text: branch }]],
+    ]);
     const sha = ofType(events, "step.finished")[2]!.payload.output;
     expect(sh(root, "git", "--git-dir", gadget, "rev-parse", `refs/heads/${branch}`)).toBe(sha!);
     expect(sh(root, "git", "--git-dir", gadget, "log", "-1", "--format=%s|%an", branch)).toBe("Hello, world|Orch Test");
@@ -3126,6 +3286,7 @@ describe("runJob: github_repo workspaces", () => {
       await runJob(repoRun([{ kind: "git_push", id: "push", name: "Push" }], { overrides }), deps, new AbortController().signal);
       expect(sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
       expect(ofType(events, "run.pushed")).toEqual([]);
+      expect(ofType(events, "step.input").map((e) => e.payload.fields)).toEqual([[{ name: "branch", text: overrides.pushBranch }]]);
     }
   });
 
@@ -3167,6 +3328,7 @@ describe("runJob: github_repo workspaces", () => {
     const head = `orch/${run.runId.toLowerCase()}`;
     expect(git("rev-parse", `${head}^`)).toBe(start);
     expect(rpcs.at(-1)).toMatchObject({ method: "github.createPullRequest", params: { repo: "acme/gadget", head, base: integration } });
+    expect(ofType(worker.events, "step.input").at(-1)!.payload.fields).toContainEqual({ name: "base", text: integration });
 
     // The integration branch moves on: the PR branch is rebased onto it and force-pushed, from the run repo alone.
     const moved = commit(integration, "other.txt");
@@ -3291,6 +3453,11 @@ describe("runJob: github_repo workspaces", () => {
         },
       ]);
       expect(JSON.stringify(first.events)).not.toContain("gitea-secret");
+      expect(ofType(first.events, "step.input").at(-1)!.payload.fields).toEqual([
+        { name: "title", text: "Hello, world" },
+        { name: "body", text: "Hello, world" },
+        { name: "base", text: "main" },
+      ]);
 
       const second = giteaDeps();
       const retry = giteaRun(steps("second"), { runId: run.runId, resume: { fromStepIdx: 0, prior: [] }, pushedHead: { branch, sha: pushed } });

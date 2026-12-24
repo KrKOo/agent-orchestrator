@@ -60,6 +60,42 @@ const PermissionOption = z.object({ optionId: z.string(), name: z.string(), kind
 export const InterventionSession = z.object({ id: z.string(), label: z.string(), output: z.string() });
 export type InterventionSession = z.infer<typeof InterventionSession>;
 
+/**
+ * Longest text of one `step.input` field, in UTF-16 code units. With at most `STEP_INPUT_MAX_FIELDS` fields even
+ * worst-case JSON escaping (6 bytes per unit) stays under the runner outbox's 1 MiB event cap, which would cut the
+ * text without recording it.
+ */
+export const STEP_INPUT_MAX_CHARS = 50_000;
+export const STEP_INPUT_MAX_FIELDS = 3;
+
+/**
+ * One text a step received, templates resolved:
+ * - `prompt`: the whole message of an agent or slash step, with everything the runner adds around the flow's prompt.
+ * - `args`: the arguments of a skill or command step, as `prompt` contains them; absent when the command has no
+ *   `$ARGUMENTS` and so drops them.
+ * - `command`: the script of a shell step.
+ * - `message`: the message of a gate (intervention, `ask` loop) or a commit.
+ * - `title`, `body`, `base`: of a pull request or comment.
+ * - `branch`: the branch a push updates.
+ * - `value`: the value a condition tested; empty when absent.
+ */
+export const StepInputField = z.object({
+  name: z.enum(["prompt", "args", "command", "message", "title", "body", "base", "branch", "value"]),
+  text: z.string().max(STEP_INPUT_MAX_CHARS),
+  /** Length of the whole text; set only when `text` is its cut-off start. */
+  fullLength: z.number().int().min(1).optional(),
+});
+export type StepInputField = z.infer<typeof StepInputField>;
+export type StepInputName = StepInputField["name"];
+
+/** The field for `text`, cut to `STEP_INPUT_MAX_CHARS` without splitting a surrogate pair. */
+export function stepInputField(name: StepInputName, text: string): StepInputField {
+  if (text.length <= STEP_INPUT_MAX_CHARS) return { name, text };
+  const last = text.charCodeAt(STEP_INPUT_MAX_CHARS - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? STEP_INPUT_MAX_CHARS - 1 : STEP_INPUT_MAX_CHARS;
+  return { name, text: text.slice(0, end), fullLength: text.length };
+}
+
 const base = {
   runId: z.string(),
   seq: z.number().int().min(1),
@@ -85,6 +121,16 @@ export const RunEvent = z.discriminatedUnion("type", [
     type: z.literal("step.started"),
     /** `iteration`: pass of the innermost loop enclosing the step that has repeated; absent while none has. */
     payload: z.object({ iteration: z.number().int().min(2).optional() }),
+  }),
+  /**
+   * What the running step was given in this pass, sent once its templates are resolved (after its `step.started`).
+   * Absent when the step takes no text or a template failed to render. Only flow text and values: never the
+   * sandbox environment, tokens or the MCP bearer.
+   */
+  z.object({
+    ...base,
+    type: z.literal("step.input"),
+    payload: z.object({ fields: z.array(StepInputField).min(1).max(STEP_INPUT_MAX_FIELDS) }),
   }),
   z.object({
     ...base,
