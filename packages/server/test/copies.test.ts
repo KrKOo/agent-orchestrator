@@ -9,7 +9,7 @@ import { MAX_PARALLEL_COPIES } from "../src/copies";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { copyRepoName } from "../src/gitea/workspace";
-import { dispatchManagerTool } from "../src/manager-tools";
+import { dispatchManagerTool, ManagerToolError } from "../src/manager-tools";
 import { managerContext, TaskError } from "../src/tasks";
 import { addRun, addTask, flowDef, testDeps } from "./helpers";
 import { ALICE, MATRIX, ROOM } from "./matrix-helpers";
@@ -546,6 +546,84 @@ describe("lifecycle of a copy", () => {
     deps.tasks.update(done.id, { status: "active" });
     await deps.copies.idle();
     expect(copyOf(done.id)?.status).toBe("ready");
+  });
+});
+
+describe("import_repo", () => {
+  /** A task on `repos` with a live manager run, and the tool called from it. */
+  function live(env: ReturnType<typeof setup>, ...repos: TaskRepo[]) {
+    const task = env.create(...repos);
+    const manager = managers(env.deps, task.id)[0]!;
+    env.deps.db.update(schema.runs).set({ status: "running", runnerId: "r1" }).where(eq(schema.runs.id, manager.id)).run();
+    const importRepo = (repo: string) => dispatchManagerTool(env.deps, manager.id, { name: "import_repo", args: { repo } });
+    return { id: task.id, importRepo, repos: () => env.deps.tasks.get(task.id)!.settings.repos };
+  }
+
+  test("returns before the copy is made, whose success is a note; a repeat call in any casing returns its state", async () => {
+    addUpstream();
+    const env = setup();
+    const gate = hold(env.gitea);
+    const { id, importRepo, repos } = live(env, PLAIN);
+    const copy = { repo: `orch/${copyRepoName(id, APP)}`, host: "gitea", upstream: APP };
+    expect(await importRepo(APP)).toEqual({ ...copy, status: "copying" });
+    expect(repos()).toEqual([PLAIN, { host: "gitea", github: copy.repo, upstream: APP }]);
+    expect(await importRepo("Acme/APP")).toEqual({ ...copy, status: "copying" });
+    gate.open();
+    await env.deps.copies.idle();
+    expect(env.texts(id, "event")).toEqual([expect.stringContaining("The copy of acme/app is ready")]);
+    expect(await importRepo("Acme/APP")).toEqual({ ...copy, status: "ready" });
+    expect(repos()).toHaveLength(2);
+    expect(env.gitea.created).toHaveLength(1);
+
+    // Removed and imported again: the finished copy is used at once.
+    env.patch(id, PLAIN);
+    expect(await importRepo(APP)).toEqual({ ...copy, status: "ready" });
+  });
+
+  test("a failure is a note, and only the user retries it", async () => {
+    const env = setup();
+    const { id, importRepo } = live(env, PLAIN);
+    await importRepo(APP);
+    await env.deps.copies.idle();
+    expect(env.texts(id, "event")).toEqual([expect.stringMatching(/^Copying acme\/app .*failed/)]);
+    const { attempt } = env.copyOf(id)!;
+    expect(await importRepo(APP)).toMatchObject({ status: "failed", error: expect.stringMatching(/^<untrusted_pr_text>\n.*does not exist/) });
+    expect(env.copyOf(id)).toMatchObject({ status: "failed", attempt });
+    env.deps.tasks.postMessage(id, { text: "again" });
+    expect(env.copyOf(id)?.status).toBe("copying");
+    await env.deps.copies.idle();
+  });
+
+  test("refuses a repository of the task, an eleventh one, and a server without Gitea", async () => {
+    const env = setup();
+    const { id, importRepo, repos } = live(env, PLAIN);
+    await expect(importRepo("Acme/Plain")).rejects.toThrow("is a GitHub repository of this task already");
+    await expect(importRepo("Acme/Plain")).rejects.toBeInstanceOf(ManagerToolError);
+    const ten = Array.from({ length: 10 }, (_, i): TaskRepo => ({ host: "github", github: `acme/r${i}` }));
+    env.patch(id, ...ten);
+    await expect(importRepo(APP)).rejects.toThrow("at most 10");
+    expect(repos()).toEqual(ten);
+    // One that is there already is no eleventh one.
+    env.patch(id, ...ten.slice(1), COPY_APP);
+    expect(await importRepo(APP)).toMatchObject({ upstream: APP });
+    await env.deps.copies.idle();
+
+    const plain = setup({ config: { gitea: null } });
+    const without = live(plain, PLAIN);
+    await expect(without.importRepo(APP)).rejects.toThrow("Gitea is not configured");
+    expect(without.repos()).toEqual([PLAIN]);
+  });
+
+  test("keeps settings the user changed right before", async () => {
+    addUpstream();
+    const env = setup();
+    const { id, importRepo, repos } = live(env, PLAIN);
+    const other: TaskRepo = { host: "github", github: "acme/other" };
+    env.deps.tasks.update(id, { settings: { ...env.deps.tasks.get(id)!.settings, repos: [PLAIN, other], maxParallelRuns: 7 } });
+    await importRepo(APP);
+    expect(repos().map((r) => r.upstream ?? r.github)).toEqual(["acme/plain", "acme/other", APP]);
+    expect(env.deps.tasks.get(id)!.settings.maxParallelRuns).toBe(7);
+    await env.deps.copies.idle();
   });
 });
 

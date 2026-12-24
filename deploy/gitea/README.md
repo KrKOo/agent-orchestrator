@@ -116,8 +116,8 @@ write it to disk.
    ```
 
 2. As admin in the web UI: create organization `orch` and a team (e.g. `runners`) with `orch-bot` in it, **Write**
-   permission on **selected repositories only**, and only the repos flows need. For task scratch repositories the team
-   also needs the right to create repositories in the organization.
+   permission on **selected repositories only**, and only the repos flows need. For task scratch repositories and copies of
+   upstream repositories the team also needs the right to create repositories in the organization.
 
 3. The server's token ("Server token" below), then the `gitea` block in the server config:
 
@@ -150,6 +150,7 @@ $gc exec gitea gitea --config /etc/gitea/app.ini admin user generate-access-toke
   --username orch-bot --token-name orch-server --scopes write:repository,write:issue,write:organization --raw
 ```
 
+`write:repository` is for pushes, branches, pull requests and their patches.
 `write:issue` is for tasks on Gitea repositories (the manager reads, creates and comments on issues) and for runs with a
 Gitea issue as input; a token created without it needs replacing.
 `write:organization` and the team's right to create repositories are for the task scratch repositories
@@ -182,6 +183,8 @@ runner's own GitHub and Gitea git ignores this store.
 - The server and every runner host reach Gitea at the configured `url` (`GITEA_ROOT_URL`), directly over http(s). For
   runs the runner follows no redirects and ignores the host's git config, so a private CA must be in the system trust
   store of the runner host (`http.sslCAInfo` has no effect).
+- For copies of upstream repositories ("Workflows", B) the **server** also needs outbound https to github.com: it clones the
+  upstream and pushes the copy to `url`; it reads upstream issues from api.github.com, without credentials. Gitea itself, the runners and the sandboxes need no access to GitHub for that.
 - SSH (`GITEA_SSH_PORT`, compose only) is for people; runs never use it. Firewall it (and 443 if the instance is not
   meant to be public) to runner hosts, the server, admins and the users who review. On Kubernetes, SSH is disabled.
 - Check from the server and each runner host: `curl -fsS https://git.example.com/api/healthz`.
@@ -226,12 +229,19 @@ Review and merge the pull request in Gitea.
 
 ### B. Repos without upstream write access
 
-**For one task**, the server makes the copy: list the public GitHub repository in the task's `repos` with `copy: true`
-([README](../../README.md#tasks-manager-agent), "Copies of upstream repositories"). It creates the private
-`orch/copy-<task id>-…` with the rights described under "Server token", and nothing has to be prepared here. To land the
-result upstream, continue with step 3.
+**With a task** (the usual way, for a public GitHub repository). Nothing has to be prepared here besides the rights described
+under "Server token" and the server's access to github.com ("Runner network reachability"):
 
-**For a repository several tasks or flows share**, or a private upstream, make the copy by hand:
+1. Ask the manager in the task's chat to work on the repository without writing to it, or list it in the task's `repos` with
+   `copy: true` ([README](../../README.md#tasks-manager-agent), "Copies of upstream repositories"). The server creates the
+   private `orch/copy-<task id>-…` and fills it.
+2. The manager works on the copy as on any repository: issues, worker pull requests and the integration branch stay there. It
+   finishes with one pull request into the copy's default branch, for you to review. It never merges that one, and you need
+   not either.
+3. **Take to GitHub** on the task page has the pull request text and the patch: apply it in your own fork and open the pull
+   request with your own account.
+
+**By hand**, for a repository several tasks or flows share, or a private upstream:
 
 1. Import the project as a regular repository, **not** a pull mirror (mirrors are read-only): web UI
    "New Migration", or create an empty `orch/<project>` and push branches and tags (not `--mirror`: GitHub's

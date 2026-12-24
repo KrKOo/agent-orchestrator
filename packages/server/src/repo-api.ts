@@ -48,6 +48,14 @@ export async function repoApi(
   return ref.host === "gitea" ? giteaRepoApi(deps, ref.repo) : githubRepoApi(deps, ref.repo, access);
 }
 
+/**
+ * An issue of a copy's GitHub upstream, read anonymously. The only API call made there: the upstream is not the task's
+ * repository, so no token may ever be asked for it.
+ */
+export function getUpstreamIssue(deps: Pick<AppDeps, "github">, upstream: string, number: number): Promise<RepoIssue> {
+  return deps.github.getIssue({ repo: upstream, number }, null);
+}
+
 async function githubRepoApi(deps: Pick<AppDeps, "credentials" | "github">, repo: string, access: TokenAccess): Promise<RepoApi> {
   const { github } = deps;
   const token = await deps.credentials.tokenFor(repo, access);

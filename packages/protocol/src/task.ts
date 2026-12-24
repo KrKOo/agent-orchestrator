@@ -121,12 +121,15 @@ export function storedIntegrationKey(integration: TaskIntegration, repo: TaskRep
 
 export const NetworkMode = z.enum(["gateway_only", "allowlist", "open"]);
 
+/** Most repositories one task may have. */
+export const TASK_REPOS_MAX = 10;
+
 export const TaskSettings = z.object({
   /** Repositories the task may touch; the first one is the manager's (read-only) workspace. */
   repos: z
     .array(TaskRepo)
     .min(1, "list at least one repository")
-    .max(10)
+    .max(TASK_REPOS_MAX)
     .superRefine((repos, ctx) => {
       // Two entries of one repository could give it two modes. Several local clones of one were always accepted.
       for (const [i, repo] of repos.entries()) {
@@ -343,7 +346,9 @@ export function wrapUntrustedData(text: string): string {
 /** A task repository named by a tool call. Without `host` the name alone must identify it. */
 const REPO_ARGS = {
   repo: z.string().regex(REPO_RE, 'repo must be "owner/name"'),
-  host: RepoHost.optional().describe("Where repo lives; only needed when the task has a repository of that name on both GitHub and Gitea"),
+  host: RepoHost.optional().describe(
+    "Where repo lives; only needed when the task has a repository of that name on both GitHub and Gitea, or (get_issue) when the GitHub upstream of a copy and a Gitea repository share the name",
+  ),
 };
 const IssueNumber = z.number().int().min(1);
 
@@ -368,7 +373,9 @@ export const MANAGER_TOOL_ARGS = {
     base: z
       .enum(["integration", "default"])
       .optional()
-      .describe("Branch code runs start from and open PRs into: the task integration branch or the default branch"),
+      .describe(
+        "Branch code runs start from and open PRs into: the task integration branch or the default branch; copies of an upstream always use the integration branch",
+      ),
   }),
   list_runs: z.object({}),
   get_run: z.object({ runId: z.string().min(1) }),
@@ -380,6 +387,7 @@ export const MANAGER_TOOL_ARGS = {
   cancel_run: z.object({ runId: z.string().min(1) }),
   retry_run: z.object({ runId: z.string().min(1), fromStepId: z.string().min(1).optional() }),
   create_scratch_repo: z.object({}),
+  import_repo: z.object({ repo: GitHubRepoName.describe('Public GitHub repository, "owner/name"') }),
   create_issue: z.object({ ...REPO_ARGS, title: z.string().min(1).max(256), body: z.string().max(60_000) }),
   get_issue: z.object({ ...REPO_ARGS, number: IssueNumber }),
   comment_issue: z.object({ ...REPO_ARGS, number: IssueNumber, body: z.string().min(1).max(60_000) }),
@@ -409,7 +417,7 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   create_flow:
     "Save a new flow for this task. Its workspace must be the one your brief lists for a task repository (kind local_path inside its local clone, or kind github_repo when the runner clones it), or the task's scratch repository (kind github_repo, host gitea); it cannot have a GitHub trigger.",
   start_run:
-    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+    "Start a child run of a flow. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
   list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
   get_run: "Get one child run with its step statuses, (truncated) outputs and pushed scratch branch.",
   respond_intervention:
@@ -419,15 +427,18 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   retry_run: "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId.",
   create_scratch_repo:
     "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
+  import_repo:
+    "Add a private Gitea copy of a public GitHub repository to this task, to work on it without ever writing to it. Returns at once with the copy's name and status; an event tells you when copying is done or failed, and no run can use the copy before. A repeat call returns the current status and does not retry a failed copy.",
   create_issue: "Create an issue in a task repository (GitHub or Gitea).",
-  get_issue: "Read an issue of a task repository; on Gitea with its latest comments.",
+  get_issue:
+    "Read an issue of a task repository, on Gitea with its latest comments, or of the GitHub upstream of one of the task's copies (the only tool that takes an upstream).",
   comment_issue: "Comment on an issue or pull request of a task repository.",
   get_pr_status: "Pull request state: mergeable, mergeable_state, head/base branches and check results.",
-  merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch.",
+  merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch. Never merges the final PR of a copy of an upstream.",
   resolve_conflicts:
     "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes. On Gitea it re-reads the PR first and only starts when it is still dirty or behind, or unknown and outdated (use it then when merge_pr was refused).",
   open_final_pr:
-    "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue.",
+    "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue. On a copy of an upstream, title and body are also the text of the pull request the user opens upstream: write them for its maintainers. A repeat call there updates that text, not the PR.",
   ask_user: "Ask the user a question (optionally with choice buttons). Their answer arrives as a user message.",
   complete_task: "Mark the task done with a short summary for the user.",
 };
@@ -445,6 +456,7 @@ export const ManagerToolCall = z.discriminatedUnion("name", [
   z.object({ name: z.literal("cancel_run"), args: MANAGER_TOOL_ARGS.cancel_run }),
   z.object({ name: z.literal("retry_run"), args: MANAGER_TOOL_ARGS.retry_run }),
   z.object({ name: z.literal("create_scratch_repo"), args: MANAGER_TOOL_ARGS.create_scratch_repo }),
+  z.object({ name: z.literal("import_repo"), args: MANAGER_TOOL_ARGS.import_repo }),
   z.object({ name: z.literal("create_issue"), args: MANAGER_TOOL_ARGS.create_issue }),
   z.object({ name: z.literal("get_issue"), args: MANAGER_TOOL_ARGS.get_issue }),
   z.object({ name: z.literal("comment_issue"), args: MANAGER_TOOL_ARGS.comment_issue }),
