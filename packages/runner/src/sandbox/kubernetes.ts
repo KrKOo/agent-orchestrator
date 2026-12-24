@@ -12,10 +12,11 @@
  *   Squid still enforces the domain allowlist and the runner ports: the policies only bound which addresses and
  *   ports squid can reach at all. A ClusterIP Service fronts it; the sandbox's proxy URL holds the Service IP, so
  *   the sandbox needs no DNS and gets none.
- * - The sandbox pod (`sleep infinity`, image ENTRYPOINT kept) runs as the runner's uid/gid under the restricted
- *   pod security profile. Its run env (the gateway bearer) comes from an immutable Secret through `envFrom`, so the
- *   token is in neither kubectl argv nor the Pod spec. Every mount is a subPath of the runner's data PVC, which
- *   the runner pod mounts at `dataDir`; mounts from elsewhere cannot be expressed (see `mountToSubPath`).
+ * - The sandbox pod (`sleep infinity` under tini, image ENTRYPOINT kept) runs as the runner's uid/gid under the
+ *   restricted pod security profile. Its run env (the gateway bearer) comes from an immutable Secret through
+ *   `envFrom`, so the token is in neither kubectl argv nor the Pod spec. Every mount is a subPath of the runner's
+ *   data PVC, which the runner pod mounts at `dataDir`; mounts from elsewhere cannot be expressed (see
+ *   `mountToSubPath`).
  * - With `nodeName` (`NODE_NAME`) the sandbox pod is pinned to the runner's node, so a ReadWriteOnce claim works.
  *
  * None of this isolates anything without a CNI that enforces NetworkPolicy: the API server accepts the policies
@@ -29,7 +30,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
-import { HOME_HINT, hostUrl, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
+import { HOME_HINT, hostUrl, isSandboxReady, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Mount, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
 /** squid's uid/gid in `orch/egress` (pinned in docker/egress/Dockerfile). */
 export const EGRESS_UID = 31;
@@ -208,7 +209,8 @@ function podBase(env: KubeEnv): Omit<PodManifest["spec"], "securityContext" | "c
     restartPolicy: "Never",
     automountServiceAccountToken: false,
     enableServiceLinks: false,
-    // PID 1 is `sleep` (sandbox), which ignores SIGTERM: the default 30 s grace would stall every `delete --wait`.
+    // tini (sandbox PID 1) forwards SIGTERM and exits with `sleep`, but in images without tini PID 1 is `sleep`, which
+    // ignores SIGTERM: the default 30 s grace would stall every `delete --wait`.
     terminationGracePeriodSeconds: 1,
     ...(Object.keys(nodeSelector).length ? { nodeSelector } : {}),
     ...(tolerations.length ? { tolerations } : {}),
@@ -347,7 +349,7 @@ export function renderSandboxObjects(
           {
             name: SANDBOX_CONTAINER,
             image: spec.image,
-            // `args`, not `command`: the image ENTRYPOINT (`orch-entry`) prepares $HOME, then execs this.
+            // `args`, not `command`: the image ENTRYPOINT (`orch-entry`) prepares $HOME, then execs this under tini.
             args: ["sleep", "infinity"],
             envFrom: [{ secretRef: { name } }],
             env: [
@@ -528,8 +530,9 @@ export class KubernetesSandboxProvider implements SandboxProvider {
 
       const run = renderSandboxObjects(spec, this.env, { proxyHost: clusterIP, mounts });
       await this.client.create([run.secret, run.pod]);
-      // The image entrypoint prepares $HOME, then execs the args; wait until PID 1 is `sleep`, checked through
-      // the same cd wrapper as run commands so this also proves exec works.
+      // The image entrypoint prepares $HOME, then execs the args under tini; wait until PID 1 is tini running `sleep`
+      // (or `sleep` itself in images without tini), checked through the same cd wrapper as run commands so this also
+      // proves exec works.
       await this.waitPod(
         names.run,
         SANDBOX_CONTAINER,
@@ -539,7 +542,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
           const proc = sandbox.exec(["cat", "/proc/1/cmdline"], "/");
           void proc.stdin.close().catch(() => {});
           const [stdout, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-          return code === 0 && stdout.startsWith("sleep\0");
+          return code === 0 && isSandboxReady(stdout);
         },
         HOME_HINT,
       );

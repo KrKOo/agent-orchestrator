@@ -21,7 +21,7 @@ an unpinned retry on another runner cannot collide with a live attempt. Pod sele
 | Secret | `orch-egress-<r>-<t>` | squid.conf, mounted at `/etc/squid/orch.conf`. |
 | Pod + Service | `orch-egress-<r>-<t>` | squid (`orch/egress`); the sandbox's proxy URL holds the Service's ClusterIP. |
 | Secret | `orch-run-<r>-<t>` | The run env (the gateway bearer), loaded with `envFrom`; never in kubectl argv or the Pod spec. |
-| Pod | `orch-run-<r>-<t>` | The sandbox: `sleep infinity` under the image entrypoint, runner uid/gid, restricted pod security. |
+| Pod | `orch-run-<r>-<t>` | The sandbox: `sleep infinity` under `tini` (PID 1, reaps orphans), started by the image entrypoint; runner uid/gid, restricted pod security. |
 
 The policies are created first, so no pod of a run ever runs unpoliced. Squid still enforces the domain allowlist and
 the runner ports; the policies bound what squid can reach at all. The run's objects are deleted when the sandbox is

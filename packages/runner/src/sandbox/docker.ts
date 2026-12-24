@@ -2,7 +2,7 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
-import { HOME_HINT, waitFor, writeConfigFiles } from "./files";
+import { HOME_HINT, isSandboxReady, waitFor, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
 
 export const EGRESS_IMAGE = "orch/egress:latest";
@@ -161,13 +161,14 @@ export class DockerSandboxProvider implements SandboxProvider {
         },
         READY_TIMEOUT_MS,
       );
-      // The image entrypoint prepares $HOME, then execs the CMD; wait until PID 1 is `sleep`. A container that
-      // exits instead fails the run right away, with the entrypoint's output.
+      // The image entrypoint prepares $HOME, then execs the CMD under tini; wait until PID 1 is tini running `sleep`
+      // (or `sleep` itself in images without tini). A container that exits instead fails the run right away, with the
+      // entrypoint's output.
       await waitFor(
         `sandbox ${names.run}`,
         async () => {
           const res = await docker(["exec", names.run, "cat", "/proc/1/cmdline"]);
-          if (res.code === 0) return res.stdout.startsWith("sleep\0");
+          if (res.code === 0) return isSandboxReady(res.stdout);
           const state = await docker(["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", names.run]);
           const [status, exitCode] = state.stdout.trim().split(" ");
           if (status !== "exited" && status !== "dead") return false;
