@@ -413,8 +413,10 @@ describe("github_repo workspace", () => {
     const bigWork = join(root, "big-work");
     mkdirSync(bigWork);
     sh(root, "git", "init", "-q", "--bare", "-b", "main", big);
-    // Keep every received pack, so `in-pack` counts what pushes sent.
+    // Keep every received pack, so `in-pack` counts what pushes sent; no
+    // background maintenance, which would repack while the test counts.
     sh(big, "git", "config", "receive.unpackLimit", "1");
+    sh(big, "git", "config", "receive.autogc", "false");
     sh(bigWork, "git", "init", "-q", "-b", "main");
     const commit = (n: number) => {
       writeFileSync(join(bigWork, `f${n}.txt`), `${n}\n`);
