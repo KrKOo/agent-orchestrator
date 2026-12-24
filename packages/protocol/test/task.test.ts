@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test";
 import {
   AssignedRun,
   integrationBranch,
+  integrationKey,
   isSafeBranch,
   ManagerToolCall,
   PostTaskMessageBody,
   RunnerCapabilities,
   RunOverrides,
+  sameRepo,
   ServerMessage,
+  type TaskRepo,
+  taskRepoRef,
   TaskSettings,
   wrapUntrustedData,
 } from "../src";
@@ -66,6 +70,34 @@ describe("TaskSettings", () => {
     // Roles a flow's harness rejects must be rejected here too, or the manager definition fails after the task is saved.
     const badRoles = TaskSettings.safeParse({ repos: [{ github: "acme/app", localPath: "/src/app" }], managerModels: { model: "m", modelRoles: { default: "x" } } });
     expect(badRoles.success).toBe(false);
+  });
+});
+
+describe("task repositories", () => {
+  const repos = (...list: unknown[]) => TaskSettings.safeParse({ repos: list, managerModels: { model: "m" } });
+
+  test("host defaults to github and localPath is optional, but never empty", () => {
+    expect(repos({ github: "acme/app" }).data?.repos).toEqual([{ host: "github", github: "acme/app" }]);
+    expect(repos({ github: "acme/app", localPath: "" }).success).toBe(false);
+    expect(repos({ github: "acme/.." }).success).toBe(false);
+  });
+
+  test("a repository has one mode; equal names on two hosts are two repositories", () => {
+    expect(repos({ github: "acme/app" }, { github: "ACME/App", localPath: "/src/app" }).success).toBe(false);
+    expect(repos({ github: "acme/app" }, { github: "acme/app" }).success).toBe(false);
+    expect(repos({ github: "acme/app" }, { host: "gitea", github: "acme/app" }).success).toBe(true);
+    // Existing configs may list two clones of one repository.
+    expect(repos({ github: "acme/app", localPath: "/a" }, { github: "acme/app", localPath: "/b" }).success).toBe(true);
+  });
+
+  test("comparison and integration keys go by host and name; stored entries without a host are GitHub", () => {
+    const stored = { github: "acme/app", localPath: "/src/app" } as TaskRepo;
+    const gitea: TaskRepo = { host: "gitea", github: "acme/app" };
+    expect(sameRepo(taskRepoRef(stored), { host: "github", repo: "ACME/app" })).toBe(true);
+    expect(sameRepo(taskRepoRef(stored), taskRepoRef(gitea))).toBe(false);
+    expect(sameRepo({ repo: "acme/app" }, { host: "github", repo: "acme/other" })).toBe(false);
+    expect(integrationKey(stored)).toBe("acme/app");
+    expect(integrationKey(gitea)).toBe("gitea:acme/app");
   });
 });
 

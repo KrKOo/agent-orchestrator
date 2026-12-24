@@ -144,7 +144,7 @@ export function addTask(deps: AppDeps, over: Partial<typeof schema.tasks.$inferI
       status: "active",
       createdBy: null,
       settings: {
-        repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }],
+        repos: [{ host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
         interventions: "manager",
         merge: "auto",
         autoMergeFinal: false,

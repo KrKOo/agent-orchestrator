@@ -116,6 +116,19 @@ describe("MatrixService", () => {
     expect(binding(deps)).toBe(task!.id);
   });
 
+  test("taskSettings may name a repository without a local clone; one on Gitea is refused with the reason", async () => {
+    const { managerModels } = taskSettings;
+    const { deps, say } = setup({ taskSettings: { repos: [{ github: "acme/app" }], managerModels } });
+    await say("Add dark mode");
+    const [task] = deps.tasks.list(false);
+    expect(binding(deps)).toBe(task!.id);
+    expect(deps.tasks.run(task!.managerRunId!)!.definition.workspace).toEqual({ kind: "github_repo", host: "github", repo: "acme/app", access: "ro" });
+
+    const gitea = setup({ taskSettings: { repos: [{ host: "gitea", github: "orch/app" }], managerModels } });
+    expect((await gitea.say("Add dark mode"))[0]).toContain("Gitea");
+    expect(gitea.deps.tasks.list(true)).toHaveLength(0);
+  });
+
   test("plain text in an unbound room without taskSettings gets a hint", async () => {
     const { deps, say } = setup();
     expect((await say("hello"))[0]).toContain("!use");

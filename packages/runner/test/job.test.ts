@@ -3102,6 +3102,63 @@ describe("runJob: github_repo workspaces", () => {
     }
   });
 
+  test("task overrides: a worker starts from the integration branch and PRs into it; resolve-conflicts rebases and replaces the PR branch", async () => {
+    const git = (...argv: string[]) => sh(root, "git", "--git-dir", gadget, ...argv);
+    const commit = (branch: string, file: string): string => {
+      sh(gadgetWork, "git", "fetch", "-q", gadget, branch);
+      sh(gadgetWork, "git", "checkout", "-q", "--detach", "FETCH_HEAD");
+      writeFileSync(join(gadgetWork, file), `${file}\n`);
+      sh(gadgetWork, "git", "add", ".");
+      sh(gadgetWork, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+      sh(gadgetWork, "git", "push", "-q", gadget, `HEAD:refs/heads/${branch}`);
+      const sha = sh(gadgetWork, "git", "rev-parse", "HEAD");
+      sh(gadgetWork, "git", "checkout", "-q", "main");
+      return sha;
+    };
+    const integration = "orch/task-overrides";
+    git("update-ref", `refs/heads/${integration}`, "refs/heads/main");
+    const start = commit(integration, "integration.txt");
+
+    const worker = repoDeps();
+    worker.deps.config = { ...config, allowedRoots: [] };
+    const rpcs: { method: string; params: unknown }[] = [];
+    worker.deps.rpc = async <T>(method: string, params: unknown) => {
+      rpcs.push({ method, params });
+      return (method === "github.createPullRequest" ? { url: "https://github.com/acme/gadget/pull/1", number: 1 } : { token: "tok" }) as T;
+    };
+    const run = repoRun(
+      [
+        { kind: "prompt", id: "impl", name: "Implement", prompt: "write hello.txt" },
+        { kind: "git_commit", id: "commit", name: "Commit", messageFrom: "impl" },
+        { kind: "git_push", id: "push", name: "Push" },
+        { kind: "github_pr", id: "pr", name: "PR", titleFrom: "impl", bodyFrom: "impl" },
+      ],
+      { overrides: { baseBranch: integration, prBase: integration } },
+    );
+    await runJob(run, worker.deps, new AbortController().signal);
+    expect(worker.sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+    const head = `orch/${run.runId.toLowerCase()}`;
+    expect(git("rev-parse", `${head}^`)).toBe(start);
+    expect(rpcs.at(-1)).toMatchObject({ method: "github.createPullRequest", params: { repo: "acme/gadget", head, base: integration } });
+
+    // The integration branch moves on: the PR branch is rebased onto it and force-pushed, from the run repo alone.
+    const moved = commit(integration, "other.txt");
+    const resolve = repoDeps();
+    resolve.deps.config = { ...config, allowedRoots: [] };
+    const rebase = `git -c user.name=t -c user.email=t@t rebase refs/orch/remote/${integration}`;
+    const resolveRun = repoRun(
+      [
+        { kind: "shell", id: "resolve", name: "Rebase", command: rebase },
+        { kind: "git_push", id: "push", name: "Push" },
+      ],
+      { overrides: { baseBranch: head, fetchBranches: [integration], pushBranch: head, forcePush: true } },
+    );
+    await runJob(resolveRun, resolve.deps, new AbortController().signal);
+    expect(resolve.sent.at(-1)).toMatchObject({ t: "job.finished", status: "succeeded" });
+    expect(git("rev-parse", `${head}^`)).toBe(moved);
+    expect(git("show", "--name-only", "--format=", head)).toBe("hello.txt");
+  });
+
   test("an overridden non-force push target accepts a fast-forward", async () => {
     const { deps, sent } = repoDeps();
     const run = repoRun([
