@@ -23,7 +23,7 @@ interface ContainerView {
   name: string;
   env?: EnvVar[];
   volumeMounts?: { name: string; mountPath: string }[];
-  ports?: { containerPort?: number; hostPort?: number }[];
+  ports?: { name?: string; containerPort?: number; hostPort?: number; protocol?: string }[];
   securityContext?: { allowPrivilegeEscalation?: boolean; privileged?: boolean; runAsUser?: number; capabilities?: { drop?: string[]; add?: string[] } };
 }
 interface PodSpecView {

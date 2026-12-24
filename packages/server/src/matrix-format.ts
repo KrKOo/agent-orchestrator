@@ -745,7 +745,7 @@ export function splitMessage(text: string, max = CHUNK_MAX, markdown = false): s
     const after = parts[k + 1] ?? "\n";
     // Structure is read with tabs expanded; chunks keep the line as written.
     const shape = expandIndent(line);
-    const rest = fence !== null ? containerRest(shape, fence.containers) : null;
+    const rest: string | null = fence !== null ? containerRest(shape, fence.containers) : null;
     // A line outside the open fence's containers ends it: the next chunk must not reopen it before that line.
     const leaves = fence !== null && rest === null;
     let fenceAfter: Fence | null;
