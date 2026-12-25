@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { sql } from "drizzle-orm";
 import { websocket } from "hono/bun";
-import { registerRunner } from "./api/runners";
+import { registerRunner } from "./runner-ops";
 import { createApp, createDeps } from "./app";
 import { loadServerConfig, type ServerConfig } from "./config";
 import { createDb, schema } from "./db";

@@ -24,9 +24,10 @@ import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from
 import { safeSlice } from "./github/sanitize";
 import { balanceFences, sendChunks } from "./matrix-format";
 import { type OpenRequest, summarizeToolCall } from "./manager";
-import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
+import { opErrorMessage } from "./ops";
+import { approveRun, cancelRun, respondIntervention, respondPermission, retryRun } from "./run-ops";
 import { isTerminal } from "./runs";
-import { childPrUrls, TaskError } from "./tasks";
+import { childPrUrls, openQuestion, TaskError } from "./tasks";
 
 const { matrixRooms, matrixState } = schema;
 
@@ -173,13 +174,6 @@ function clip(text: string, max: number): string {
   return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
 }
 
-/** The open question, as in the web UI: the newest manager question while no user message follows it. */
-function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
-  const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
-  if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
-  return q;
-}
-
 /** `YYYY-MM-DD HH:MMZ` in UTC, so history reads the same whatever the server's time zone. */
 function historyTime(ts: number): string {
   const iso = new Date(ts).toISOString();
@@ -258,10 +252,6 @@ export function historyPage(task: { id: string; title: string }, messages: TaskM
 function splitFirst(arg: string): [string, string] {
   const m = /^(\S*)\s*([\s\S]*)$/.exec(arg)!;
   return [m[1]!, m[2]!.trim()];
-}
-
-function opError(op: OpError): string {
-  return "error" in op.body ? op.body.error : op.body.errors.join("; ");
 }
 
 /** A choice by 1-based number, id or label (case-insensitive), as `!pick` and `!continue` take it. */
@@ -646,7 +636,7 @@ export class MatrixService {
           const run = this.deps.tasks.liveManagerRun(task);
           if (!run) return this.reply(roomId, `Task "${task.title}" has no live manager run.`);
           const out = cancelRun(this.deps, run.id);
-          if (!out.ok) return this.reply(roomId, opError(out));
+          if (!out.ok) return this.reply(roomId, opErrorMessage(out));
           this.reply(roomId, `Stopping manager run ${run.id}.`);
         });
       case "pick":
@@ -666,17 +656,17 @@ export class MatrixService {
       case "retry":
         return this.withChildRun(roomId, arg, "!retry [task/]run [step]", ({ run, ref }, step) => {
           const out = retryRun(this.deps, run.id, step === "" ? undefined : step);
-          this.reply(roomId, out.ok ? `Retrying ${ref}${step === "" ? "" : ` from step ${step}`}.` : opError(out));
+          this.reply(roomId, out.ok ? `Retrying ${ref}${step === "" ? "" : ` from step ${step}`}.` : opErrorMessage(out));
         });
       case "cancel":
         return this.withChildRun(roomId, arg, "!cancel [task/]run", ({ run, ref }) => {
           const out = cancelRun(this.deps, run.id);
-          this.reply(roomId, out.ok ? `Cancelling ${ref}.` : opError(out));
+          this.reply(roomId, out.ok ? `Cancelling ${ref}.` : opErrorMessage(out));
         });
       case "approve":
         return this.withChildRun(roomId, arg, "!approve [task/]run", ({ run, ref }) => {
           const out = approveRun(this.deps, run.id, `matrix ${sender}`);
-          this.reply(roomId, out.ok ? `Approved ${ref}; it is queued.` : opError(out));
+          this.reply(roomId, out.ok ? `Approved ${ref}; it is queued.` : opErrorMessage(out));
         });
       default:
         return this.reply(roomId, `Unknown command !${name}. Send !help for the list.`);
@@ -782,7 +772,7 @@ export class MatrixService {
         return this.reply(roomId, `${why}: !allow ${at} <option>. Allow options: ${optionsText(allowOptions)}`);
       }
       const out = respondPermission(this.deps, run.id, req.payload.requestId, option.optionId);
-      this.reply(roomId, out.ok ? `Allowed ${option.name} (${option.optionId}) on ${at}: ${toolCallText(req.payload)}` : opError(out));
+      this.reply(roomId, out.ok ? `Allowed ${option.name} (${option.optionId}) on ${at}: ${toolCallText(req.payload)}` : opErrorMessage(out));
     });
   }
 
@@ -795,7 +785,7 @@ export class MatrixService {
       const option = req.payload.options.find((o) => o.kind.startsWith("reject"));
       const out = respondPermission(this.deps, run.id, req.payload.requestId, option?.optionId ?? null);
       const what = option ? ` ${option.name} (${option.optionId})` : "";
-      this.reply(roomId, out.ok ? `Denied${what} on ${requestRef(ref, req)}: ${toolCallText(req.payload)}` : opError(out));
+      this.reply(roomId, out.ok ? `Denied${what} on ${requestRef(ref, req)}: ${toolCallText(req.payload)}` : opErrorMessage(out));
     });
   }
 
@@ -846,7 +836,7 @@ export class MatrixService {
     const parsed = GateAnswer.safeParse({ ...answer, stepId: gate.stepId ?? "" });
     if (!parsed.success) return this.reply(roomId, parsed.error.issues.map((i) => i.message).join("; "));
     const out = respondIntervention(this.deps, run.id, gate.payload.requestId, parsed.data);
-    this.reply(roomId, out.ok ? done : opError(out));
+    this.reply(roomId, out.ok ? done : opErrorMessage(out));
   }
 
   /**

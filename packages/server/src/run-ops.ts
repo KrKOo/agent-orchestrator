@@ -1,33 +1,70 @@
-// Run operations shared by the REST handlers (`api/runs.ts`) and the manager tools: one convention
-// for creating, cancelling, retrying and answering runs, so both paths validate identically.
+// Run operations shared by the REST handlers (`api/runs.ts`), the manager tools, the Matrix bridge and the user tools:
+// one convention for creating, cancelling, retrying and answering runs, so all paths validate identically.
 import {
-  type ElicitationAction,
+  ElicitationAction,
   type FlowDefinition,
   type GitHubIssueInput,
+  harnessModelErrors,
+  type HarnessModels,
   type InputDef,
-  InterventionAction,
+  INTERVENTION_MESSAGE_ISSUE,
+  type InterventionAction,
+  InterventionAnswer,
+  interventionMessageValid,
   isEmptyInputValue,
   isGitHubInput,
   materializeFlow,
+  type MeResponse,
   parseInputValue,
   type PullRequestInput,
+  RUN_NAME_MAX,
   type RunOverrides,
+  type RunRow,
 } from "@orch/protocol";
 import { and, eq } from "drizzle-orm";
+import { z } from "zod";
 import { initialPullRunStatus, insertRun, pullRequestInput } from "./createRun";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
 import { GiteaError } from "./gitea/api";
 import { giteaWorkspaceError } from "./gitea/workspace";
 import { GitHubError, parsePullUrl } from "./github/api";
+import { RpcError } from "./hub";
+import { type Op, type OpError, opFailure } from "./ops";
 import { parseIssueRef, repoApi } from "./repo-api";
+import { runRow } from "./rows";
 import { isTerminal } from "./runs";
 
 const { runs, runSteps } = schema;
 
-/** Operation result for REST/manager tools: an HTTP-shaped error, or `ok` plus op-specific data. */
-export type OpError = { ok: false; status: 400 | 403 | 404 | 409 | 502; body: { error: string } | { errors: string[] } };
-export type Op<T extends object = {}> = ({ ok: true } & T) | OpError;
+// Request bodies of the user's run actions, shared by REST and the user tools.
+export const CreateRunBody = z
+  .object({
+    inputs: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe("Input values by key, as text; issue and pull request inputs take the URL. An input left out or empty takes its default"),
+    name: z.string().trim().min(1).max(RUN_NAME_MAX).optional().describe("Display name of the run"),
+    autoName: z.boolean().optional().describe("Let a model name the run from its inputs; not together with name"),
+  })
+  .refine((b) => !(b.name !== undefined && b.autoName), {
+    message: "Pass either name or autoName, not both",
+    path: ["name"],
+  });
+export const PermissionBody = z.object({
+  optionId: z.string().min(1).nullable().describe("One of the request's option ids; null rejects the request"),
+});
+export const RetryBody = z.object({
+  fromStepId: z.string().min(1).optional().describe("Step to restart from; default: the first unfinished one"),
+});
+export const ElicitationBody = z.object({
+  action: ElicitationAction.describe("accept sends content; decline and cancel refuse the request"),
+  content: z.record(z.string(), z.unknown()).optional().describe("Answer matching the request's requestedSchema"),
+});
+export const InterventionBody = InterventionAnswer.refine(interventionMessageValid, INTERVENTION_MESSAGE_ISSUE);
+
+/** Time the runner gets to take a model switch (it may queue behind a harness restart for an earlier one). */
+const SET_MODELS_TIMEOUT_MS = 30_000;
 
 export interface TaskRunOrigin {
   taskId: string;
@@ -194,6 +231,22 @@ export async function startRun(
   return { ok: true, runId: id };
 }
 
+/** A run `user` starts themselves (null: auth mode `none`); `flow` is a stored one (`storedFlow`). */
+export async function startUserRun(
+  deps: AppDeps,
+  flow: { id: string; version: number; definition: FlowDefinition },
+  body: z.output<typeof CreateRunBody>,
+  user: MeResponse["user"],
+): Promise<Op<{ run: RunRow }>> {
+  const started = await startRun(deps, flow, {
+    inputs: body.inputs ?? {},
+    createdBy: user?.id ?? null,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.autoName !== undefined ? { autoName: body.autoName } : {}),
+  });
+  return started.ok ? { ok: true, run: runRow(deps.runs.get(started.runId)!) } : started;
+}
+
 export function cancelRun(deps: Pick<AppDeps, "runs">, runId: string): Op {
   switch (deps.runs.cancel(runId)) {
     case "not_found":
@@ -275,8 +328,64 @@ export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op 
   return { ok: true };
 }
 
+/**
+ * Hands a task child run's requests to the user or back to the manager. The manager reads the field at event time;
+ * handing back also re-delivers the requests still open (`ManagerService.onHandlerChanged`).
+ */
+export function setRunHandler(
+  deps: Pick<AppDeps, "db" | "runs" | "tasks" | "manager">,
+  runId: string,
+  handler: "user" | "manager",
+): Op<{ run: RunRow }> {
+  const run = deps.runs.get(runId);
+  if (!run) return opFailure(404, "Run not found");
+  if (run.taskId === null || run.role !== "worker") return opFailure(400, "Only a task's worker runs have an intervention handler");
+  const previous = run.interventionHandler ?? deps.tasks.get(run.taskId)?.settings.interventions;
+  const updated = deps.db.update(runs).set({ interventionHandler: handler }).where(eq(runs.id, runId)).returning().get();
+  if (previous !== undefined) deps.manager.onHandlerChanged(runId, previous);
+  return { ok: true, run: runRow(updated) };
+}
+
+/**
+ * Replaces the run's harness models (every role). A run its runner holds switches first, over the `job.setModels`
+ * RPC: the stored definition is written here once the runner took it, and in any case by the projection of the
+ * runner's `run.models` event (so a call that timed out or lost the runner after sending still ends up stored).
+ * Queued runs pick the stored models up with `job.assign`, failed and cancelled ones on retry.
+ */
+export async function setRunModels(
+  deps: Pick<AppDeps, "db" | "runs" | "hub">,
+  runId: string,
+  models: HarnessModels,
+): Promise<Op<{ run: RunRow }>> {
+  const errors = harnessModelErrors(models, "");
+  if (errors.length) return { ok: false, status: 400, body: { errors } };
+  const run = deps.runs.get(runId);
+  if (!run) return opFailure(404, "Run not found");
+  if (run.status === "succeeded") return opFailure(409, "Run already finished");
+  if (run.status === "assigned" || run.status === "running" || run.status === "awaiting_input") {
+    const h = holder(deps, runId);
+    if (!h.ok) return h;
+    try {
+      await deps.hub.rpc(h.runnerId, "job.setModels", { runId, models }, SET_MODELS_TIMEOUT_MS);
+    } catch (err) {
+      if (!(err instanceof RpcError)) throw err;
+      if (err.kind === "offline") return opFailure(409, "Runner offline");
+      return opFailure(502, `Runner did not switch models: ${err.message}`);
+    }
+  }
+  // Fast path for live runs (the `run.models` projection writes the same set); the only write for the others.
+  const definition = deps.runs.get(runId)!.definition;
+  deps.db
+    .update(runs)
+    .set({ definition: { ...definition, harness: { id: definition.harness.id, ...models } } })
+    .where(eq(runs.id, runId))
+    .run();
+  console.log(`[runs] run ${runId} models switched to ${models.model}`);
+  return { ok: true, run: runRow(deps.runs.get(runId)!) };
+}
+
 /** Resolves the live runner holding a non-terminal run, or an op error. */
-export function holder(deps: Pick<AppDeps, "runs" | "hub">, runId: string): { ok: true; runnerId: string } | OpError {
+function holder(deps: Pick<AppDeps, "runs" | "hub">, runId: string): { ok: true; runnerId: string } | OpError {
   const run = deps.runs.get(runId);
   if (!run) return { ok: false, status: 404, body: { error: "Run not found" } };
   if (isTerminal(run.status)) return { ok: false, status: 409, body: { error: "Run already finished" } };
@@ -315,7 +424,7 @@ export function respondIntervention(
   deps: AppDeps,
   runId: string,
   requestId: string,
-  answer: { stepId: string; action: InterventionAction; session?: string; text?: string; choice?: string },
+  answer: InterventionAnswer,
 ): Op {
   const h = holder(deps, runId);
   if (!h.ok) return h;

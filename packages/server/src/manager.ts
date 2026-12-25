@@ -5,6 +5,7 @@ import {
   TASK_MESSAGE_MAX,
   wrapUntrustedData,
   type RunEvent,
+  type RunEventOf,
   type RunStatus,
   type TaskEventKind,
 } from "@orch/protocol";
@@ -25,6 +26,14 @@ type RunRecord = typeof runs.$inferSelect;
 type TaskRecord = typeof schema.tasks.$inferSelect;
 type Handler = NonNullable<RunRecord["interventionHandler"]>;
 export type OpenRequest = Extract<RunEvent, { type: "intervention.request" | "acp.permission_request" }>;
+
+/** The event that settles each kind of request. */
+const RESOLVED_BY = {
+  "intervention.request": "intervention.resolved",
+  "acp.permission_request": "acp.permission_resolved",
+  "acp.elicitation_request": "acp.elicitation_resolved",
+} as const;
+type RequestType = keyof typeof RESOLVED_BY;
 
 /** Truncates agent/child text entering a task message, ending with an ellipsis when cut. */
 function cut(text: string, max = OUTPUT_MAX): string {
@@ -177,7 +186,20 @@ export class ManagerService {
    * (a retry starts with the server's `run.status queued` event): an earlier attempt's requests died with it.
    */
   openRequests(runId: string): OpenRequest[] {
+    return this.unanswered(runId, ["intervention.request", "acp.permission_request"]);
+  }
+
+  /**
+   * The run's unanswered elicitations, oldest first. Apart from `openRequests`, which feeds the manager and the Matrix
+   * bridge: only the user answers elicitations.
+   */
+  openElicitations(runId: string): RunEventOf<"acp.elicitation_request">[] {
+    return this.unanswered(runId, ["acp.elicitation_request"]);
+  }
+
+  private unanswered<T extends RequestType>(runId: string, kinds: readonly T[]): RunEventOf<T>[] {
     const attemptStart = this.attemptStart(runId);
+    const settled: readonly string[] = kinds.map((kind) => RESOLVED_BY[kind]);
     const events = this.db
       .select()
       .from(runEvents)
@@ -185,18 +207,15 @@ export class ManagerService {
         and(
           eq(runEvents.runId, runId),
           gt(runEvents.seq, attemptStart),
-          inArray(runEvents.type, ["intervention.request", "intervention.resolved", "acp.permission_request", "acp.permission_resolved"]),
+          inArray(runEvents.type, [...kinds, ...settled]),
         ),
       )
       .orderBy(asc(runEvents.seq))
       .all()
-      .map(eventRow);
-    const resolved = new Set(
-      events.flatMap((e) => (e.type === "intervention.resolved" || e.type === "acp.permission_resolved" ? [e.payload.requestId] : [])),
-    );
-    return events.filter(
-      (e): e is OpenRequest => (e.type === "intervention.request" || e.type === "acp.permission_request") && !resolved.has(e.payload.requestId),
-    );
+      .map((r) => eventRow(r) as RunEventOf<RequestType | (typeof RESOLVED_BY)[RequestType]>);
+    const resolved = new Set(events.flatMap((e) => (settled.includes(e.type) ? [e.payload.requestId] : [])));
+    // The query returned only `kinds` and `settled`.
+    return events.filter((e) => !settled.includes(e.type) && !resolved.has(e.payload.requestId)) as RunEventOf<T>[];
   }
 
   /** Seq of the run's last server `run.status queued` event (a retry starts a new attempt there), else 0. */

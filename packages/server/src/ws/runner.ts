@@ -12,7 +12,6 @@ import {
 import { and, eq, inArray, max } from "drizzle-orm";
 import type { Hono } from "hono";
 import { upgradeWebSocket } from "hono/bun";
-import { createHash } from "node:crypto";
 import { schema } from "../db";
 import type { GiteaConfig } from "../config";
 import type { AppDeps } from "../deps";
@@ -23,15 +22,14 @@ import type { RunnerLink } from "../hub";
 import { ensurePullRequest, repoApi } from "../repo-api";
 import { isTerminal } from "../runs";
 import { ACTIVE_STATUSES } from "../scheduler";
+import { hashToken } from "../token-hash";
+
+export { hashToken } from "../token-hash";
 
 const { runners, runs, runEvents } = schema;
 
 /** GitHub caps comment bodies at 65 536 chars; stay well below. */
 const MAX_COMMENT_CHARS = 60_000;
-
-export function hashToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
 
 /** Resolves `Authorization: Bearer <token>` to a registered runner id. */
 export function authenticateRunner(deps: Pick<AppDeps, "db">, authorization: string | undefined): string | null {

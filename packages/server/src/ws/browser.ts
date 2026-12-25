@@ -1,24 +1,10 @@
-import type { RunEvent } from "@orch/protocol";
-import { and, asc, eq, gt } from "drizzle-orm";
 import type { Hono } from "hono";
 import { upgradeWebSocket } from "hono/bun";
-import { schema } from "../db";
 import type { AppDeps } from "../deps";
-import { eventRow } from "../rows";
+import { eventsAfter } from "../run-queries";
 import { sessionUser } from "../auth/session";
 
-const { runEvents } = schema;
-
-/** Persisted events of a run with `seq > afterSeq`, in order. */
-export function eventsAfter(deps: Pick<AppDeps, "db">, runId: string, afterSeq: number): RunEvent[] {
-  return deps.db
-    .select()
-    .from(runEvents)
-    .where(and(eq(runEvents.runId, runId), gt(runEvents.seq, afterSeq)))
-    .orderBy(asc(runEvents.seq))
-    .all()
-    .map(eventRow);
-}
+export { eventsAfter } from "../run-queries";
 
 /** Only same-origin browsers (or clients sending no Origin) may subscribe, in every auth mode. */
 export function originAllowed(deps: Pick<AppDeps, "config">, origin: string | undefined): boolean {

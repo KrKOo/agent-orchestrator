@@ -1,4 +1,7 @@
 import type { Context } from "hono";
+import type { OpError } from "../ops";
+
+export { issueMessages } from "../ops";
 
 export type JsonBody = { ok: true; value: unknown } | { ok: false; response: Response };
 
@@ -11,7 +14,6 @@ export async function readJson(c: Context): Promise<JsonBody> {
   }
 }
 
-/** Formats zod issues as `path: message` strings for `{errors}` bodies. */
-export function issueMessages(issues: readonly { path: readonly PropertyKey[]; message: string }[]): string[] {
-  return issues.map((i) => (i.path.length ? `${i.path.map(String).join(".")}: ${i.message}` : i.message));
+export function opError(c: Context, op: OpError): Response {
+  return c.json(op.body, op.status);
 }
