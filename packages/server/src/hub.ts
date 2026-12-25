@@ -31,6 +31,8 @@ export class Hub {
   private readonly subscribers = new Map<string, Set<Subscriber>>();
   /** Server-side observers of every persisted event (e.g. GitHub check reporting). */
   private readonly listeners = new Set<Subscriber>();
+  /** Server-side observers of run rows changed without an event (`publishRunChange`). */
+  private readonly changeListeners = new Set<(runId: string) => void>();
   private readonly runners = new Map<string, RunnerLink>();
   /** Links that finished their post-`welcome` outbox replay (`replayed`); only these get jobs. */
   private readonly replayed = new WeakSet<RunnerLink>();
@@ -58,6 +60,23 @@ export class Hub {
         fn(event);
       } catch (err) {
         console.error(`[hub] subscriber for ${event.runId} failed:`, err);
+      }
+    }
+  }
+
+  /** Registers an observer of `publishRunChange`; returns the unregister function. */
+  onRunChange(fn: (runId: string) => void): () => void {
+    this.changeListeners.add(fn);
+    return () => this.changeListeners.delete(fn);
+  }
+
+  /** For writes to a run's status that no `RunEvent` reports (assigned, back in the queue, approved, finished). */
+  publishRunChange(runId: string): void {
+    for (const fn of this.changeListeners) {
+      try {
+        fn(runId);
+      } catch (err) {
+        console.error(`[hub] change listener for ${runId} failed:`, err);
       }
     }
   }

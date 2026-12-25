@@ -276,7 +276,10 @@ export class RunnerSession {
             .where(and(eq(runs.id, msg.runId), eq(runs.runnerId, this.runnerId), eq(runs.status, "assigned")))
             .returning({ id: runs.id })
             .all();
-          if (requeued.length > 0) return;
+          if (requeued.length > 0) {
+            deps.hub.publishRunChange(msg.runId);
+            return;
+          }
         }
         deps.runs.terminate(msg.runId, "failed", msg.reason);
         deps.scheduler.kick();

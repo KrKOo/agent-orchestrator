@@ -466,9 +466,34 @@ there, and the oldest ones are not handled.
 
 **Room model.** A room follows at most one task (a task may have several rooms). In a bound room, plain text goes to the
 task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
-Status changes (needs input, done, active again) arrive as notices, except those made from the room itself. Plain text in
-an unbound room creates a new task when `taskSettings` is set (first line = title, whole text = first message) and binds
-the room to it; without `taskSettings` the bot answers with a hint.
+Status changes (needs you, done, active again) arrive as notices, except those made from the room itself. Plain text in
+an unbound room creates a new task with the defaults when `taskSettings` is set (first line = title, whole text = first
+message), binds the room to it and names the repositories and model used; without `taskSettings` the bot answers with a
+hint. While a draft of a new task is open in a room, bound or not, plain text there goes into the draft instead.
+
+**New tasks.** `!new [title]` opens a draft (further lines are the description, the first message to the manager) and
+creates nothing yet. The bot answers with every setting, prefilled from `taskSettings`, what is still missing and the
+commands to change it. If all is fine, send `!create`: it creates the task and binds the room to it. `!discard` drops the
+draft. A room has at most one draft; a second `!new` shows the open one. While it is open:
+
+- Plain text fills the title if that is missing, and is added to the description otherwise. It never reaches a manager,
+  also in a bound room, and the bot says so each time. All other commands work as usual.
+- `!set <field> <value>` changes a field; a wrong value is refused and changes nothing. `!set` alone shows all fields with
+  their allowed values:
+
+  | Field | Values |
+  |---|---|
+  | `title`, `description` | Text; replaces the current one |
+  | `repo` | One to ten, separated by spaces or commas: numbers from the list `!set repo` shows, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks. A known one keeps its `localPath` from `taskSettings` or from a task with the owner the new task gets; the local clone of another user's task is never used, the runner clones the repository instead. Another task's copy is offered as a new copy of the same upstream |
+  | `model` | The manager's main model: a number from the list `!set model` shows, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
+  | `merge` | `auto`, `integration`, `direct` |
+  | `answers` | Who answers the runs' questions and permission requests: `manager` or `me` |
+  | `automerge` | `on`, `off`: whether the manager may merge into the default branch |
+  | `parallel` | 1 to 20 runs at the same time |
+
+- Without a description the title is the first message. If the task cannot be created, the bot names the field and the
+  command that fixes it, and keeps the draft.
+- A draft survives a server restart and is dropped after 24 hours without a change.
 
 Manager replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
 breaks, headings, emphasis, `~~strikethrough~~` (a single `~` stays literal), inline and fenced code, quotes, ordered,
@@ -478,8 +503,70 @@ several messages. A fence cut by a split is closed and reopened in the same quot
 deeper than a few levels or made of more than 64 backticks or tildes. A list item continued in a later message repeats
 its markers (and those of the items around it) where the text would otherwise become code, leave the item or swallow the
 items below it. A table cut by a split loses its header in the later message. A reference link whose definition lands in
-another message stays literal, and a definition no link uses (`[TODO]: rebase`) is shown as text. Command replies and
-notices are plain text.
+another message stays literal, and a definition no link uses (`[TODO]: rebase`) is shown as text.
+
+**Listings and notices.** What the bot writes itself uses short lines, with one word per status and an icon next to it:
+
+| Task | | Run | |
+|---|---|---|---|
+| 🟢 active | with what it is doing: working, waiting (e.g. for its repository to be copied), or the last run failed | ⏳ queued, 🚀 starting, ▶️ running | on its way |
+| ❗ needs you | the manager asked something or stopped, copying the repository failed, or a run waits for you | 🔑 needs approval, ✋ waiting (for you or for the manager) | paused |
+| ✅ done, 📦 archived | closed | ✅ finished, ❌ failed, 🚫 cancelled | ended |
+
+A run whose requests the manager handles waits for you when the task has no manager that could answer: it stopped or
+exited after reading the request.
+
+Where something needs you, a `Next:` line shows the command to send. For example, `!tasks` answers:
+
+```
+1. Improve login (this room's task)
+❗ needs you: a run waits for you
+Next: !requests
+Runs: 2 running · 1 waiting for you · 3 finished · 1 failed · id 01MAMXYE
+
+2. Update the docs
+🟢 active: working
+Runs: 1 running · id 01MAMZ3K
+```
+
+Titles, names, errors and tool calls are shown as text on one line: they create no formatting, and an invisible character
+breaks up URLs and Matrix ids in them, so clients do not turn them into links or mentions.
+
+**Dashboard.** `!dashboard` posts one message with all tasks that are neither done nor archived, those that need you first:
+what each is doing, its active runs with status, current step and age, and how many runs ended. The bot keeps editing that
+message as tasks and runs change:
+
+```
+Dashboard
+2 active tasks · 1 needs you
+
+Improve login · id 01MAMXYE
+❗ needs you: a run waits for you
+Next: !requests 01MAMXYE
+• Fix form: ✋ waiting for you · started 12 min ago · Step 2 of 4: Implement
+• Add tests: ▶️ running for 3 min · Step 1 of 4: Plan
+Ended runs: 3 finished · 1 failed
+
+Update the docs · id 01MAMZ3K
+🟢 active: working
+• Rewrite the guide: ⏳ queued · created 1 min ago
+
+Last updated: 2026-01-31 14:03Z (UTC). Times above are as of then.
+```
+
+- **Only the newest dashboard is live, one for the whole bot over all rooms.** A new `!dashboard` replaces the previous one,
+  whose last edit says that it is no longer updated.
+- Changes are collected for a second, and the bot looks for something to edit at most every 10 seconds; the last change
+  always ends up shown. Ages alone cause no edit, so they are as of the time in the last line. Edits notify nobody and
+  never hold up replies.
+- It shows at most 10 tasks and 5 active runs of each, fewer tasks when the text would not fit into one message, and says
+  how many more there are.
+- It goes on after a server restart. When its message was removed, or the bot left the room or may not write there
+  anymore, the bot stops updating it; send `!dashboard` again.
+- A dashboard whose posting got no clear answer (a timeout, a server restart) is sent again with the same transaction id
+  until the homeserver accepts or refuses it. The previous one stays live until then. Homeservers know such an id only for
+  a limited time and for the same login: after that a second message is posted, and if the first one had arrived after
+  all, it stays behind, no longer updated and without saying so.
 
 **History.** `!history` posts the newest page of the room's task's chat: user and manager messages (questions with their
 choices) and run events as one-line summaries, without their details or any child-run output. A page holds at most 20
@@ -491,23 +578,27 @@ page right after binding. Reading history never posts to the task or wakes its m
 
 | Command | Effect |
 |---|---|
-| `!help` | Command summary |
-| `!tasks` (`!managers`) | Lists non-archived tasks: number, short id, title, status, manager run status, running/total child runs; `*` marks this room's task |
+| `!help` | The commands, in groups |
+| `!tasks` (`!managers`) | Lists non-archived tasks: number, title, what is happening, the command to send if the task needs you, runs by status, short id. Tasks that need you come first, then open ones, then done ones; the numbers follow this order |
+| `!dashboard` | Posts an overview of all active tasks and their runs, and keeps it up to date by editing it. Only the newest one is live, over all rooms |
+| `!status [n\|id]` | What the task is doing, whether it needs you and with which command, its manager, its runs by status, and per repository the integration branch and final pull request once they exist |
 | `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
-| `!new <title>` | Creates a task with `taskSettings` and binds the room |
-| `!status [n\|id]` | Task status, manager run, integration branch and final PR per repo, child runs by status |
-| `!runs [n\|id]` | Child runs with status and PR links |
+| `!new [title]` | Opens a draft of a new task; nothing is created before `!create` |
+| `!set [field] [value]` | Changes the open draft; without a value or field, shows the allowed ones |
+| `!create` | Creates the task from the draft and binds the room |
+| `!discard` | Drops the draft (`!cancel` is for runs) |
 | `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
 | `!history [seq]` | The newest page of this room's task's chat; with `seq`, the page before message `#seq` |
 | `!done`, `!archive`, `!reopen [n\|id]` | Sets the task status |
 | `!stop [n\|id]` | Stops the task's manager run |
-| `!requests [n\|id]` | Open permission requests and intervention gates of the task's live child runs, one line each with the request id and the commands that answer it |
+| `!runs [n\|id]` | The task's runs: name, short id, status, current step, how long it has been running or when it ended, the error of a failed one, the id of the step it ended at, and links to results such as pull requests. Runs waiting for you come first, then other live ones, then the newest finished ones; at most 15, with a line saying how many were left out |
+| `!requests [n\|id]` | What the task's live runs are asking: permission requests, questions of paused runs, and runs that need approval, each with the commands that answer it. Forms are listed too, but can only be answered in the web UI |
 | `!allow <run>[#request] [option]` | Allows the run's open permission request. Without an option id: its only `allow_once` option, else its only `allow*` option; otherwise the bot lists the options. A named option must be one of the request's `allow*` options (rejecting is `!deny`) |
 | `!deny <run>[#request]` | Denies the run's open permission request (its first `reject*` option, else no option) |
 | `!answer <run>[#request] <text>` | Sends text to the session of the run's open gate (its preselected session, else the first) |
 | `!continue <run>[#request] [choice]` | Continues past the run's open gate; a gate with choices needs one (number, id or label), without it the bot lists them |
 | `!repeat <run>[#request]` | Repeats the ask loop of the run's open gate |
-| `!retry <run> [step]` | Retries a failed or cancelled run, from `step` or the first unfinished step |
+| `!retry <run> [step]` | Retries a failed or cancelled run, from the step with id `step` (shown by `!runs`) or the first unfinished step |
 | `!cancel <run>` | Cancels the run |
 | `!approve <run>` | Approves a run awaiting approval |
 
@@ -525,17 +616,18 @@ it, or it timed out) is refused, so a command never answers a request opened aft
 `!allow`/`!deny` need the run to have exactly one open permission request (with several the bot lists them), and
 `!answer`/`!continue`/`!repeat` answer the run's open gate. Confirmations of `!allow`/`!deny` name the tool call.
 
-- `notifyRuns` (default off): also relay child run events (finished, waiting on an intervention, …) as one-line notices.
-  A request event (`intervention`, `permission`, `awaiting_user`) whose request is still open shows it like `!requests`,
-  e.g. `[permission] GHJKMNPQ permission <request id> — <tool call> — options: allow_once (Allow), reject_once (Reject) →
-  !allow GHJKMNPQ#<request> allow_once · !deny GHJKMNPQ#<request>`. Permission requests of runs the user handles raise no
-  task event, so they show up only in `!requests`.
-- `taskSettings`: settings of tasks created from Matrix (same fields as the New task form). As there, a repository without
+- `notifyRuns` (default off): also relay child run events as notices. A finished run is shown as in `!runs`; a request
+  event (`intervention`, `permission`, `awaiting_user`) whose request is still open is shown as in `!requests`, with the
+  commands that answer it. Permission requests of runs the user handles raise no task event, so they show up only in
+  `!tasks`, `!status`, `!runs` and `!requests`.
+- `taskSettings`: default settings of tasks created from Matrix (same fields as the New task form). A draft starts with them
+  and can change all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
   server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
   another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
-  Matrix can only attach to existing tasks. With password login, tasks created from Matrix belong to the password user and
-  need a runner owned by it; otherwise they have no owner (`createdBy` is null) and need a runner without one.
+  Matrix can only attach to existing tasks: there are no drafts either. With password login, tasks created from Matrix
+  belong to the password user and need a runner owned by it; otherwise they have no owner (`createdBy` is null) and need a
+  runner without one.
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
 single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR
@@ -546,9 +638,12 @@ redacted from homeserver error messages.
 **Rate limits and failures.** On a 429 the bot waits at least the requested `retry_after` before its next sync or send.
 A send that fails with a 429, a 5xx, a network error or a timeout is retried with backoff (same transaction id, so the
 homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped. Later messages to that room
-wait for the retries, so they keep their order. Joining an invited room is retried the same way (up to 10 tries over a
-few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and skipped. Every request to the
-homeserver has a timeout.
+wait for the retries, so they keep their order. Edits of the dashboard are not part of that queue: they respect
+`retry_after` too, also that of a reply, and are retried until they work or the homeserver refuses them for good: with a
+4xx that has a Matrix error code, except a 401 (the access token), a 408, a 429 and a homeserver over its resource limit
+(`M_RESOURCE_LIMIT_EXCEEDED`). A proxy's error page is not final either. Joining an invited room is retried the same way
+(up to 10 tries over a few minutes; pending joins survive a restart), and a refused join (e.g. 403) is logged and
+skipped. Every request to the homeserver has a timeout.
 
 **Restarts.** The sync position is stored only after a batch of events is handled, so a crash mid-batch delivers the
 batch again rather than losing it. Every handled event is recorded, a task change in the same database transaction as

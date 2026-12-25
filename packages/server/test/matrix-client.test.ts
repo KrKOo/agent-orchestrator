@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MatrixClient, MatrixError } from "../src/matrix-client";
+import { MatrixClient, MatrixError, reconnectDelayMs } from "../src/matrix-client";
 
 const HS = "https://hs.test";
 /** Distinctive enough that finding it in a message proves a leak. */
@@ -52,6 +52,18 @@ async function failure(p: Promise<unknown>): Promise<MatrixError> {
 function body(call: Call): Record<string, unknown> {
   return JSON.parse(String(call.init.body));
 }
+
+describe("reconnectDelayMs", () => {
+  test("a 429 waits at least its retry_after", () => {
+    expect(reconnectDelayMs(new MatrixError("limited", 429, 5000), 1000)).toBe(5000);
+    expect(reconnectDelayMs(new MatrixError("limited", 429, 100), 4000)).toBe(4000);
+  });
+
+  test("other errors wait the backoff", () => {
+    expect(reconnectDelayMs(new MatrixError("down", 502, 5000), 1000)).toBe(1000);
+    expect(reconnectDelayMs(new Error("boom"), 2000)).toBe(2000);
+  });
+});
 
 describe("MatrixClient", () => {
   test("whoami sends the bearer token and returns the user id", async () => {
@@ -117,6 +129,7 @@ describe("MatrixClient", () => {
       nextBatch: "s2",
       messages: [{ roomId: "!a:ex.org", eventId: "$1", sender: "@me:ex.org", body: "hello", msgtype: "m.text" }],
       invites: [{ roomId: "!b:ex.org", inviter: "@me:ex.org" }],
+      redacted: [],
       truncated: [],
     });
     const url = calls[0]!.url;
@@ -143,7 +156,7 @@ describe("MatrixClient", () => {
     };
     const { c, calls } = client([json({ user_id: "@bot:ex.org" }), json(sync)]);
     await c.whoami();
-    expect(await c.sync({ timeoutMs: 0 })).toEqual({ nextBatch: "s1", messages: [], invites: [], truncated: [] });
+    expect(await c.sync({ timeoutMs: 0 })).toEqual({ nextBatch: "s1", messages: [], invites: [], redacted: [], truncated: [] });
     expect(calls[1]!.url.searchParams.has("since")).toBe(false);
   });
 
@@ -324,6 +337,24 @@ describe("MatrixClient", () => {
     expect(pages.every((u) => u.pathname === "/_matrix/client/v3/rooms/!a%3Aex.org/messages")).toBe(true);
     expect(pages.map((u) => u.searchParams.get("from"))).toEqual(["p1", "p2", "p3"]);
     expect(pages.every((u) => u.searchParams.get("to") === "s1" && u.searchParams.get("dir") === "b")).toBe(true);
+  });
+
+  test("a redaction in the gap of a limited timeline is reported", async () => {
+    const redaction = { type: "m.room.redaction", event_id: "$r", sender: "@me:ex.org", content: { redacts: "$old" } };
+    const { c, calls } = client([json(limitedSync([])), json({ chunk: [redaction] })], "@bot:ex.org");
+    expect((await c.sync({ since: "s1", timeoutMs: 0 }))!.redacted).toEqual([{ roomId: "!a:ex.org", eventId: "$old" }]);
+    expect(JSON.parse(calls[1]!.url.searchParams.get("filter")!).types).toContain("m.room.redaction");
+  });
+
+  test("a redaction's top-level target wins over the one its sender put into the content", async () => {
+    const redaction = (id: string, over: object) => ({ type: "m.room.redaction", event_id: id, sender: "@me:ex.org", content: {}, ...over });
+    const events = [
+      redaction("$r1", { redacts: "$own", content: { redacts: "$dashboard" } }),
+      redaction("$r2", { redacts: "$top" }),
+      redaction("$r3", { content: { redacts: "$content" } }),
+    ];
+    const { c } = client([json({ next_batch: "s2", rooms: { join: { "!a:ex.org": { timeline: { events } } } } })], "@bot:ex.org");
+    expect((await c.sync({ since: "s1", timeoutMs: 0 }))!.redacted.map((r) => r.eventId)).toEqual(["$own", "$top", "$content"]);
   });
 
   test("a gap longer than the backfill cap is reported as truncated", async () => {

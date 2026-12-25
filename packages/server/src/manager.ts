@@ -8,8 +8,9 @@ import {
   type RunStatus,
   type TaskEventKind,
 } from "@orch/protocol";
-import { and, asc, eq, gt, inArray, isNotNull, lt, max, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, lt, max, or, sql } from "drizzle-orm";
 import { schema, type Db } from "./db";
+import { safeSlice } from "./github/sanitize";
 import { isTerminal } from "./runs";
 import { eventRow, runRow } from "./rows";
 import { childPrUrls, MANAGER_ACTIVE_STATUSES, MANAGER_STOPPED_TEXT, managerFailedText, OUTPUT_MAX, type TaskService } from "./tasks";
@@ -25,11 +26,20 @@ type RunRecord = typeof runs.$inferSelect;
 type TaskRecord = typeof schema.tasks.$inferSelect;
 type Handler = NonNullable<RunRecord["interventionHandler"]>;
 export type OpenRequest = Extract<RunEvent, { type: "intervention.request" | "acp.permission_request" }>;
+/** A form only the user can fill in, in the web UI: neither the manager nor a Matrix command answers it. */
+export type FormRequest = Extract<RunEvent, { type: "acp.elicitation_request" }>;
+export type UnansweredRequest = OpenRequest | FormRequest;
+
+/** Events that open and answer a request. */
+export const REQUEST_TYPES = ["intervention.request", "acp.permission_request", "acp.elicitation_request"] as const;
+export const RESOLVED_TYPES = ["intervention.resolved", "acp.permission_resolved", "acp.elicitation_resolved"] as const;
+const isOneOf = <T extends RunEvent["type"]>(ev: RunEvent, types: readonly T[]): ev is Extract<RunEvent, { type: T }> =>
+  types.some((t) => t === ev.type);
 
 /** Truncates agent/child text entering a task message, ending with an ellipsis when cut. */
 function cut(text: string, max = OUTPUT_MAX): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 1))}…`;
+  return `${safeSlice(text, max - 1)}…`;
 }
 
 /** One-line summary of a permission request's tool call, for the manager and the Matrix bridge. */
@@ -172,31 +182,41 @@ export class ManagerService {
     }
   }
 
-  /**
-   * The run's unanswered intervention and permission requests, oldest first. Only the current attempt counts
-   * (a retry starts with the server's `run.status queued` event): an earlier attempt's requests died with it.
-   */
+  /** The run's unanswered intervention and permission requests, oldest first (see `unansweredRequestsOf`); no forms. */
   openRequests(runId: string): OpenRequest[] {
-    const attemptStart = this.attemptStart(runId);
+    return (this.unansweredRequestsOf([runId]).get(runId) ?? []).filter((e) => e.type !== "acp.elicitation_request");
+  }
+
+  /**
+   * The unanswered requests of each run that has any, forms included, oldest first, in one query. Only the
+   * current attempt counts (a retry starts with the server's `run.status queued` event): an earlier attempt's requests
+   * died with it.
+   */
+  unansweredRequestsOf(runIds: readonly string[]): Map<string, UnansweredRequest[]> {
+    const open = new Map<string, UnansweredRequest[]>();
+    if (runIds.length === 0) return open;
     const events = this.db
       .select()
       .from(runEvents)
       .where(
         and(
-          eq(runEvents.runId, runId),
-          gt(runEvents.seq, attemptStart),
-          inArray(runEvents.type, ["intervention.request", "intervention.resolved", "acp.permission_request", "acp.permission_resolved"]),
+          inArray(runEvents.runId, [...runIds]),
+          or(
+            inArray(runEvents.type, [...REQUEST_TYPES, ...RESOLVED_TYPES]),
+            and(eq(runEvents.type, "run.status"), sql`json_extract(${runEvents.payload}, '$.status') = 'queued'`),
+          ),
         ),
       )
-      .orderBy(asc(runEvents.seq))
+      .orderBy(asc(runEvents.runId), asc(runEvents.seq))
       .all()
       .map(eventRow);
-    const resolved = new Set(
-      events.flatMap((e) => (e.type === "intervention.resolved" || e.type === "acp.permission_resolved" ? [e.payload.requestId] : [])),
-    );
-    return events.filter(
-      (e): e is OpenRequest => (e.type === "intervention.request" || e.type === "acp.permission_request") && !resolved.has(e.payload.requestId),
-    );
+    for (const [runId, own] of Map.groupBy(events, (e) => e.runId)) {
+      const attempt = own.slice(own.findLastIndex((e) => e.type === "run.status") + 1);
+      const resolved = new Set(attempt.flatMap((e) => (isOneOf(e, RESOLVED_TYPES) ? [e.payload.requestId] : [])));
+      const requests = attempt.flatMap((e) => (isOneOf(e, REQUEST_TYPES) && !resolved.has(e.payload.requestId) ? [e] : []));
+      if (requests.length > 0) open.set(runId, requests);
+    }
+    return open;
   }
 
   /** Seq of the run's last server `run.status queued` event (a retry starts a new attempt there), else 0. */

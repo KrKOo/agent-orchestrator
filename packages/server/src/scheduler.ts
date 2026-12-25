@@ -237,6 +237,7 @@ export class Scheduler {
         .returning({ id: runs.id })
         .all();
       if (claimed.length === 0) continue;
+      hub.publishRunChange(run.id);
       const gh = run.github;
       // Retried runs carry the step cursor plus prior done outputs (succeeded or skipped); `seqFrom` continues the
       // transcript's seq numbering even when a different runner resumes (its outbox restarts at 1).
@@ -276,6 +277,7 @@ export class Scheduler {
       });
       if (!sent) {
         db.update(runs).set({ status: "queued", runnerId: null }).where(eq(runs.id, run.id)).run();
+        hub.publishRunChange(run.id);
         target.connected = false;
         continue;
       }
