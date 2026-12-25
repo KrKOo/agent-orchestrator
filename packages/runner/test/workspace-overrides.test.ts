@@ -67,6 +67,7 @@ beforeAll(() => {
     labels: [],
     maxConcurrentJobs: 1,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [root],
     acceptUntrusted: false,
     dataDir: join(root, "data"),

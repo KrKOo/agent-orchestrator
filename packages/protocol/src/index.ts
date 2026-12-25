@@ -1,4 +1,5 @@
 export * from "./api";
+export * from "./assistant";
 export * from "./events";
 export * from "./flow";
 export * from "./task";

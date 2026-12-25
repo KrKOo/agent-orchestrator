@@ -247,15 +247,19 @@ export class MatrixDashboard {
   private listen(): void {
     if (this.unlisten || this.stopped || !this.live) return;
     const { hub, tasks } = this.deps;
+    // An assistant's run is a private chat: not even its activity shows.
+    const shown = (runId: string) => tasks.run(runId)?.role !== "assistant";
     const off = [
       // `manager` items are the live transcript of the manager's turn.
       tasks.onItem((item) => {
         if (item.t !== "manager") this.touch();
       }),
       hub.onEvent((ev) => {
-        if (SHOWN_EVENTS.has(ev.type)) this.touch();
+        if (SHOWN_EVENTS.has(ev.type) && shown(ev.runId)) this.touch();
       }),
-      hub.onRunChange(() => this.touch()),
+      hub.onRunChange((runId) => {
+        if (shown(runId)) this.touch();
+      }),
     ];
     this.unlisten = () => {
       for (const fn of off) fn();

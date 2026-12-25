@@ -6,6 +6,7 @@ import {
   wrapUntrustedText,
   type FlowDefinition,
   type PullRequestInput,
+  type RunDefinition,
   type RunOverrides,
   type RunStatus,
   type Trigger,
@@ -28,7 +29,9 @@ export interface RunOrigin {
   status?: RunStatus;
   /** Task runs only: the owning task, the run's role in it, and the child-run handler/overrides. */
   taskId?: string;
-  role?: "manager" | "worker";
+  role?: "manager" | "worker" | "assistant";
+  /** Assistant runs only: the conversation they answer. */
+  conversationId?: string;
   /** Task child runs: who answers interventions and permission requests. */
   interventionHandler?: "user" | "manager";
   /** Task child runs: workspace/push overrides sent with `job.assign`. */
@@ -82,7 +85,7 @@ const NAME_PROMPT_VALUE_MAX = 200;
  * wrapping so a cut never drops a closing tag; the instruction pins the answer to a short name so
  * models do not narrate.
  */
-export function runNamePrompt(def: FlowDefinition, inputs: Record<string, unknown>): string {
+export function runNamePrompt(def: Pick<FlowDefinition, "name" | "inputs">, inputs: Record<string, unknown>): string {
   const lines: string[] = [UNTRUSTED_PREAMBLE, `Flow: ${def.name}`];
   for (const input of def.inputs) {
     const value = inputs[input.key];
@@ -119,11 +122,15 @@ export function runNamePrompt(def: FlowDefinition, inputs: Record<string, unknow
  */
 export function insertRun(
   deps: Pick<AppDeps, "db">,
-  flow: { id: string; version: number; definition: FlowDefinition },
+  flow: { id: string; version: number; definition: RunDefinition },
   inputs: Record<string, unknown>,
   origin: RunOrigin,
   name: RunName = {},
 ): string | null {
+  // No flow can have this workspace (`FlowDefinition`), and nothing but the assistant may run without a repository.
+  if ((flow.definition.workspace.kind === "empty") !== (origin.role === "assistant" && origin.conversationId !== undefined)) {
+    throw new Error("An empty workspace is for assistant runs only, and they have no other");
+  }
   const prDef = pullRequestInputOf(flow.definition);
   const pr = prDef ? (inputs[prDef.key] as PullRequestInput) : undefined;
   const id = ulid();
@@ -157,6 +164,7 @@ export function insertRun(
         autoName: name.autoName ?? false,
         ...(origin.taskId !== undefined ? { taskId: origin.taskId } : {}),
         ...(origin.role !== undefined ? { role: origin.role } : {}),
+        ...(origin.conversationId !== undefined ? { conversationId: origin.conversationId } : {}),
         ...(origin.interventionHandler !== undefined ? { interventionHandler: origin.interventionHandler } : {}),
         ...(origin.overrides !== undefined ? { overrides: origin.overrides } : {}),
       })

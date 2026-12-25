@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { RunEvent, RunEventDraft, RunnerMessage } from "@orch/protocol";
+import { type RunEvent, type RunEventDraft, type RunnerMessage, TRUNCATED_MARK } from "@orch/protocol";
 
 export const FLUSH_INTERVAL_MS = 50;
 export const MAX_BATCH = 200;
@@ -9,7 +9,6 @@ export const MAX_BATCH = 200;
 export const MAX_BATCH_BYTES = 4 * 1024 * 1024;
 /** Serialized size cap of one event; strings inside a larger event are cut until it fits. */
 export const MAX_EVENT_BYTES = 1024 * 1024;
-export const TRUNCATED_MARK = "\n… (truncated)";
 /** Strings up to this length are never cut (ids, type literals, statuses). */
 const MIN_STRING_CAP = 1024;
 

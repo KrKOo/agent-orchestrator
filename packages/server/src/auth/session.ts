@@ -5,17 +5,10 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { schema } from "../db";
 import type { AppDeps } from "../deps";
+import { PASSWORD_USER_ID, type SessionUser, userFitsAuth } from "./users";
 
 export const SESSION_COOKIE = "orch_session";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
-/** The single user of `auth.mode === "password"`; GitHub user ids are decimal, so it never clashes with one. */
-export const PASSWORD_USER_ID = "password";
-
-export interface SessionUser {
-  id: string;
-  login: string;
-}
-
 declare module "hono" {
   interface ContextVariableMap {
     /** Set by `requireSession`: the session user (GitHub or password login); null with `auth.mode === "none"`. */
@@ -53,10 +46,6 @@ export function verifySession(secret: string, value: string, now = Date.now()): 
   return { id: payload.uid, login: payload.login };
 }
 
-export function loginAllowed(allowedLogins: string[], login: string): boolean {
-  return allowedLogins.some((l) => l.toLowerCase() === login.toLowerCase());
-}
-
 /**
  * Inserts or refreshes the user row; a stale row holding the same (renamed-away) login is dropped. The password user
  * keeps its id under every configured username, so unless its row already has this username its MCP tokens are deleted:
@@ -78,19 +67,6 @@ export function upsertUser(deps: Pick<AppDeps, "db">, user: SessionUser): void {
       .onConflictDoUpdate({ target: users.id, set: { login: user.login } })
       .run();
   });
-}
-
-/**
- * Whether a user may still act under the current auth config: GitHub mode needs a still-allowed GitHub login (never
- * the password user), password mode needs the password user under the configured username. False with
- * `auth.mode === "none"`, which has no users. Sessions and MCP tokens both need it to hold for the stored user row, so
- * whoever has a session can also use a token.
- */
-export function userFitsAuth(auth: AppDeps["config"]["auth"], user: SessionUser): boolean {
-  if (auth.mode === "none") return false;
-  return auth.mode === "github"
-    ? user.id !== PASSWORD_USER_ID && loginAllowed(auth.allowedLogins, user.login)
-    : user.id === PASSWORD_USER_ID && user.login === auth.username;
 }
 
 /**

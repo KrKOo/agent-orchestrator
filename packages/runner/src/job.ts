@@ -40,11 +40,15 @@ import {
   stepInputField,
   type StepInputName,
   TemplateError,
+  TRUNCATED_MARK,
   unwrapUntrustedText,
   type StructuredOutput,
-  validateFlow,
+  validateRunDefinition,
   type HarnessModels,
   type ManagerToolCall,
+  type AssistantInboxItem,
+  type AssistantToolResult,
+  ASSISTANT_STEP_ID,
   type TaskMessage,
   harnessModelErrors,
   type JobSetModelsResult,
@@ -64,12 +68,11 @@ import { harnessRoleModels, harnesses } from "./harness/omp";
 import { modelProvider } from "./harness/types";
 import type { Library } from "./library";
 import type { McpOutputServer, McpRunSink } from "./mcp-output";
-import { ManagerInbox, MANAGER_IDLE_MS, runManagerLoop } from "./manager-loop";
+import { INBOX_IDLE_MS, type InboxLoopHost, type InboxStop, renderAssistantInbox, renderInbox, RunInbox, runInboxLoop } from "./inbox-loop";
 import { HarnessModelState, sameModels } from "./model-switch";
 import { OmpJsonTranslator } from "./omp-json";
-import { TRUNCATED_MARK } from "./outbox";
 import { hostUrl } from "./sandbox/files";
-import type { Mount, Sandbox, SandboxProcess, SandboxProvider } from "./sandbox/types";
+import { type Mount, type Sandbox, SandboxLeftError, type SandboxProcess, type SandboxProvider } from "./sandbox/types";
 import { SubagentTail } from "./subagent-tail";
 import { ToolUpdateCompactor } from "./tool-updates";
 import {
@@ -80,6 +83,7 @@ import {
   type PreparedWorkspace,
   ownBranchPushLease,
   prepareWorkspace,
+  removeEmptyWorkspace,
   recordPushedBranch,
   resolveWorkspacePath,
 } from "./workspace";
@@ -103,7 +107,7 @@ export interface JobDeps {
   flushEvents(): void;
   /** job.accepted / job.rejected / job.finished */
   send(msg: RunnerMessage): void;
-  rpc<T>(method: RunnerRpcMethod, params: unknown): Promise<T>;
+  rpc<T>(method: RunnerRpcMethod, params: unknown, timeoutMs?: number): Promise<T>;
   /** Git origin for clones, fetches and pushes; defaults to `GITHUB_GIT_URL` (tests use a local `file://` dir). */
   githubGitUrl?: string;
   /**
@@ -113,13 +117,17 @@ export interface JobDeps {
   giteaGitUrl?: string;
   /** Budget for the agent-naming call; defaults to `NAME_TIMEOUT_MS` (tests shorten it). */
   nameTimeoutMs?: number;
-  /** Manager runs: idle exit timeout; defaults to `MANAGER_IDLE_MS` (tests shorten it). */
-  managerIdleMs?: number;
+  /** Time an agent has to end its turn after a cancel or stop; defaults to `CANCEL_GRACE_MS` (tests shorten it). */
+  cancelGraceMs?: number;
+  /** Manager and assistant runs: idle exit timeout; defaults to `INBOX_IDLE_MS` (tests shorten it). */
+  inboxIdleMs?: number;
   /**
    * Manager runs: the run's inbox, shared with `JobManager.deliverInbox` so items delivered before the
    * loop starts are buffered. Absent (e.g. direct `runJob` calls): the loop starts with an empty one.
    */
-  inbox?: ManagerInbox;
+  inbox?: RunInbox<TaskMessage>;
+  /** The same for assistant runs (`JobManager.deliverAssistantInbox`, `stopReply`). */
+  assistantInbox?: RunInbox<AssistantInboxItem>;
 }
 
 /** Time a user has to answer a permission or elicitation request. */
@@ -508,11 +516,29 @@ function elicitationContent(content: Record<string, unknown> | undefined): Recor
   return out;
 }
 
+/** `assistant.tool` calls may take as long as the slowest user tool (the patch of a handoff: 5 minutes). */
+const ASSISTANT_TOOL_TIMEOUT_MS = 6 * 60_000;
+
+/** Why `run` is not a valid assistant run, or null; the only runs that may have the workspace `empty`. */
+function assistantRejectReason(run: AssignedRun): string | null {
+  const def = run.definition;
+  if (!run.assistant) return def.workspace.kind === "empty" ? "Only assistant runs can have an empty workspace" : null;
+  if (run.trust !== "owner") return "Assistant runs require owner trust";
+  if (run.manager || run.overrides || run.github || run.resume) return "Assistant runs take no task, overrides, pull request or resume";
+  if (def.workspace.kind !== "empty") return "Assistant runs need an empty workspace";
+  if (def.sandbox.network.mode !== "gateway_only" || def.sandbox.network.allow.length > 0) return "Assistant runs need network mode gateway_only";
+  if (def.approval !== "auto") return "Assistant runs need approval: auto";
+  if (def.steps.length !== 1 || def.steps[0]!.kind !== "prompt" || def.steps[0]!.id !== ASSISTANT_STEP_ID) {
+    return `Assistant runs need exactly one prompt step named \`${ASSISTANT_STEP_ID}\``;
+  }
+  return null;
+}
+
 /** Trust re-validation; the runner never relies on the server for these checks. */
 async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | null> {
   const def = run.definition;
   if (!harnesses[def.harness.id]) return `Unknown harness: ${def.harness.id}`;
-  const validated = validateFlow(def);
+  const validated = validateRunDefinition(def);
   if (!validated.ok) return `Invalid flow: ${validated.errors.join("; ")}`;
   if (run.trust === "untrusted") {
     if (!deps.config.acceptUntrusted) return "Runner does not accept untrusted runs";
@@ -531,6 +557,8 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
   } else if (def.workspace.kind === "github_checkout") {
     return "github_checkout requires a pull request run";
   }
+  const assistantReason = assistantRejectReason(run);
+  if (assistantReason) return assistantReason;
   // Manager runs: owner trust only, a read-only workspace, and exactly one prompt step — the manager
   // never implements anything; every change goes through the manager tools. A local clone must be mounted
   // `direct`: a worktree mounts the worktree and the shared `.git` writable whatever `access` says. An `ro`
@@ -538,7 +566,7 @@ async function rejectReason(run: AssignedRun, deps: JobDeps): Promise<string | n
   if (run.manager) {
     if (run.trust !== "owner") return "Manager runs require owner trust";
     const ws = def.workspace;
-    if (ws.kind === "github_checkout" || ws.access !== "ro" || (ws.kind === "local_path" && ws.isolation !== "direct")) {
+    if (ws.kind === "github_checkout" || ws.kind === "empty" || ws.access !== "ro" || (ws.kind === "local_path" && ws.isolation !== "direct")) {
       return "Manager runs need a read-only workspace";
     }
     if (def.steps.length !== 1 || def.steps[0]!.kind !== "prompt" || def.steps[0]!.id !== "manager") {
@@ -665,6 +693,10 @@ export async function runJob(
   let harness: AcpHarness | null = null;
   let tail: SubagentTail | null = null;
   let mcpRegistered = false;
+  /** Nothing of the run's sandbox is left, so nothing in it can change the run's directories anymore. */
+  let sandboxGone = true;
+  /** An agent that ignored a cancel was torn down with its sandbox: this run can take no further turn. */
+  let harnessClosed = false;
   /** Step that events (logs, subagents, permissions) are attributed to. */
   let currentStepId: string | undefined;
   /** Agent step accepting MCP output, with its structured-output spec and result. */
@@ -817,6 +849,16 @@ export async function runJob(
             }),
         }
       : {}),
+    // Assistant runs only: the server sent the tools and runs them as the conversation's user.
+    ...(run.assistant
+      ? {
+          serverTools: {
+            defs: run.assistant.tools,
+            call: async (name: string, args: unknown) =>
+              (await deps.rpc<AssistantToolResult>("assistant.tool", { runId, name, args }, ASSISTANT_TOOL_TIMEOUT_MS)).text,
+          },
+        }
+      : {}),
   };
 
   const onPermission = async (req: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> => {
@@ -880,7 +922,18 @@ export async function runJob(
   };
 
   /** One prompt turn in the current ACP session; updates stream under `eventStepId`, MCP output goes to `outputStepId`. */
-  const agentTurn = async (text: string, eventStepId: string, outputStepId: string, abort: AbortSignal, spec?: StructuredOutput): Promise<StepOutcome> => {
+  const agentTurn = async (
+    text: string,
+    eventStepId: string,
+    outputStepId: string,
+    abort: AbortSignal,
+    spec?: StructuredOutput,
+    /**
+     * For callers that need to know how far a turn got that throws. `sent`: the prompt goes out; a turn aborted before
+     * that never reached the agent. `output`: the whole text so far.
+     */
+    watch?: { sent(): void; output(text: string): void },
+  ): Promise<StepOutcome> => {
     const h = harness!;
     // A model switch that needs a fresh harness process takes effect here, between turns.
     await rejectWhenAborted(applyModels("turn"), abort);
@@ -892,18 +945,21 @@ export async function runJob(
       void h.cancel();
       // Agent ignored the cancel: tear the sandbox down, which ends the prompt turn.
       grace = setTimeout(() => {
+        harnessClosed = true;
         void h.close();
         void sandbox?.destroy();
-      }, CANCEL_GRACE_MS);
+      }, deps.cancelGraceMs ?? CANCEL_GRACE_MS);
     };
     abort.addEventListener("abort", onAbort, { once: true });
     try {
+      watch?.sent();
       const { stopReason } = await h.prompt(text, (update) => {
         if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
           // Text resumed after a tool call starts a new paragraph instead of running on.
           if (afterToolCall && output) output += "\n\n";
           afterToolCall = false;
           output += update.content.text;
+          watch?.output(output);
         } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           afterToolCall = true;
         }
@@ -1507,7 +1563,7 @@ export async function runJob(
       }
       // Models switched while the sandbox starts land in `models.state.current`; `applyModels` below catches up.
       const initialModels = models.state.current;
-      const defaultResources = deps.config.sandbox.resources[run.manager ? "manager" : "sandbox"];
+      const defaultResources = deps.config.sandbox.resources[run.manager || run.assistant ? "manager" : "sandbox"];
       sandbox = await deps.sandboxes.create({
         runId,
         image: def.sandbox.image,
@@ -1562,7 +1618,7 @@ export async function runJob(
         await rejectWhenAborted(started, signal);
       }
 
-      /** The normal step loop; manager runs replace it with the manager loop below. */
+      /** The normal step loop; manager and assistant runs replace it with the inbox loop below. */
       const runStepLoop = async (): Promise<void> => {
       /** Loop step indexes whose body `[start, end)` contains `idx`, innermost first (nested bodies end earlier). */
       const enclosingLoops = (idx: number): number[] =>
@@ -1715,40 +1771,62 @@ export async function runJob(
       }
       };
 
-      // Manager runs replace the step loop: every turn reuses `agentTurn` (model switches, cancel
+      // Manager and assistant runs replace the step loop: every turn reuses `agentTurn` (model switches, cancel
       // handling and transcript streaming keep working), driven by inbox batches instead of steps.
-      if (run.manager) {
-        const managerStep = def.steps[0]!;
-        if (managerStep.kind !== "prompt") throw new Error("Manager run has no `manager` prompt step");
-        currentStepId = managerStep.id;
-        // JobManager.deliverInbox feeds the same inbox: items delivered before the loop starts are
-        // buffered and drained into the first turn. Direct `runJob` calls start with an empty one.
+      if (run.manager || run.assistant) {
+        // `rejectReason` checked that this is the only step.
+        const step = def.steps[0]!;
+        if (step.kind !== "prompt") throw new Error("Run has no prompt step");
+        currentStepId = step.id;
         let firstTurn = true;
-        const outcome = await runManagerLoop(
-          renderTemplate(managerStep.prompt, ctx),
-          run.manager.context.brief,
-          deps.inbox ?? new ManagerInbox(),
-          {
-            emit: (body) => emit(body as EventBody, managerStep.id),
-            // A failed turn (agent error, not a cancel) fails the run: the server keeps its items unconsumed.
-            turn: async (text) => {
-              // Only the first turn is the step's input: later ones carry new inbox items, which the task's chat shows.
-              if (firstTurn) emitInput(managerStep.id, { prompt: text });
-              firstTurn = false;
-              const o = await agentTurn(text, managerStep.id, managerStep.id, signal);
-              if (o.status === "failed") throw new Error(o.error ?? "Manager turn failed");
-              return { text: o.output ?? "", cancelled: o.status === "cancelled" };
-            },
-            signal,
+        const host: InboxLoopHost = {
+          emit: (body) => emit(body as EventBody, step.id),
+          // A failed turn (agent error, not a cancel) fails the run: the server keeps its items unconsumed.
+          turn: async (text, stop) => {
+            let sent = false;
+            let output = "";
+            const watch = {
+              sent: () => {
+                sent = true;
+                // Only the first turn is the step's input: later ones carry new inbox items, which the chat shows.
+                if (firstTurn) emitInput(step.id, { prompt: text });
+                firstTurn = false;
+              },
+              output: (soFar: string) => {
+                output = soFar;
+              },
+            };
+            let o: StepOutcome;
+            try {
+              o = await agentTurn(text, step.id, step.id, AbortSignal.any([signal, stop]), undefined, watch);
+            } catch (err) {
+              // Stopped before the prompt went out, or by closing an agent that ignored it (`harnessClosed`).
+              if (!stop.aborted || signal.aborted) throw err;
+              if (!sent) return { text: "", cancelled: false, unsent: true };
+              o = { status: "cancelled", output };
+            }
+            if (stop.aborted && !signal.aborted) return { text: o.output ?? "", cancelled: false, ended: harnessClosed };
+            if (o.status === "failed") throw new Error(o.error ?? "Agent turn failed");
+            return { text: o.output ?? "", cancelled: o.status === "cancelled" };
           },
-          deps.managerIdleMs ?? MANAGER_IDLE_MS,
-        );
+          signal,
+        };
+        const loop = { systemPrompt: renderTemplate(step.prompt, ctx), idleMs: deps.inboxIdleMs ?? INBOX_IDLE_MS };
+        // JobManager feeds the same inbox: items delivered before the loop starts are buffered and drained into the
+        // first turn. Direct `runJob` calls start with an empty one.
+        const outcome = run.assistant
+          ? await runInboxLoop(
+              { ...loop, brief: run.assistant.brief, inbox: deps.assistantInbox ?? new RunInbox<AssistantInboxItem>(), render: renderAssistantInbox, waitForFirst: true },
+              host,
+            )
+          : await runInboxLoop({ ...loop, brief: run.manager!.context.brief, inbox: deps.inbox ?? new RunInbox<TaskMessage>(), render: renderInbox }, host);
         if (outcome.status === "failed") throw new Error(outcome.error);
         status = outcome.status;
       } else {
         await runStepLoop();
       }
     } catch (err) {
+      if (err instanceof SandboxLeftError) sandboxGone = false;
       status = signal.aborted ? "cancelled" : "failed";
       error = signal.aborted ? undefined : errorText(err);
     }
@@ -1766,12 +1844,22 @@ export async function runJob(
     models.apply = null;
     pending.cancelAll();
     await (harness as AcpHarness | null)?.close().catch(() => {});
-    await sandbox?.destroy().catch((err) => console.error(`[job ${runId}] sandbox destroy: ${errorText(err)}`));
+    if (sandbox) {
+      sandboxGone = await sandbox.destroy().catch((err) => {
+        console.error(`[job ${runId}] sandbox destroy: ${errorText(err)}`);
+        return false;
+      });
+    }
     if (mcpRegistered) deps.mcp.unregisterRun(runId);
     if (def.workspace.kind === "github_checkout") {
       await rm(checkoutDir(deps.config, runId), { recursive: true, force: true }).catch((err) =>
         console.error(`[job ${runId}] checkout cleanup: ${errorText(err)}`),
       );
+    }
+    // The whole run dir, not only the workspace in it: it holds the chat's session files, and nothing retries the run.
+    if (run.assistant) {
+      if (sandboxGone) await removeEmptyWorkspace(deps.config, runId);
+      else console.error(`[job ${runId}] the sandbox may still be alive; its workspace stays until a later runner start`);
     }
     // Other run repos stay for a retry; a manager is never retried, and its task starts a new one after every idle exit.
     if (run.manager && def.workspace.kind === "github_repo") {
@@ -1779,6 +1867,48 @@ export async function runJob(
         console.error(`[job ${runId}] manager run repo cleanup: ${errorText(err)}`),
       );
     }
+  }
+}
+
+/** Runs with slots of their own: managers and assistants live as long as their chat, and must never block jobs. */
+type JobKind = "job" | "manager" | "assistant";
+const jobKind = (run: AssignedRun): JobKind => (run.assistant ? "assistant" : run.manager ? "manager" : "job");
+
+/**
+ * Inboxes of the live runs that have one, by runId, alive from `open` (assign) until `close` (the job leaves the map).
+ * Items delivered before the assignment (assignment/replay race) are kept in `early` and drained into it.
+ */
+class Inboxes<T extends { seq: number }> {
+  private readonly live = new Map<string, RunInbox<T>>();
+  private readonly early = new Map<string, T[]>();
+
+  open(runId: string): RunInbox<T> {
+    const inbox = new RunInbox<T>();
+    inbox.push(this.early.get(runId) ?? []);
+    this.early.delete(runId);
+    this.live.set(runId, inbox);
+    return inbox;
+  }
+
+  get(runId: string): RunInbox<T> | undefined {
+    return this.live.get(runId);
+  }
+
+  close(runId: string, inbox: RunInbox<T> | undefined): void {
+    if (this.live.get(runId) === inbox) this.live.delete(runId);
+  }
+
+  deliver(runId: string, items: T[]): void {
+    const live = this.live.get(runId);
+    if (live) live.push(items);
+    else this.early.set(runId, [...(this.early.get(runId) ?? []), ...items]);
+  }
+
+  dropEarly(runId: string): void {
+    this.early.delete(runId);
+  }
+  retainEarly(keep: (runId: string) => boolean): void {
+    for (const runId of this.early.keys()) if (!keep(runId)) this.early.delete(runId);
   }
 }
 
@@ -1795,18 +1925,16 @@ export class JobManager {
       models: JobModels;
       superseded: boolean;
       done: Promise<void>;
-      manager: boolean;
+      kind: JobKind;
       /** `job.finished`/`job.rejected` was sent: only sandbox cleanup is left, so the job no longer takes a slot. */
       reported: boolean;
     }
   >();
-  /** Manager runs' inboxes by runId, alive from `assign` until the job leaves the map. */
-  private readonly inboxes = new Map<string, ManagerInbox>();
-  /** Items delivered before `assign` (assignment/replay race), drained into the job's inbox on assign. */
-  private readonly preInbox = new Map<string, TaskMessage[]>();
+  private readonly managerInboxes = new Inboxes<TaskMessage>();
+  private readonly assistantInboxes = new Inboxes<AssistantInboxItem>();
   /**
-   * Runs `assign` refused for lack of a slot. The server sends a manager's inbox right behind its `job.assign`, so
-   * those items would otherwise sit in `preInbox` for good; they are dropped instead (the server re-queues the run
+   * Runs `assign` refused for lack of a slot. The server sends an inbox right behind its `job.assign`, so
+   * those items would otherwise be kept as early ones for good; they are dropped instead (the server re-queues the run
    * and sends the inbox again behind its next `job.assign`). Cleared on every `welcome` (`reconcileHeld`).
    */
   private readonly refused = new Set<string>();
@@ -1822,14 +1950,16 @@ export class JobManager {
   assign(run: AssignedRun): void {
     const previous = this.jobs.get(run.runId);
     this.refused.delete(run.runId);
-    // Manager runs count against `maxManagers`, everything else against `maxConcurrentJobs`: a manager
-    // waits on its child runs for its whole life and would deadlock on a shared one-slot cap. Jobs that already
+    // Each kind counts against its own cap: a manager waits on its child runs for its whole life and would deadlock on
+    // a shared one-slot cap, and no job or task may keep a user from the assistant. Jobs that already
     // reported their end only clean up: the server counts the slot free (and may respawn a manager into it) as
     // soon as it sees the terminal status, so they must not count here either.
-    const used = [...this.jobs.values()].filter((j) => !j.reported && j.manager === !!run.manager).length;
-    const cap = run.manager ? this.deps.config.maxManagers : this.deps.config.maxConcurrentJobs;
+    const kind = jobKind(run);
+    const used = [...this.jobs.values()].filter((j) => !j.reported && j.kind === kind).length;
+    const { maxConcurrentJobs, maxManagers, maxAssistants } = this.deps.config;
+    const cap = { job: maxConcurrentJobs, manager: maxManagers, assistant: maxAssistants }[kind];
     if (!previous && used >= cap) {
-      this.preInbox.delete(run.runId);
+      this.dropEarlyItems(run.runId);
       this.refused.add(run.runId);
       // Retryable: the server may count a slot free that a job it already ended still holds while winding down.
       this.deps.send({ t: "job.rejected", runId: run.runId, reason: "Runner at capacity", retryable: true });
@@ -1842,20 +1972,14 @@ export class JobManager {
     const abort = new AbortController();
     const pending = new PendingRequests();
     const models = new JobModels(run.definition.harness);
-    // Manager runs: items delivered before the loop starts buffer here, then drain in the first turn.
-    const inbox = run.manager ? new ManagerInbox() : undefined;
-    if (inbox) {
-      this.inboxes.set(run.runId, inbox);
-      const early = this.preInbox.get(run.runId);
-      if (early) {
-        inbox.push(early);
-        this.preInbox.delete(run.runId);
-      }
-    }
-    const job = { abort, pending, models, superseded: false, done: Promise.resolve(), manager: !!run.manager, reported: false };
+    // Items delivered before the loop starts buffer here, then drain in the first turn.
+    const inbox = kind === "manager" ? this.managerInboxes.open(run.runId) : undefined;
+    const assistantInbox = kind === "assistant" ? this.assistantInboxes.open(run.runId) : undefined;
+    const job = { abort, pending, models, superseded: false, done: Promise.resolve(), kind, reported: false };
     const deps: JobDeps = {
       ...this.deps,
       ...(inbox ? { inbox } : {}),
+      ...(assistantInbox ? { assistantInbox } : {}),
       emit: (draft) => {
         if (!job.superseded) this.deps.emit(draft);
       },
@@ -1865,8 +1989,8 @@ export class JobManager {
         if (msg.t === "job.finished" || msg.t === "job.rejected") job.reported = true;
         if (!job.superseded) this.deps.send(msg);
       },
-      rpc: <T>(method: RunnerRpcMethod, params: unknown) =>
-        job.superseded ? Promise.reject<T>(new Error("Superseded by a retry")) : this.deps.rpc<T>(method, params),
+      rpc: <T>(method: RunnerRpcMethod, params: unknown, timeoutMs?: number) =>
+        job.superseded ? Promise.reject<T>(new Error("Superseded by a retry")) : this.deps.rpc<T>(method, params, timeoutMs),
     };
     const start = async () => {
       await previous?.done;
@@ -1886,13 +2010,19 @@ export class JobManager {
       .catch((err) => console.error(`[job ${run.runId}] crashed: ${errorText(err)}`))
       .finally(() => {
         if (this.jobs.get(run.runId) === job) this.jobs.delete(run.runId);
-        if (this.inboxes.get(run.runId) === inbox) this.inboxes.delete(run.runId);
+        this.managerInboxes.close(run.runId, inbox);
+        this.assistantInboxes.close(run.runId, assistantInbox);
       });
     this.jobs.set(run.runId, job);
   }
 
+  private dropEarlyItems(runId: string): void {
+    this.managerInboxes.dropEarly(runId);
+    this.assistantInboxes.dropEarly(runId);
+  }
+
   cancel(runId: string): void {
-    this.preInbox.delete(runId);
+    this.dropEarlyItems(runId);
     const job = this.jobs.get(runId);
     if (job) {
       job.abort.abort();
@@ -1924,7 +2054,8 @@ export class JobManager {
     }
     // Items buffered for runs that never became a job here are stale: the server sends the inbox again behind
     // every `job.assign`, and the runs above are ended.
-    for (const runId of this.preInbox.keys()) if (!this.jobs.has(runId)) this.preInbox.delete(runId);
+    this.managerInboxes.retainEarly((runId) => this.jobs.has(runId));
+    this.assistantInboxes.retainEarly((runId) => this.jobs.has(runId));
     this.refused.clear();
     for (const [runId, job] of this.jobs) {
       if (held.has(runId) || job.reported) continue;
@@ -1941,15 +2072,17 @@ export class JobManager {
    * that are not manager runs are dropped (a retry replays the unacked inbox from the server anyway).
    */
   deliverInbox(runId: string, items: TaskMessage[]): void {
-    if (this.refused.has(runId)) return;
-    const live = this.inboxes.get(runId);
-    if (live) {
-      live.push(items);
-      return;
-    }
-    const buffered = this.preInbox.get(runId) ?? [];
-    buffered.push(...items);
-    this.preInbox.set(runId, buffered);
+    if (!this.refused.has(runId)) this.managerInboxes.deliver(runId, items);
+  }
+
+  /** `assistant.inbox`: the same for assistant run `runId`. */
+  deliverAssistantInbox(runId: string, items: AssistantInboxItem[]): void {
+    if (!this.refused.has(runId)) this.assistantInboxes.deliver(runId, items);
+  }
+
+  /** `assistant.stop`: ends the current reply; what the user wrote up to `upToSeq` is only context now, outcomes of actions stay. */
+  stopReply(runId: string, stop: InboxStop): void {
+    this.assistantInboxes.get(runId)?.stop(stop, (item) => item.kind === "user");
   }
 
   /**

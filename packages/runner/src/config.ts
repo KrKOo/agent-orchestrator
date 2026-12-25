@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
@@ -43,6 +44,9 @@ export type SandboxConfig = { resources: SandboxResources } & (
   | { provider: "kubernetes"; kubernetes: KubernetesSandboxConfig }
 );
 
+/** Stable suffix for names of what belongs to one runner: file-name and DNS safe whatever the id, of fixed length. */
+export const runnerTag = (runnerId: string): string => createHash("sha256").update(runnerId).digest("hex").slice(0, 8);
+
 export interface RunnerConfig {
   serverUrl: string;
   token: string;
@@ -54,6 +58,8 @@ export interface RunnerConfig {
    * child runs for its whole life and would deadlock on a one-slot runner if it shared the cap.
    */
   maxManagers: number;
+  /** Assistant runs (the users' chats) at once; separate from both, so that no job or task blocks a chat. */
+  maxAssistants: number;
   /** Absolute, realpath'd at load; missing roots and roots inside a runner-owned dir (`RUNNER_OWNED_DIRS`) are dropped with a warning. */
   allowedRoots: string[];
   acceptUntrusted: boolean;
@@ -108,6 +114,7 @@ const RawConfig = z.object({
   labels: z.array(z.string()).default([]),
   maxConcurrentJobs: z.number().int().min(1).default(2),
   maxManagers: z.number().int().min(0).default(1),
+  maxAssistants: z.number().int().min(0).default(2),
   allowedRoots: z.array(z.string()).default([]),
   acceptUntrusted: z.boolean().default(false),
   dataDir: z.string().default("~/.agent-orchestrator/runner"),
@@ -348,6 +355,7 @@ export async function loadConfig(
     labels: raw.labels,
     maxConcurrentJobs: raw.maxConcurrentJobs,
     maxManagers: raw.maxManagers,
+    maxAssistants: raw.maxAssistants,
     allowedRoots,
     acceptUntrusted: raw.acceptUntrusted,
     dataDir,

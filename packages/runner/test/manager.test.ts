@@ -16,7 +16,7 @@ import type { RunnerConfig } from "../src/config";
 import type { Gateway } from "../src/gateway";
 import { JobManager, runJob, type JobDeps } from "../src/job";
 import { Library } from "../src/library";
-import { ManagerInbox, renderInbox } from "../src/manager-loop";
+import { RunInbox, renderInbox } from "../src/inbox-loop";
 import { startMcpServer, type McpOutputServer } from "../src/mcp-output";
 import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import type { CreateSandbox, Sandbox, SandboxProvider } from "../src/sandbox/types";
@@ -39,7 +39,7 @@ function sh(cwd: string, ...argv: string[]): string {
 class FakeSandboxProvider implements SandboxProvider {
   readonly id = "docker" as const;
   readonly sandboxHost = "host.docker.internal";
-  reap = async () => {};
+  reap = async () => true;
   specs: CreateSandbox[] = [];
   argvs: string[][] = [];
   destroyed = 0;
@@ -77,6 +77,7 @@ class FakeSandboxProvider implements SandboxProvider {
       destroy: async () => {
         await this.destroyGate;
         this.destroyed++;
+        return true;
       },
     };
   }
@@ -148,7 +149,7 @@ function managerDeps(sandboxes: SandboxProvider) {
     seedOutbox: () => {},
     send: (sentMsg) => sent.push(sentMsg),
     rpc: () => Promise.reject(new Error("no rpc in tests")),
-    managerIdleMs: 200,
+    inboxIdleMs: 200,
   };
   return { deps, events, sent };
 }
@@ -169,6 +170,7 @@ beforeAll(() => {
     labels: [],
     maxConcurrentJobs: 1,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [root],
     acceptUntrusted: false,
     dataDir: join(root, "data"),
@@ -209,9 +211,9 @@ describe("renderInbox", () => {
   });
 });
 
-describe("ManagerInbox", () => {
+describe("RunInbox", () => {
   test("drain empties in seq order; push dedupes by the highest seq seen", () => {
-    const inbox = new ManagerInbox();
+    const inbox = new RunInbox<TaskMessage>();
     inbox.push([msg(3, "c"), msg(1, "a")]);
     expect(inbox.drain().map((m) => m.seq)).toEqual([1, 3]);
     expect(inbox.drain()).toEqual([]);
@@ -221,7 +223,7 @@ describe("ManagerInbox", () => {
   });
 
   test("a seq repeated within one push is queued once", () => {
-    const inbox = new ManagerInbox();
+    const inbox = new RunInbox<TaskMessage>();
     inbox.push([msg(2, "a"), msg(3, "b"), msg(2, "a again")]);
     expect(inbox.drain().map((m) => [m.seq, m.text])).toEqual([
       [2, "a"],
@@ -230,7 +232,7 @@ describe("ManagerInbox", () => {
   });
 
   test("wait resolves on items, timeout, or abort", async () => {
-    const inbox = new ManagerInbox();
+    const inbox = new RunInbox<TaskMessage>();
     const timedOut = Promise.withResolvers<void>();
     // The idle wait resolves on its own after the (short) test timeout — the idle exit path.
     await inbox.wait(new AbortController().signal, 20);
@@ -257,7 +259,7 @@ describe("manager loop", () => {
     ] as const) {
       const sandboxes = new FakeSandboxProvider();
       const { deps } = managerDeps(sandboxes);
-      deps.inbox = new ManagerInbox();
+      deps.inbox = new RunInbox<TaskMessage>();
       const definition = FlowDefinition.parse({ ...managerDefinition("Manage."), sandbox });
       await runJob(assignedManager("Manage.", context, { definition }), deps, new AbortController().signal);
       expect(sandboxes.specs).toMatchObject([expected]);
@@ -267,7 +269,7 @@ describe("manager loop", () => {
   test("first prompt carries the step prompt and brief; queued items land in the same turn", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events, sent } = managerDeps(sandboxes);
-    const inbox = new ManagerInbox();
+    const inbox = new RunInbox<TaskMessage>();
     inbox.push([msg(1, "Do the thing."), msg(2, "Second line.")]);
     deps.inbox = inbox;
     // `echo` makes the fake agent stream the whole prompt back.
@@ -292,7 +294,7 @@ describe("manager loop", () => {
   test("items delivered while a turn runs drain into one next turn; duplicate seq ignored", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events, sent } = managerDeps(sandboxes);
-    const inbox = new ManagerInbox();
+    const inbox = new RunInbox<TaskMessage>();
     inbox.push([msg(1, "first item")]);
     deps.inbox = inbox;
     const run = assignedManager("Manage. Then handle the next items.", { taskId: "task1", title: "T", brief: "B" });

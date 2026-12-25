@@ -1,4 +1,4 @@
-import type { FlowDefinition, ManagerContext, RunnerCapabilities } from "@orch/protocol";
+import type { AssistantContext, ManagerContext, RunDefinition, RunnerCapabilities } from "@orch/protocol";
 import { and, asc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import { posix } from "node:path";
 import { runNamePrompt } from "./createRun";
@@ -29,14 +29,16 @@ export interface RunnerState {
   running: number;
   /** Manager runs (`runs.role = "manager"`) of the non-terminal runs above. */
   managers: number;
+  /** Assistant runs (`runs.role = "assistant"`) of the non-terminal runs above. */
+  assistants: number;
 }
 
 export interface SchedulableRun {
   trust: "owner" | "untrusted";
   createdBy: string | null;
-  definition: FlowDefinition;
-  /** `runs.role`; a manager run is capped by `maxManagers` instead of `maxConcurrentJobs` (see `isEligible`). */
-  role: "manager" | "worker" | null;
+  definition: RunDefinition;
+  /** `runs.role`; manager and assistant runs have caps of their own instead of `maxConcurrentJobs` (see `isEligible`). */
+  role: "manager" | "worker" | "assistant" | null;
 }
 
 export function isOnline(r: Pick<RunnerState, "connected" | "lastSeenAt">, now: number): boolean {
@@ -55,11 +57,14 @@ export function isEligible(run: SchedulableRun, r: RunnerState, now: number): bo
   if (!caps || !isOnline(r, now) || !r.replayed) return false;
   // A manager waits on its child runs for its whole life: it does not take a `maxConcurrentJobs` slot
   // (a one-slot runner would deadlock it against its own children) but counts against `maxManagers`
-  // instead. `running` counts every held run (the runners API reports it), so the worker check strips
-  // the manager runs back out. A missing stored `maxManagers` parses as the default 1.
+  // instead. An assistant is a user's chat, which no job or task may block: `maxAssistants`. `running` counts every
+  // held run, so the worker check strips both back out. A missing stored `maxManagers` means the default 1, a missing
+  // `maxAssistants` none: these capabilities are from a runner whose wire protocol does not know assistant runs.
   if (run.role === "manager") {
     if (r.managers >= (caps.maxManagers ?? 1)) return false;
-  } else if (r.running - r.managers >= caps.maxConcurrentJobs) {
+  } else if (run.role === "assistant") {
+    if (r.assistants >= (caps.maxAssistants ?? 0)) return false;
+  } else if (r.running - r.managers - r.assistants >= caps.maxConcurrentJobs) {
     return false;
   }
   if (!run.definition.runnerLabels.every((l) => r.labels.includes(l))) return false;
@@ -89,6 +94,9 @@ export class Scheduler {
    * ordered link), so the first turn has the items instead of waiting for the server to see `running`.
    */
   managerAssigned: ((runId: string) => void) | null = null;
+  /** The same two for assistant run `runId`; null when its conversation is gone or ended. */
+  assistantContext: ((runId: string) => AssistantContext | null) | null = null;
+  assistantAssigned: ((runId: string) => void) | null = null;
 
   constructor(
     private readonly runService: RunService,
@@ -118,15 +126,18 @@ export class Scheduler {
         .all()
         .map((c) => [c.runnerId!, c.n]),
     );
-    const managers = new Map(
-      db
-        .select({ runnerId: runs.runnerId, n: sql<number>`count(*)` })
-        .from(runs)
-        .where(and(isNotNull(runs.runnerId), eq(runs.role, "manager"), inArray(runs.status, [...ACTIVE_STATUSES])))
-        .groupBy(runs.runnerId)
-        .all()
-        .map((c) => [c.runnerId!, c.n]),
-    );
+    const countRole = (role: "manager" | "assistant") =>
+      new Map(
+        db
+          .select({ runnerId: runs.runnerId, n: sql<number>`count(*)` })
+          .from(runs)
+          .where(and(isNotNull(runs.runnerId), eq(runs.role, role), inArray(runs.status, [...ACTIVE_STATUSES])))
+          .groupBy(runs.runnerId)
+          .all()
+          .map((c) => [c.runnerId!, c.n]),
+      );
+    const managers = countRole("manager");
+    const assistants = countRole("assistant");
     return db
       .select()
       .from(runners)
@@ -142,6 +153,7 @@ export class Scheduler {
         replayed: hub.isReplayed(r.id),
         running: counts.get(r.id) ?? 0,
         managers: managers.get(r.id) ?? 0,
+        assistants: assistants.get(r.id) ?? 0,
       }));
   }
 
@@ -184,6 +196,7 @@ export class Scheduler {
         r.running = Math.max(0, r.running - 1);
         // `running` counts every held run; a lost manager also frees its manager slot within this kick.
         if (run.role === "manager") r.managers = Math.max(0, r.managers - 1);
+        if (run.role === "assistant") r.assistants = Math.max(0, r.assistants - 1);
       }
     }
     // A retry pinned to the runner holding its worktree cannot run elsewhere; retrying from step 1 unpins it.
@@ -220,6 +233,12 @@ export class Scheduler {
         // The task vanished (or no task service is wired): a manager without its task cannot run.
         console.warn(`[scheduler] manager run ${run.id}: task ${String(run.taskId)} not found`);
         this.runService.terminate(run.id, "failed", "task not found");
+        continue;
+      }
+      const assistant = run.role === "assistant" ? (this.assistantContext?.(run.id) ?? null) : null;
+      if (run.role === "assistant" && assistant === null) {
+        console.warn(`[scheduler] assistant run ${run.id}: conversation ${String(run.conversationId)} not open`);
+        this.runService.terminate(run.id, "failed", "conversation not found");
         continue;
       }
       const target = states
@@ -268,6 +287,7 @@ export class Scheduler {
           ...(prior !== undefined ? { resume: { fromStepIdx: run.resumeFrom!, prior } } : {}),
           ...(prior !== undefined ? { seqFrom: this.runService.maxSeq(run.id) + 1 } : {}),
           ...(run.role === "manager" && run.taskId !== null && context !== null ? { manager: { taskId: run.taskId, context } } : {}),
+          ...(assistant !== null ? { assistant } : {}),
           ...(run.role === "worker" && run.overrides !== null ? { overrides: run.overrides } : {}),
           ...(run.pushedHead !== null ? { pushedHead: run.pushedHead } : {}),
           // Agent naming happens on the runner (it owns the model gateway) before step 1; retried
@@ -281,13 +301,15 @@ export class Scheduler {
         target.connected = false;
         continue;
       }
-      // `running` counts every held run (as `runnerStates` does); a manager also takes a `managers` slot,
+      // `running` counts every held run (as `runnerStates` does); a manager or assistant also takes a slot of its own,
       // which `isEligible` subtracts back out of the worker check.
       target.running++;
       if (run.role === "manager") target.managers++;
+      if (run.role === "assistant") target.assistants++;
       if (repo !== undefined) perRepo.set(repo, (perRepo.get(repo) ?? 0) + 1);
       console.log(`[scheduler] run ${run.id} assigned to runner ${target.id}`);
       if (run.role === "manager") this.managerAssigned?.(run.id);
+      if (run.role === "assistant") this.assistantAssigned?.(run.id);
     }
   }
 }

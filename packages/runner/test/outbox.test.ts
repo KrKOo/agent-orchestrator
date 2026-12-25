@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunEvent, RunEventDraft, RunnerMessage } from "@orch/protocol";
-import { MAX_BATCH, MAX_BATCH_BYTES, MAX_EVENT_BYTES, Outbox, TRUNCATED_MARK } from "../src/outbox";
+import { type RunEvent, type RunEventDraft, type RunnerMessage, TRUNCATED_MARK } from "@orch/protocol";
+import { MAX_BATCH, MAX_BATCH_BYTES, MAX_EVENT_BYTES, Outbox } from "../src/outbox";
 
 type JobEvents = Extract<RunnerMessage, { t: "job.events" }>;
 

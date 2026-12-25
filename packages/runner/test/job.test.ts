@@ -17,6 +17,7 @@ import {
   STEP_INPUT_MAX_CHARS,
   UNTRUSTED_PREAMBLE,
   TERMINAL_STATUSES,
+  TRUNCATED_MARK,
   type SessionUpdate,
   wrapUntrustedText,
 } from "@orch/protocol";
@@ -27,7 +28,6 @@ import { snapshotStore, snapshotTree } from "../src/git";
 import { JobManager, JobModels, PendingRequests, plainText, runJob, type JobDeps } from "../src/job";
 import { Library } from "../src/library";
 import { type McpOutputServer, startMcpServer } from "../src/mcp-output";
-import { TRUNCATED_MARK } from "../src/outbox";
 import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import type { CreateSandbox, Sandbox, SandboxFile, SandboxProvider } from "../src/sandbox/types";
 import { sinkToWritable } from "../src/sandbox/types";
@@ -56,7 +56,7 @@ class FakeSandboxProvider implements SandboxProvider {
   readonly id = "docker" as const;
   /** The provider's sandbox-side runner address; the models.yml gateway URL is built from it. */
   sandboxHost = "host.docker.internal";
-  reap = async () => {};
+  reap = async () => true;
   specs: CreateSandbox[] = [];
   /** Every argv passed to `exec`, in order (asserts e.g. the naming call's `--no-session`). */
   argvs: string[][] = [];
@@ -132,6 +132,7 @@ class FakeSandboxProvider implements SandboxProvider {
       },
       destroy: async () => {
         this.destroyed++;
+        return true;
       },
     };
   }
@@ -198,6 +199,7 @@ beforeAll(() => {
     labels: [],
     maxConcurrentJobs: 2,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [root],
     acceptUntrusted: false,
     dataDir: join(root, "data"),

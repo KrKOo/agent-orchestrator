@@ -63,6 +63,7 @@ import {
 import type { OpenRequest } from "./manager";
 import { type OpError, opErrorMessage } from "./ops";
 import { approveRun, cancelRun, respondIntervention, respondPermission, retryRun } from "./run-ops";
+import { publicRun } from "./run-queries";
 import { isTerminal } from "./runs";
 import { openQuestion, TaskError } from "./tasks";
 
@@ -971,7 +972,7 @@ export class MatrixService {
     if (matches.length > 1) return { error: line(`"${safe(runArg)}" matches ${matches.length} runs of `, taskName(task), ". Give more of the id.") };
     const run = matches[0] ? this.deps.runs.get(matches[0].id) : undefined;
     if (!run) {
-      if (needle.length === 26 && this.deps.runs.get(needle)) return { error: line("Run ", code(needle), " does not belong to ", taskName(task), ".") };
+      if (needle.length === 26 && publicRun(this.deps, needle)) return { error: line("Run ", code(needle), " does not belong to ", taskName(task), ".") };
       return { error: line("No run of ", taskName(task), ` matches "${safe(runArg)}". `, this.taskCommand(roomId, "!runs", task), " lists the runs.") };
     }
     return { task, run, ref: this.runPrefix(roomId, task) + shortRunId(run.id) };

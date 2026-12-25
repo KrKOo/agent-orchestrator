@@ -156,6 +156,7 @@ A null in sandbox.resources (say, a key whose lines are commented out) keeps the
 {{- $_ := set $cfg "labels" ($r.labels | default list) -}}
 {{- $_ := set $cfg "maxConcurrentJobs" $r.maxConcurrentJobs -}}
 {{- $_ := set $cfg "maxManagers" $r.maxManagers -}}
+{{- $_ := set $cfg "maxAssistants" $r.maxAssistants -}}
 {{- $_ := set $cfg "acceptUntrusted" $r.acceptUntrusted -}}
 {{- $_ := set $cfg "dataDir" "/data" -}}
 {{- $_ := set $cfg "hostBind" "0.0.0.0" -}}

@@ -1,10 +1,11 @@
 import { CreateTaskBody, PostTaskMessageBody, type TaskMessage, type TaskRow, UpdateTaskBody } from "@orch/protocol";
 import { z } from "zod";
 import { taskHandoff } from "../handoff";
-import { openQuestion } from "../tasks";
+import { openQuestion, type SettingsEffects, TaskError } from "../tasks";
 import { RESULT_MAX } from "./bounded";
 import { patchDocument, show, SOURCES, taskDocument } from "./documents";
 import { runSummary } from "./run-tools";
+import { changes, describe, plainValue, target } from "./summary";
 import { AFTER_TEXT, defineTool, page, ROW_ROOM, rowsAfter, UserToolError } from "./tool";
 
 const TaskId = z.string().min(1).describe("Task id");
@@ -20,12 +21,23 @@ const PATCH_FRAME = 1_000;
 const showTask = (task: TaskRow, room = ROW_ROOM) => show(task, SOURCES.task(task.id), room);
 const showMessage = (m: TaskMessage, room = ROW_ROOM) => show(m, SOURCES.taskMessage(m.taskId, m.seq), room);
 
+/** Lines for what new settings start; `reopens`: the call also sets the status `active`, whose own line has the manager. */
+function settingsEffects({ copies, reactivates, manager }: SettingsEffects, reopens: boolean): string[] {
+  return [
+    ...copies.map((upstream) => `This starts copying ${plainValue(upstream)} to Gitea.`),
+    ...(reactivates ? ["This makes the task active again (status: needs_input → active)."] : []),
+    ...(manager === "now" && !reopens ? ["This starts the task's manager when messages wait for it."] : []),
+    ...(manager === "copied" ? ["The task's manager waits until its first repository is copied, and then starts when messages wait for it."] : []),
+  ];
+}
+
 export const TASK_TOOLS = [
   defineTool({
     name: "list_tasks",
     description: "List tasks, last updated first. When more is true, repeat the call with the same filter and the fields of next.",
     readOnly: true,
     webMethods: ["listTasks"],
+    assistant: "auto",
     args: z.object({
       archived: z.boolean().default(false).describe("Include archived tasks"),
       after: z.string().optional().describe(AFTER_TEXT),
@@ -41,6 +53,7 @@ export const TASK_TOOLS = [
       "Get one task: its state and settings, the manager's open question (answer it with post_task_message: choice and answerTo = its seq, or text), and the latest messages of its chat, oldest first. earlierMessages says whether the chat has older ones: list_task_messages has all, list_task_runs the runs.",
     readOnly: true,
     webMethods: ["getTask"],
+    assistant: "auto",
     args: z.object({ taskId: TaskId }),
     run: (ctx, { taskId }) => {
       const task = taskDocument(ctx, taskId);
@@ -60,7 +73,19 @@ export const TASK_TOOLS = [
     description: "Create a task: a chat with a manager agent that plans the work and starts runs for it. The manager starts on the first message.",
     webMethods: ["createTask"],
     complete: ["settings"],
+    assistant: "auto",
     args: CreateTaskBody,
+    confirmWhen: (_ctx, { settings }) => {
+      const reasons = [
+        ...(settings.autoMergeFinal ? ["its manager may merge into the default branch without asking (autoMergeFinal)"] : []),
+        ...(settings.allowNetworkModes.includes("open") ? ["its runs may have open network access (allowNetworkModes)"] : []),
+      ];
+      return reasons.length === 0 ? null : reasons.join("; ");
+    },
+    summary: ({ deps }, body) => {
+      deps.tasks.checkCreate(body);
+      return [`Create task ${plainValue(body.title)}`, `First message: ${plainValue(body.message)}`, ...describe(body.settings)];
+    },
     run: ({ deps, user }, body) => showTask(deps.tasks.create(body, user?.id ?? null)),
   }),
   defineTool({
@@ -71,7 +96,42 @@ export const TASK_TOOLS = [
     destructive: true,
     webMethods: ["updateTask"],
     complete: ["settings"],
+    assistant: "confirm",
     args: UpdateTaskBody.extend({ taskId: TaskId }),
+    summary: ({ deps }, { taskId, ...body }) => {
+      const { settings, title, status } = body;
+      const task = deps.tasks.get(taskId);
+      const started = deps.tasks.updateEffects(taskId, body);
+      if (!task || !started) throw new UserToolError("Task not found");
+      const effects = {
+        active: ["This retries failed repository copies, and starts the task's manager when messages wait for it."],
+        done: ["This stops the task's manager."],
+        archived: ["This stops the task's manager."],
+      };
+      return [
+        `Change task ${target(task.title, task.id)}`,
+        ...(title === undefined ? [] : [`title: ${plainValue(task.title)} → ${plainValue(title)}`]),
+        ...(status === undefined ? [] : [`status: ${task.status} → ${status}`]),
+        ...(settings === undefined ? [] : changes(task.settings, settings)),
+        ...(status === undefined ? [] : effects[status]),
+        ...settingsEffects(started, status === "active"),
+      ];
+    },
+    // Only what the call replaces and starts: a task's status and copies change by themselves, which matters to a card
+    // only when its lines change with them.
+    basis: ({ deps }, { taskId, ...body }) => {
+      const { settings, title, status } = body;
+      const task = deps.tasks.get(taskId);
+      if (!task) return null;
+      try {
+        const started = deps.tasks.updateEffects(taskId, body);
+        return [title === undefined ? null : task.title, status === undefined ? null : task.status, settings === undefined ? null : [task.settings, started]];
+      } catch (err) {
+        // Settings that were fine when the card was made, and are refused now (the server's Gitea changed).
+        if (err instanceof TaskError) return null;
+        throw err;
+      }
+    },
     run: ({ deps }, { taskId, ...body }) => {
       const task = deps.tasks.update(taskId, body);
       if (!task) throw new UserToolError("Task not found");
@@ -83,6 +143,7 @@ export const TASK_TOOLS = [
     description:
       "Send the manager of a task a message, or answer its open question by picking a choice. Reopens a finished task and restarts a manager that stopped.",
     webMethods: ["postTaskMessage"],
+    assistant: "auto",
     args: PostTaskMessageBody.safeExtend({ taskId: TaskId }),
     run: ({ deps }, { taskId, ...body }) => showMessage(deps.tasks.postMessage(taskId, body)),
   }),
@@ -92,6 +153,7 @@ export const TASK_TOOLS = [
       "Read the chat of a task in order: messages of the user and the manager, and events of its runs. When more is true, repeat the call with the fields of next.",
     readOnly: true,
     webMethods: ["getTaskMessages"],
+    assistant: "auto",
     args: z.object({
       taskId: TaskId,
       afterSeq: z.number().int().min(0).default(0).describe("Only messages after this seq; from next of the previous page"),
@@ -108,6 +170,7 @@ export const TASK_TOOLS = [
       "List the runs of a task, newest first, those of its manager (role manager) included. When more is true, repeat the call with the fields of next.",
     readOnly: true,
     webMethods: ["getTaskRuns"],
+    assistant: "auto",
     args: z.object({ taskId: TaskId, after: z.string().optional().describe(AFTER_TEXT) }),
     run: ({ deps }, { taskId, after }) => {
       if (!deps.tasks.get(taskId)) throw new UserToolError("Task not found");
@@ -121,6 +184,7 @@ export const TASK_TOOLS = [
       "Get what the user needs to open the upstream pull request for finished work on a copy: title, description, base commit, and names for the branch and the patch file. get_task_patch has the patch.",
     readOnly: true,
     webMethods: ["taskHandoff"],
+    assistant: "auto",
     args: z.object({ taskId: TaskId, upstream: Upstream }),
     run: ({ deps }, { taskId, upstream }) => {
       const handoff = taskHandoff(deps, taskId, upstream);
@@ -133,6 +197,7 @@ export const TASK_TOOLS = [
       "Get the patch of finished work on a copy, as text. Only for patches that are valid UTF-8 and at most 200,000 bytes; the task page has the others.",
     readOnly: true,
     webMethods: ["taskPatch"],
+    assistant: "auto",
     args: z.object({ taskId: TaskId, upstream: Upstream }),
     run: async (ctx, { taskId, upstream }) => {
       const { patch, patchFile, bytes } = await patchDocument(ctx, taskId, upstream);

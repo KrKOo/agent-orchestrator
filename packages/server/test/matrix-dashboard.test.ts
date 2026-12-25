@@ -360,6 +360,28 @@ describe("!dashboard", () => {
     expect(clock.pending).toBe(0);
   });
 
+  test("events and status changes of an assistant run do not touch the dashboard", async () => {
+    const { deps, clock, say, edits } = world();
+    const taskId = addTask(deps, { title: "T" });
+    await say("!dashboard");
+    await clock.advance(EDIT_INTERVAL_MS);
+    const chat = addRun(deps, { role: "assistant", conversationId: "c1", status: "assigned" });
+    const normal = addRun(deps, { taskId, role: "worker", status: "assigned" });
+    for (const [runId, updates] of [[chat, 0], [normal, 1]] as const) {
+      // A pending timer is a refresh that was asked for, also one that would find nothing new to show.
+      deps.hub.publishRunChange(runId);
+      expect(clock.pending).toBe(updates);
+      await clock.advance(EDIT_INTERVAL_MS);
+      expect(clock.pending).toBe(0);
+      ingest(deps, runId, ["run.status", { status: "running" }]);
+      expect(clock.pending).toBe(updates);
+      await clock.advance(EDIT_INTERVAL_MS);
+      expect(clock.pending).toBe(0);
+      if (runId === chat) expect(edits()).toHaveLength(0);
+    }
+    expect(edits().length).toBeGreaterThan(0);
+  });
+
   test("a host clock set back holds up no edit; the message shows the corrected time", async () => {
     const { deps, clock, say, edits, shown } = world();
     const id = addTask(deps, { title: "T" });

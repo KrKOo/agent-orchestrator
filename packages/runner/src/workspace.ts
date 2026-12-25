@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   type AssignedRun,
@@ -20,7 +20,7 @@ import {
   type RunOverrides,
 } from "@orch/protocol";
 import { z } from "zod";
-import { ownedDirOverlap, type RunnerConfig } from "./config";
+import { ownedDirOverlap, type RunnerConfig, runnerTag } from "./config";
 import { isWithinRoot } from "./fs-rpc";
 import { fetchBranches, fetchShas, git, gitOk, originRepo, type RemoteGitOptions, remoteBranchSha, remoteDefaultBranch } from "./git";
 import type { Mount } from "./sandbox/types";
@@ -168,10 +168,99 @@ export function checkoutDir(config: RunnerConfig, runId: string): string {
   return join(config.dataDir, "checkouts", runId);
 }
 
+/**
+ * Name of an assistant run's workspace in its run dir. No other run has one, so `sweepEmptyWorkspaces` goes by it. It
+ * names the runner: kubernetes runners can share a data PVC, and one that starts must not delete another's live chat.
+ */
+const emptyWorkspaceName = (config: Pick<RunnerConfig, "runnerId">) => `workspace-${runnerTag(config.runnerId)}`;
+
+/**
+ * An empty writable directory in the run dir, for assistant runs. Created by the runner, so it is on the data PVC and
+ * owned by the runner's uid before a kubernetes pod mounts it as a subPath. The rest of the run dir stays unmounted.
+ */
+async function prepareEmpty(run: AssignedRun, config: RunnerConfig): Promise<PreparedWorkspace> {
+  if (!run.assistant) throw new Error("Only assistant runs can have an empty workspace");
+  const dir = join(config.dataDir, "runs", run.runId, emptyWorkspaceName(config));
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+  return { hostPath: dir, mounts: [{ hostPath: dir, containerPath: dir, readonly: false }] };
+}
+
+/** Run dirs being deleted get this prefix first, so that the runner's sweep finds what an interrupted deletion left of them. */
+const removedPrefix = (config: Pick<RunnerConfig, "runnerId">) => `.removed-${runnerTag(config.runnerId)}-`;
+
+/** Time one deletion of an assistant's run dir may take; what is left then stays for the next start. */
+const REMOVE_LIMIT_MS = 60_000;
+
+/** Tests only: another `rm` and a shorter limit. */
+export interface RemoveOptions {
+  rm?: string;
+  limitMs?: number;
+}
+
+/**
+ * Deletes `dir`, a real directory, also when the agent left directories in it without write permission, which `rm` cannot
+ * empty (the runner is not root). Only for a tree no sandbox uses anymore: nothing may swap a directory for a symlink
+ * meanwhile. The agent decides on depth and names, so this uses the system's tools: Bun's recursive `rm` takes minutes on
+ * a deep tree, and its names are strings, which cannot name a file that is not UTF-8. Neither tool follows symlinks below
+ * `dir`.
+ */
+async function removeTree(dir: string, { rm = "rm", limitMs = REMOVE_LIMIT_MS }: RemoveOptions): Promise<void> {
+  const signal = AbortSignal.timeout(limitMs);
+  const run = async (argv: string[]): Promise<number> => {
+    const code = await Bun.spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "ignore", signal, killSignal: "SIGKILL" }).exited;
+    if (signal.aborted) throw new Error(`deleting ${dir} took longer than ${limitMs} ms; the rest stays until a later start`);
+    return code;
+  };
+  if ((await run([rm, "-rf", "--", dir])) === 0) return;
+  await run(["chmod", "-R", "u+rwX", "--", dir]);
+  const code = await run([rm, "-rf", "--", dir]);
+  if (code !== 0) throw new Error(`rm of ${dir} failed with exit code ${code}; the rest stays until a later start`);
+}
+
+/** Deletes the run dir of an assistant run, workspace included, once its sandbox is gone (`removeTree`); failures are logged. */
+export async function removeEmptyWorkspace(
+  config: Pick<RunnerConfig, "dataDir" | "runnerId">,
+  runId: string,
+  opts: RemoveOptions = {},
+): Promise<void> {
+  const dir = join(config.dataDir, "runs", runId);
+  const removed = join(config.dataDir, "runs", `${removedPrefix(config)}${runId}`);
+  try {
+    await removeTree(removed, opts);
+    if (!existsSync(dir)) return;
+    await rename(dir, removed);
+    await removeTree(removed, opts);
+  } catch (err) {
+    console.error(`[workspace] cleanup of assistant run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * At startup, once no sandbox is left: deletes what assistant runs of a previous process of this runner left behind.
+ * Resolves as soon as that is listed, which must be before the runner takes runs: a live chat's workspace looks the same.
+ * The deletion goes on until `done`, so that no tree an agent made keeps the runner offline; `done` never rejects.
+ */
+export async function sweepEmptyWorkspaces(
+  config: Pick<RunnerConfig, "dataDir" | "runnerId">,
+  opts: RemoveOptions = {},
+): Promise<{ done: Promise<void> }> {
+  const runs = join(config.dataDir, "runs");
+  const [removed, workspace] = [removedPrefix(config), emptyWorkspaceName(config)];
+  const left = (existsSync(runs) ? await readdir(runs) : []).flatMap((name) =>
+    name.startsWith(removed) ? [name.slice(removed.length)] : existsSync(join(runs, name, workspace)) ? [name] : [],
+  );
+  const removeAll = async () => {
+    for (const runId of left) await removeEmptyWorkspace(config, runId, opts);
+  };
+  return { done: removeAll() };
+}
+
 export async function prepareWorkspace(run: AssignedRun, config: RunnerConfig, wctx: WorkspaceContext): Promise<PreparedWorkspace> {
   const ws = run.definition.workspace;
   if (ws.kind === "github_checkout") return prepareCheckout(run, config, wctx);
   if (ws.kind === "github_repo") return prepareGitHubRepo(run, ws, config, wctx);
+  if (ws.kind === "empty") return prepareEmpty(run, config);
   return prepareLocalPath(run, ws, config, wctx);
 }
 

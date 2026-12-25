@@ -103,6 +103,9 @@ const base = {
   stepId: z.string().optional(),
 };
 
+/** Ends a text that was cut to fit an event or a report, so readers know it is not complete. */
+export const TRUNCATED_MARK = "\n… (truncated)";
+
 export const RunEvent = z.discriminatedUnion("type", [
   z.object({
     ...base,
@@ -241,9 +244,12 @@ export const RunEvent = z.discriminatedUnion("type", [
       blocks: z.array(SubagentBlock),
     }),
   }),
-  /** Manager runs: the agent's reply text of one finished turn; projected into the task chat (`role: "manager"`). */
+  /**
+   * Manager and assistant runs: the agent's reply text of one finished turn; projected into the task chat
+   * (`role: "manager"`) or the assistant's conversation. Stored events carry the name, so both roles keep it.
+   */
   z.object({ ...base, type: z.literal("manager.reply"), payload: z.object({ text: z.string() }) }),
-  /** Manager runs: inbox items up to task message `upToSeq` went into a turn; the server stops re-sending them. */
+  /** Manager and assistant runs: inbox items up to message `upToSeq` went into a turn; the server stops re-sending them. */
   z.object({ ...base, type: z.literal("manager.consumed"), payload: z.object({ upToSeq: z.number().int().min(0) }) }),
 ]);
 export type RunEvent = z.infer<typeof RunEvent>;

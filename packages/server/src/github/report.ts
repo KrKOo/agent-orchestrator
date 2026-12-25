@@ -1,4 +1,4 @@
-import type { Finding } from "@orch/protocol";
+import { type Finding, TRUNCATED_MARK } from "@orch/protocol";
 import { neutralizeMentions, safeSlice, sanitizeForMarkdown } from "./sanitize";
 
 export type CheckConclusion = "success" | "failure" | "neutral" | "cancelled";
@@ -23,7 +23,6 @@ export interface SummaryStep {
 /** Check run `output.summary` limit is 65 535 chars; the plan caps ours at 60 000. */
 export const MAX_SUMMARY_CHARS = 60_000;
 const MAX_ERROR_TITLE_CHARS = 200;
-const TRUNCATED_MARK = "\n… (truncated)";
 const SEP = "\n\n";
 
 const ANNOTATION_LEVEL: Record<Finding["severity"], CheckAnnotation["annotation_level"]> = {

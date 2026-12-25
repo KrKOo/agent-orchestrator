@@ -7,7 +7,8 @@ export type RunnerRpcMethod =
   | "github.createComment"
   | "gitea.token"
   | "gitea.createPullRequest"
-  | "manager.tool";
+  | "manager.tool"
+  | "assistant.tool";
 
 export interface ConnectionOptions {
   url: string;

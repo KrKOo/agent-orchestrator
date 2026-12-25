@@ -17,7 +17,8 @@ import { dispatchManagerTool, ManagerToolError } from "../src/manager-tools";
 import { ManagerService } from "../src/manager";
 import { addRun, connectRunner, FakeLink, flowDef, testDeps } from "./helpers";
 import { handleRunnerRpc, RunnerSession } from "../src/ws/runner";
-import { appendTaskMessage, INBOX_FRAME_BYTES, managerContext } from "../src/tasks";
+import { INBOX_FRAME_BYTES } from "../src/run-inbox";
+import { appendTaskMessage, managerContext } from "../src/tasks";
 
 const settings: TaskSettings = {
   repos: [{ host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
@@ -87,7 +88,7 @@ function ownFinalPr(deps: AppDeps, taskId: string, number: number): void {
 describe("ManagerService projections", () => {
   test("child intervention with handler=manager appends an event message and delivers manager.inbox", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     // The manager run starts queued; assign it to the runner by kicking the scheduler.
@@ -112,7 +113,7 @@ describe("ManagerService projections", () => {
 
   test("handler=user: no event message, only an awaiting_user FYI", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();
@@ -130,7 +131,7 @@ describe("ManagerService projections", () => {
 
   test("a new manager run gets its inbox right behind job.assign, before any `running`", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const { managerRunId } = await createTask(deps, client(deps));
     deps.scheduler.kick();
 
@@ -144,7 +145,7 @@ describe("ManagerService projections", () => {
 
   test("handing a run back to the manager re-delivers its open requests and publishes the run", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();
@@ -174,7 +175,7 @@ describe("ManagerService projections", () => {
 
   test("terminal child appends run_finished with the PR URL", async () => {
     const deps = testDeps();
-    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();
@@ -269,7 +270,7 @@ describe("ManagerService projections", () => {
 
   test("unacked inbox is re-sent to a reconnecting runner after `replayed`", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();
@@ -338,7 +339,7 @@ describe("ManagerService projections", () => {
 
   test("a replayed ack whose seq a server-made end took still moves the inbox cursor", async () => {
     const deps = testDeps();
-    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const { taskId, managerRunId } = await createTask(deps, client(deps));
     deps.scheduler.kick();
     deps.runs.ingest(managerRunId, [ev(managerRunId, 1, "run.status", { status: "running" })]);
@@ -356,7 +357,7 @@ describe("ManagerService projections", () => {
 
   test("a large inbox backlog goes out oldest first in frames within INBOX_FRAME_BYTES", async () => {
     const deps = testDeps();
-    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    const link = connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const { taskId, managerRunId } = await createTask(deps, client(deps));
     deps.scheduler.kick();
     const text = "x".repeat(TASK_MESSAGE_MAX);
@@ -433,7 +434,7 @@ describe("ManagerService projections", () => {
 
   test("reopening a task while its stopped manager is still cancelling starts a new manager once it ends", async () => {
     const deps = testDeps();
-    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });
+    connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 } });
     const call = client(deps);
     const { taskId, managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();
@@ -458,7 +459,7 @@ describe("ManagerService projections", () => {
 describe("manager.tool authorization", () => {
   test("caller not holding the run is forbidden", async () => {
     const deps = testDeps();
-    connectRunner(deps, "r1", { labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 });
+    connectRunner(deps, "r1", { labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1, maxAssistants: 0 });
     const call = client(deps);
     const { managerRunId } = await createTask(deps, call);
     deps.scheduler.kick();

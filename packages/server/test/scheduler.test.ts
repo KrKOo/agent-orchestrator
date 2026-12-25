@@ -17,6 +17,7 @@ function runner(over: Partial<RunnerState> = {}): RunnerState {
     replayed: true,
     running: 0,
     managers: 0,
+    assistants: 0,
     ...over,
   };
 }
@@ -515,5 +516,36 @@ describe("Scheduler.kick", () => {
 
     expect(link.of("job.assign").find((m) => m.run.runId === withOverrides)!.run.overrides).toEqual(overrides);
     expect(link.of("job.assign").find((m) => m.run.runId === plain)!.run.overrides).toBeUndefined();
+  });
+});
+
+describe("assistant slots", () => {
+  const run = { ...ownerRun, role: "assistant" as const };
+  const managerRun = { ...ownerRun, role: "manager" as const };
+
+  test("assistants, managers and jobs do not take each other's slots", () => {
+    const limits = caps({ maxConcurrentJobs: 1, maxManagers: 1, maxAssistants: 2 });
+    const full = (over: Partial<RunnerState>) => runner({ capabilities: limits, ...over });
+    // One job and one manager: only an assistant still fits.
+    const busy = full({ running: 2, managers: 1 });
+    expect([ownerRun, managerRun, run].map((r) => isEligible(r, busy, NOW))).toEqual([false, false, true]);
+    // Two assistants: everything else fits, a third assistant does not.
+    const chatting = full({ running: 2, assistants: 2 });
+    expect([ownerRun, managerRun, run].map((r) => isEligible(r, chatting, NOW))).toEqual([true, true, false]);
+  });
+
+  test("one kick assigns no more assistants than maxAssistants", () => {
+    const deps = testDeps();
+    connectRunner(deps, "r1", caps({ maxAssistants: 2 }));
+    deps.scheduler.assistantContext = () => ({ conversationId: "c", brief: "", tools: [] });
+    const ids = [1, 2, 3].map((n) => addRun(deps, { role: "assistant", conversationId: `c${n}`, createdAt: n }));
+    deps.scheduler.kick();
+    expect(ids.map((id) => deps.runs.get(id)!.status)).toEqual(["assigned", "assigned", "queued"]);
+  });
+
+  test("maxAssistants 0, or capabilities from before the setting, take none", () => {
+    expect(isEligible(run, runner({ capabilities: caps({ maxAssistants: 0 }) }), NOW)).toBe(false);
+    const { maxAssistants: _, ...old } = caps();
+    expect(isEligible(run, runner({ capabilities: old as RunnerState["capabilities"] }), NOW)).toBe(false);
   });
 });

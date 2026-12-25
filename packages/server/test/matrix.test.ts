@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { CreateTaskBody, type RunEvent } from "@orch/protocol";
 import { eq } from "drizzle-orm";
-import { PASSWORD_USER_ID } from "../src/auth/session";
+import { PASSWORD_USER_ID } from "../src/auth/users";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixService, sleep } from "../src/matrix";

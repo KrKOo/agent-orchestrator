@@ -34,6 +34,7 @@ function config(hostBind: string, broker: number, gateway: number): RunnerConfig
     labels: [],
     maxConcurrentJobs: 1,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [],
     acceptUntrusted: false,
     dataDir: root,

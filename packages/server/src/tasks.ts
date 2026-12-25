@@ -40,6 +40,7 @@ import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
 import { schema, type Db, type Tx } from "./db";
 import { copyRepoName, GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/workspace";
+import { INBOX_RUN_STATUSES, sendInbox } from "./run-inbox";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
@@ -58,9 +59,6 @@ export function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
   return q;
 }
 
-/** Statuses of a manager run that may still consume inbox items. */
-export const MANAGER_ACTIVE_STATUSES = ["queued", "assigned", "running", "awaiting_input"] as const;
-
 /** Task statuses in which its manager and copies go on. */
 export const OPEN_TASK_STATUSES = ["active", "needs_input"] as const;
 
@@ -68,12 +66,6 @@ export const OPEN_TASK_STATUSES = ["active", "needs_input"] as const;
 export const OUTPUT_MAX = 4_000;
 /** Chat history lines quoted in the manager brief. */
 export const BRIEF_HISTORY_MAX = 30;
-/**
- * Serialized size cap of the items in one `manager.inbox` frame: Bun's WebSocket rejects frames over 16 MiB, and a
- * backlog in one frame past that would never be delivered (nor acked, so it would only grow).
- */
-export const INBOX_FRAME_BYTES = 4 * 1024 * 1024;
-
 type TaskRecord = typeof tasks.$inferSelect;
 type MessageRecord = typeof taskMessages.$inferSelect;
 type RunRecord = typeof runs.$inferSelect;
@@ -118,6 +110,18 @@ export function repoCopy(task: Pick<TaskRecord, "copies">, repo: TaskRepo): Task
 function waitsForCopy(task: Pick<TaskRecord, "copies" | "settings">): boolean {
   const first = task.settings.repos[0]!;
   return first.upstream !== undefined && repoCopy(task, first)?.status !== "ready";
+}
+
+const isOpenTask = (task: Pick<TaskRecord, "status">): boolean => OPEN_TASK_STATUSES.some((status) => status === task.status);
+
+/** What new settings do to a task besides replacing the old ones (`TaskService.updateEffects`). */
+export interface SettingsEffects {
+  /** Upstreams that get a new copy on Gitea. */
+  copies: string[];
+  /** The task becomes `active` again, as its failed first repository is replaced. */
+  reactivates: boolean;
+  /** Its manager can start: `now`, as the first repository keeps it waiting no longer, or once that is `copied`. */
+  manager: "now" | "copied" | null;
 }
 
 /**
@@ -269,32 +273,13 @@ const UNTRUSTED_CLOSE = "</untrusted_pr_text>";
  * Truncates text quoted in the brief, ending with an ellipsis when cut. Event rows quote untrusted child output
  * already wrapped: a cut inside a wrapper closes it, so the history quoted after it stays outside the untrusted block.
  */
-function cut(text: string, max = OUTPUT_MAX): string {
+export function cut(text: string, max = OUTPUT_MAX): string {
   if (text.length <= max) return text;
   let head = text.slice(0, Math.max(0, max - 2 - UNTRUSTED_CLOSE.length));
   // A wrapper tag cut in half is neither tag: drop the fragment.
   const lt = head.lastIndexOf("<");
   if (lt !== -1 && (UNTRUSTED_OPEN.startsWith(head.slice(lt)) || UNTRUSTED_CLOSE.startsWith(head.slice(lt)))) head = head.slice(0, lt);
   return head.lastIndexOf(UNTRUSTED_OPEN) > head.lastIndexOf(UNTRUSTED_CLOSE) ? `${head}…\n${UNTRUSTED_CLOSE}` : `${head}…`;
-}
-
-/** `items` (oldest first) split into consecutive batches of at most `INBOX_FRAME_BYTES` serialized. */
-function inboxBatches(items: TaskMessage[]): TaskMessage[][] {
-  const batches: TaskMessage[][] = [];
-  let batch: TaskMessage[] = [];
-  let bytes = 0;
-  for (const item of items) {
-    const size = Buffer.byteLength(JSON.stringify(item));
-    if (batch.length > 0 && bytes + size > INBOX_FRAME_BYTES) {
-      batches.push(batch);
-      batch = [];
-      bytes = 0;
-    }
-    batch.push(item);
-    bytes += size;
-  }
-  if (batch.length > 0) batches.push(batch);
-  return batches;
 }
 
 /**
@@ -626,14 +611,8 @@ export class TaskService {
     if (run) this.publish(taskId, { t: "run", run: runRow(run) });
   }
 
-  /**
-   * Creates the task, stores the first user message and starts the copies its repositories need and the manager (which
-   * waits when its workspace is one of them). The manager definition is built
-   * before anything is stored: settings it cannot run with are a `TaskError` (400), not a task without a manager.
-   * `inTx` runs inside the transaction that stores the task, so a caller's own bookkeeping (the Matrix bridge's event
-   * dedupe and room binding) commits or rolls back together with it.
-   */
-  create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
+  /** The row `create` would store. The manager definition is built too: settings it cannot run with are a `TaskError`. */
+  private newTask(body: CreateTaskBody, createdBy: string | null): TaskRecord {
     const now = Date.now();
     const id = ulid();
     const { settings, copies } = normalizeRepos(body.settings, id, {}, this.deps.gitea, (repo) => this.isReadyCopy(repo));
@@ -652,6 +631,24 @@ export class TaskService {
       updatedAt: now,
     };
     managerDefinition(task);
+    return task;
+  }
+
+  /** Throws the `TaskError` that `create` would throw for this body; stores nothing. */
+  checkCreate(body: CreateTaskBody): void {
+    this.newTask(body, null);
+  }
+
+  /**
+   * Creates the task, stores the first user message and starts the copies its repositories need and the manager (which
+   * waits when its workspace is one of them). The manager definition is built
+   * before anything is stored: settings it cannot run with are a `TaskError` (400), not a task without a manager.
+   * `inTx` runs inside the transaction that stores the task, so a caller's own bookkeeping (the Matrix bridge's event
+   * dedupe and room binding) commits or rolls back together with it.
+   */
+  create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
+    const task = this.newTask(body, createdBy);
+    const now = task.createdAt;
     this.deps.db.transaction((tx) => {
       tx.insert(tasks).values(task).run();
       tx.insert(taskMessages).values({ taskId: task.id, seq: 1, role: "user", text: body.message, ts: now }).run();
@@ -674,9 +671,34 @@ export class TaskService {
   update(id: string, body: UpdateTaskBody): TaskRow | null {
     const task = this.get(id);
     if (!task) return null;
-    const set: Partial<typeof tasks.$inferInsert> = { updatedAt: Date.now() };
+    const { set, effects } = this.planUpdate(task, body);
+    let updated = (this.deps.db.update(tasks).set({ ...set, updatedAt: Date.now() }).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
+    this.publishTask(updated);
+    // A finished or archived task has no manager anymore; cancelling a terminal run is a no-op.
+    if (body.status === "done" || body.status === "archived") this.stopManager(updated);
+    if (body.status === "active") updated = this.retryCopies(updated);
+    // A closed task gets no new repositories on Gitea; reopening it starts what is still `copying`.
+    else if (isOpenTask(updated)) this.startCopies(updated);
+    // Events that arrived while the task was done were stored but not delivered: hand them over now (a reopen
+    // is the user's call, so it also restarts a manager that had failed).
+    if (body.status === "active") this.deliverInbox(updated, undefined, { byUser: true });
+    // The new first repository no longer keeps the manager waiting.
+    else if (effects.manager === "now") this.ensureManager(updated);
+    return taskRow(updated);
+  }
+
+  /** What `update` would do now because of `body.settings`; null without such a task. Throws like `update` for settings it refuses. */
+  updateEffects(id: string, body: UpdateTaskBody): SettingsEffects | null {
+    const task = this.get(id);
+    return task ? this.planUpdate(task, body).effects : null;
+  }
+
+  /** The columns `update` sets on `task`, and what follows from new settings. Changes nothing. */
+  private planUpdate(task: TaskRecord, body: UpdateTaskBody): { set: Partial<TaskRecord>; effects: SettingsEffects } {
+    const set: Partial<TaskRecord> = {};
+    let reactivates = false;
     if (body.settings !== undefined) {
-      const { settings, copies } = normalizeRepos(body.settings, id, task.copies, this.deps.gitea, (repo) => this.isReadyCopy(repo));
+      const { settings, copies } = normalizeRepos(body.settings, task.id, task.copies, this.deps.gitea, (repo) => this.isReadyCopy(repo));
       managerDefinition({ ...task, settings });
       set.settings = settings;
       set.copies = copies;
@@ -684,23 +706,21 @@ export class TaskService {
       // reactivates the task, so an earlier manager that failed or was stopped does not keep a new one from starting,
       // now or when a replacement that is a copy is ready.
       const firstFailed = (t: Pick<TaskRecord, "copies" | "settings">) => repoCopy(t, t.settings.repos[0]!)?.status === "failed";
-      if (task.status === "needs_input" && firstFailed(task) && !firstFailed({ settings, copies })) set.status = "active";
+      reactivates = body.status === undefined && task.status === "needs_input" && firstFailed(task) && !firstFailed({ settings, copies });
+      if (reactivates) set.status = "active";
     }
     if (body.title !== undefined) set.title = body.title;
     if (body.status !== undefined) set.status = body.status;
-    let updated = (this.deps.db.update(tasks).set(set).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
-    this.publishTask(updated);
-    // A finished or archived task has no manager anymore; cancelling a terminal run is a no-op.
-    if (body.status === "done" || body.status === "archived") this.stopManager(updated);
-    if (body.status === "active") updated = this.retryCopies(updated);
-    // A closed task gets no new repositories on Gitea; reopening it starts what is still `copying`.
-    else if (OPEN_TASK_STATUSES.some((status) => status === updated.status)) this.startCopies(updated);
-    // Events that arrived while the task was done were stored but not delivered: hand them over now (a reopen
-    // is the user's call, so it also restarts a manager that had failed).
-    if (body.status === "active") this.deliverInbox(updated, undefined, { byUser: true });
-    // The new first repository no longer keeps the manager waiting.
-    else if (waitsForCopy(task) && !waitsForCopy(updated)) this.ensureManager(updated);
-    return taskRow(updated);
+
+    const next = { ...task, ...set };
+    // A closed task starts neither copies nor a manager.
+    if (!isOpenTask(next)) return { set, effects: { copies: [], reactivates, manager: null } };
+    const known = new Set(Object.values(task.copies).map((copy) => copy.attempt));
+    const copies = Object.values(next.copies).filter((copy) => copy.status === "copying" && !known.has(copy.attempt));
+    const first = repoCopy(next, next.settings.repos[0]!);
+    const nowWaits = first?.status === "copying" && first.attempt !== repoCopy(task, task.settings.repos[0]!)?.attempt;
+    const manager = nowWaits ? "copied" : waitsForCopy(task) && !waitsForCopy(next) ? "now" : null;
+    return { set, effects: { copies: copies.map((copy) => copy.upstream), reactivates, manager } };
   }
 
   /**
@@ -894,8 +914,7 @@ export class TaskService {
       const items = this.inbox(task.id);
       if (items.length === 0) return;
       const runnerId = managerRun.runnerId;
-      if (inboxBatches(items).every((batch) => this.deps.hub.sendToRunner(runnerId, { t: "manager.inbox", runId: managerRun.id, items: batch })))
-        return;
+      if (sendInbox(this.deps.hub, runnerId, items, (batch) => ({ t: "manager.inbox", runId: managerRun.id, items: batch }))) return;
     }
     this.ensureManager(task, opts);
   }
@@ -934,7 +953,7 @@ export class TaskService {
     const newest = this.deps.db
       .select()
       .from(runs)
-      .where(and(eq(runs.taskId, task.id), eq(runs.role, "manager"), inArray(runs.status, [...MANAGER_ACTIVE_STATUSES])))
+      .where(and(eq(runs.taskId, task.id), eq(runs.role, "manager"), inArray(runs.status, [...INBOX_RUN_STATUSES])))
       .orderBy(desc(runs.createdAt), desc(runs.id))
       .all()[0];
     return newest;

@@ -1,7 +1,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
+  type AssistantToolDef,
   type Finding,
   MANAGER_TOOL_ARGS,
   MANAGER_TOOL_DESCRIPTIONS,
@@ -25,6 +28,8 @@ export interface McpRunSink {
   reportFinding(f: Finding): string | null;
   /** Manager runs only: one scoped orchestrator tool call, forwarded to the server as `manager.tool`. */
   managerTool?(call: ManagerToolCall): Promise<unknown>;
+  /** Assistant runs only: the tools the server sent, each call forwarded to it. A failed call rejects. */
+  serverTools?: { defs: AssistantToolDef[]; call(name: string, args: unknown): Promise<string> };
 }
 
 const toolText = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError });
@@ -41,7 +46,25 @@ const OUTPUT_SCHEMA = z
     "The step's result. If the step's prompt lists fields for submit_output: a JSON object with every one of them (the object itself, not a string of JSON). Otherwise any JSON value.",
   );
 
-function buildServer(sink: McpRunSink): McpServer {
+/**
+ * The tools of an assistant run, passed through as the server described them. The low-level `Server`, because `McpServer`
+ * takes zod shapes only; the orchestrator server validates the arguments.
+ */
+function buildServerTools({ defs, call }: NonNullable<McpRunSink["serverTools"]>): Server {
+  const server = new Server({ name: "orchestrator", version: "0.1.0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: defs }));
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    try {
+      return toolText(await call(params.name, params.arguments ?? {}));
+    } catch (err) {
+      return toolText(err instanceof Error ? err.message : String(err), true);
+    }
+  });
+  return server;
+}
+
+function buildServer(sink: McpRunSink): McpServer | Server {
+  if (sink.serverTools) return buildServerTools(sink.serverTools);
   const server = new McpServer({ name: "orchestrator", version: "0.1.0" });
   // Manager runs (`sink.managerTool` present) have no step output: they get only the scoped manager
   // tools, each forwarded to the server as one validated `manager.tool` RPC. Step runs get

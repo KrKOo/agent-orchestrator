@@ -106,8 +106,8 @@ CPU and memory of a run's pods, requests and limits alike. Every field is option
 | Block | Pod | `cpu` | `memory` |
 |---|---|---|---|
 | `egress` | squid egress proxy | `"250m"` | `"512Mi"` |
-| `sandbox` | sandbox of every run except managers | `"1"` | `"2Gi"` |
-| `manager` | sandbox of a task's manager run | `"500m"` | `"1Gi"` |
+| `sandbox` | sandbox of every run except managers and assistants | `"1"` | `"2Gi"` |
+| `manager` | sandbox of a task's manager run and of an assistant run | `"500m"` | `"1Gi"` |
 
 - `cpu` is a number or a string (`1`, `"0.5"`, `"250m"`), in steps of `1m`. `memory` is a string with a unit (`Ki`, `Mi`,
   `Gi`, `Ti`, or decimal `k`, `M`, `G`, `T`), rounded down to whole MiB. Anything else, zero included, is a config error
@@ -121,9 +121,9 @@ CPU and memory of a run's pods, requests and limits alike. Every field is option
 - `sandbox` and `manager` apply to the docker provider too. `egress` does not: the docker egress container has no limits.
 - `/tmp` of the sandbox is memory-backed (at most 2Gi), so files there count against the pod's memory limit: a run that
   fills it can be killed for lack of memory. `$HOME` and the workspace are on the PVC and do not count.
-- A run reserves its sandbox plus its egress pod: 1.25 CPU and 2.5Gi by default, 750m and 1.5Gi for a manager. Size a
-  ResourceQuota for `maxConcurrentJobs` runs and `maxManagers` managers of every runner in the namespace, plus the runner
-  pods, plus what flows set above the defaults.
+- A run reserves its sandbox plus its egress pod: 1.25 CPU and 2.5Gi by default, 750m and 1.5Gi for a manager or an assistant.
+  Size a ResourceQuota for `maxConcurrentJobs` runs, `maxManagers` managers and `maxAssistants` assistants of every runner
+  in the namespace, plus the runner pods, plus what flows set above the defaults.
 
 ## Cluster requirements
 

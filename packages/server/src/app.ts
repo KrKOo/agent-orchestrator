@@ -4,11 +4,13 @@ import { THEME_COOKIE, type ThemesResponse } from "@orch/protocol";
 import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
+import { assistantRoutes } from "./api/assistant";
 import { flowRoutes } from "./api/flows";
 import { mcpTokenRoutes } from "./api/mcp-tokens";
 import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
+import { AssistantService } from "./assistant/service";
 import { oauthRoutes } from "./auth/github-oauth";
 import { passwordRoutes } from "./auth/password";
 import { requireSession, sessionUser } from "./auth/session";
@@ -32,6 +34,7 @@ import { opErrorMessage } from "./ops";
 import { cancelRun } from "./run-ops";
 import { currentUser, giteaInfo } from "./server-info";
 import { ThemeStore } from "./themes";
+import { registerAssistantStream } from "./ws/assistant-stream";
 import { registerBrowserWs } from "./ws/browser";
 import { registerRunnerWs } from "./ws/runner";
 import { registerTaskStream } from "./ws/task-stream";
@@ -108,6 +111,8 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.checks = new CheckReporter(deps);
   deps.checks.attach();
   manager.attach();
+  deps.assistant = new AssistantService(deps);
+  deps.assistant.attach();
   tasks.setCancelRun((runId) => {
     const out = cancelRun(deps, runId);
     if (!out.ok) {
@@ -171,12 +176,13 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ error: err instanceof Error ? err.message : "Internal error" }, 500);
   });
 
-  // WebSocket routes are registered before the REST sub-apps so `/api/runs/:id/stream` and
-  // `/api/tasks/:id/stream` are not shadowed; they authenticate themselves (runner token / session
+  // WebSocket routes are registered before the REST sub-apps so `/api/runs/:id/stream`,
+  // `/api/tasks/:id/stream` and `/api/assistant/conversations/:id/stream` are not shadowed; they authenticate themselves (runner token / session
   // cookie) and close with 4401.
   registerBrowserWs(app, deps);
   registerRunnerWs(app, deps);
   registerTaskStream(app, deps);
+  registerAssistantStream(app, deps);
 
   app.get("/api/me", (c) => c.json(currentUser(deps, sessionUser(deps, c))));
   app.use("/api/*", requireSession(deps));
@@ -197,6 +203,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/flows", runs.flowRuns);
   app.route("/api/runs", runs.runs);
   app.route("/api/tasks", taskRoutes(deps));
+  app.route("/api/assistant", assistantRoutes(deps));
   app.route("/api/runners", runners.runners);
   app.route("/api/catalog", runners.catalog);
   app.route("/api/mcp-tokens", mcpTokenRoutes(deps));

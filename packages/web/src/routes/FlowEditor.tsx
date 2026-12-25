@@ -1,6 +1,7 @@
 import {
   choiceGateOf,
   type ConditionStep,
+  DEFAULT_MODEL,
   DEFAULT_SANDBOX_IMAGE,
   type FlowDefinition,
   type FlowRow,
@@ -36,7 +37,7 @@ const NEW_FLOW: FlowDefinition = {
     image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
   },
-  harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+  harness: { id: "omp", model: DEFAULT_MODEL },
   approval: "auto",
   runnerLabels: [],
   trigger: { kind: "manual" },

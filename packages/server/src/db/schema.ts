@@ -1,8 +1,12 @@
 import type {
+  AssistantActionStatus,
+  AssistantChannel,
+  AssistantMessage,
   FlowDefinition,
   FlowOrigin,
   InterventionChoice,
   PushedHead,
+  RunDefinition,
   RunGitHubInfo,
   RunnerCapabilities,
   RunOverrides,
@@ -16,7 +20,8 @@ import type {
   TaskStatus,
   WorkspaceInfo,
 } from "@orch/protocol";
-import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const flows = sqliteTable("flows", {
   id: text("id").primaryKey(),
@@ -36,7 +41,7 @@ export const runs = sqliteTable(
     id: text("id").primaryKey(),
     flowId: text("flow_id").notNull(),
     flowVersion: integer("flow_version").notNull(),
-    definition: text("definition", { mode: "json" }).$type<FlowDefinition>().notNull(),
+    definition: text("definition", { mode: "json" }).$type<RunDefinition>().notNull(),
     inputs: text("inputs", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
     status: text("status").$type<RunStatus>().notNull(),
     trust: text("trust").$type<"owner" | "untrusted">().notNull(),
@@ -65,7 +70,9 @@ export const runs = sqliteTable(
     workspace: text("workspace", { mode: "json" }).$type<WorkspaceInfo>(),
     /** Task the run belongs to (its manager run or a child run the manager started). */
     taskId: text("task_id"),
-    role: text("role").$type<"manager" | "worker">(),
+    role: text("role").$type<"manager" | "worker" | "assistant">(),
+    /** Assistant runs: the conversation they answer. Its owner is the only one who may see the run. */
+    conversationId: text("conversation_id"),
     /** Task child runs: who answers interventions and permission requests ("Take over" sets `user`). */
     interventionHandler: text("intervention_handler").$type<"user" | "manager">(),
     /** Task child runs: workspace/push overrides sent with `job.assign`. */
@@ -77,6 +84,7 @@ export const runs = sqliteTable(
     index("runs_status_idx").on(t.status, t.createdAt),
     index("runs_flow_idx").on(t.flowId, t.createdAt),
     index("runs_task_idx").on(t.taskId, t.createdAt),
+    index("runs_conversation_idx").on(t.conversationId, t.createdAt),
   ],
 );
 
@@ -222,3 +230,73 @@ export const matrixState = sqliteTable("matrix_state", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+/** Chats with the assistant (`assistant/service.ts`). A user has one open conversation at most. */
+export const assistantConversations = sqliteTable(
+  "assistant_conversations",
+  {
+    id: text("id").primaryKey(),
+    /** Owner; null: the one user of `auth.mode === "none"`. */
+    userId: text("user_id"),
+    /** The user's choice; null: `DEFAULT_MODEL`. A new conversation takes it over from the last one. */
+    model: text("model"),
+    /** Highest `assistant_messages.seq` the assistant consumed; later user/event rows are its inbox. */
+    inboxAckedSeq: integer("inbox_acked_seq").notNull().default(0),
+    /** `user` rows up to here need no answer: the user stopped it. Unread ones are only context. `event` rows still do. */
+    stoppedSeq: integer("stopped_seq").notNull().default(0),
+    /**
+     * The last stop sent to the runner of the live run, repeated on its `replayed`; `ackedSeq`: `inboxAckedSeq` then,
+     * `briefedSeq`: `stoppedSeq` when the run was assigned. The run's brief has the rows stopped up to there, not later ones.
+     */
+    sentStop: text("sent_stop", { mode: "json" }).$type<{ stopId: string; ackedSeq: number; briefedSeq: number }>(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    /** Set by "New chat"; the conversation is read-only from then on. */
+    endedAt: integer("ended_at"),
+  },
+  (t) => [
+    index("assistant_conversations_user_idx").on(t.userId, t.createdAt),
+    // SQLite treats nulls as distinct; `quote` gives the null user a value (and no user id the same one).
+    uniqueIndex("assistant_conversations_open_idx").on(sql`quote(${t.userId})`).where(sql`${t.endedAt} is null`),
+  ],
+);
+
+export const assistantMessages = sqliteTable(
+  "assistant_messages",
+  {
+    conversationId: text("conversation_id").notNull(),
+    seq: integer("seq").notNull(),
+    role: text("role").$type<AssistantMessage["role"]>().notNull(),
+    text: text("text").notNull(),
+    ts: integer("ts").notNull(),
+    /** User messages: where they were written, and the page the user was on. */
+    channel: text("channel").$type<AssistantChannel>(),
+    page: text("page"),
+    /** User messages: the user stopped it before its answer was done. Kept, as `stopped_seq` also covers answered ones. */
+    stopped: integer("stopped", { mode: "boolean" }).notNull().default(false),
+    actionId: text("action_id"),
+  },
+  (t) => [primaryKey({ columns: [t.conversationId, t.seq] })],
+);
+
+/** Tool calls of the assistant that wait for the user's confirmation, and how they ended. */
+export const assistantActions = sqliteTable(
+  "assistant_actions",
+  {
+    id: text("id").primaryKey(),
+    conversationId: text("conversation_id").notNull(),
+    tool: text("tool").notNull(),
+    /** The exact arguments the server runs on confirmation. */
+    args: text("args", { mode: "json" }).$type<Record<string, unknown>>().notNull(),
+    summary: text("summary").notNull(),
+    /** The state `summary` is based on, as a fingerprint or as JSON (`basisHolds`); null when the tool has none. */
+    basis: text("basis"),
+    status: text("status").$type<AssistantActionStatus>().notNull(),
+    result: text("result"),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    decidedAt: integer("decided_at"),
+    finishedAt: integer("finished_at"),
+  },
+  (t) => [index("assistant_actions_conversation_idx").on(t.conversationId, t.createdAt), index("assistant_actions_status_idx").on(t.status, t.expiresAt)],
+);
