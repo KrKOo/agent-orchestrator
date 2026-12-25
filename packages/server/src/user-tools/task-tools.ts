@@ -67,6 +67,8 @@ export const TASK_TOOLS = [
     name: "update_task",
     description:
       "Rename a task, replace its settings, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full.",
+    // Archiving a task or marking it done stops its manager.
+    destructive: true,
     webMethods: ["updateTask"],
     complete: ["settings"],
     args: UpdateTaskBody.extend({ taskId: TaskId }),

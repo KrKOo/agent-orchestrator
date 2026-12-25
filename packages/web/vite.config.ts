@@ -26,6 +26,9 @@ export default defineConfig({
       // Lets a runner use the `serverUrl` shown on the Runners page (derived from the page origin) in dev.
       // Regex key so the `/runners` SPA route is not proxied.
       "^/runner/ws$": { target: SERVER, ws: true },
+      // MCP clients can use the endpoint URL of the Settings page in dev. No Origin rewrite as for `/api`: the server
+      // must see a foreign website's Origin to refuse it; MCP clients send none.
+      "^/mcp$": { target: SERVER },
     },
   },
 });

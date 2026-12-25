@@ -98,6 +98,7 @@ describe("registry", () => {
       "respond_intervention",
       "retry_run",
       "update_flow",
+      "update_task",
     ]);
     expect(USER_TOOLS.filter((t) => t.readOnly && t.destructive)).toEqual([]);
   });
