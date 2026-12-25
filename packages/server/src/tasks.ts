@@ -51,6 +51,13 @@ const { tasks, taskMessages, runs, runSteps } = schema;
 export const MANAGER_FLOW_ID = "builtin:manager";
 export const MANAGER_FLOW_VERSION = 1;
 
+/** The manager's open question, as in the web UI: the newest one while no user message follows it. `messages` ascend. */
+export function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
+  const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
+  if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
+  return q;
+}
+
 /** Statuses of a manager run that may still consume inbox items. */
 export const MANAGER_ACTIVE_STATUSES = ["queued", "assigned", "running", "awaiting_input"] as const;
 

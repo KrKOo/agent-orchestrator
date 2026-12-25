@@ -56,21 +56,26 @@ export function scratchRepoName(taskId: string): string {
 export const TaskRepo = z
   .object({
     /** Where the repository lives. Stored settings are read back unparsed and older ones lack it: compare with `sameRepo`. */
-    host: RepoHost.default("github"),
+    host: RepoHost.default("github").describe("Where the repository lives: github.com or the server's configured Gitea"),
     /** Repository `owner/name` on `host`; the field predates `host` and keeps its name. */
     github: z
       .string()
       .regex(REPO_RE, 'github must be "owner/name"')
-      .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository"),
+      .refine((r) => r.split("/").every((s) => s !== "." && s !== ".."), "invalid repository")
+      .describe('Repository on host, "owner/name"'),
     /** Absolute host path of the local clone on the task owner's runner (must be under its `allowedRoots`). GitHub only. */
     localPath: z
       .string()
       .refine((p) => p.startsWith("/"), "localPath must be absolute")
-      .optional(),
+      .optional()
+      .describe("Absolute path of a local clone on the runner's host, inside its allowedRoots; unset: the runner clones the repository. GitHub only"),
     /** Request only, never stored: work on a private Gitea copy of this public GitHub repository. */
-    copy: z.boolean().optional(),
+    copy: z
+      .boolean()
+      .optional()
+      .describe("Work on a private Gitea copy of this public GitHub repository, so nothing is written to it. The server replaces the entry by the copy"),
     /** The GitHub repository this Gitea one is the task's copy of. Set by the server; clients only send it back. */
-    upstream: GitHubRepoName.optional(),
+    upstream: GitHubRepoName.optional().describe("The GitHub repository this entry is the task's copy of; set by the server, send it back unchanged"),
   })
   .refine((r) => r.host !== "gitea" || r.localPath === undefined, {
     path: ["localPath"],
@@ -150,27 +155,37 @@ export const TaskSettings = z.object({
           ctx.addIssue({ code: "custom", path: [i], message: `${repo.github} is listed more than once; a repository without localPath can only be listed once` });
         }
       }
-    }),
+    })
+    .describe("Repositories the task may work on; the manager reads the first one"),
   /** Who answers child runs' interventions and permission requests by default. */
-  interventions: z.enum(["manager", "user"]).default("manager"),
+  interventions: z.enum(["manager", "user"]).default("manager").describe("Who answers the interventions and permission requests of the task's runs"),
   /**
    * `integration`: workers PR into the task's integration branch, the manager merges those and opens one final PR.
    * `direct`: worker PRs go to the default branch. `auto`: the manager picks per `start_run` (`base`).
    */
-  merge: z.enum(["auto", "integration", "direct"]).default("auto"),
+  merge: z
+    .enum(["auto", "integration", "direct"])
+    .default("auto")
+    .describe(
+      "integration: pull requests go into the task's integration branch and one final one into the default branch; direct: into the default branch; auto: the manager picks per run",
+    ),
   /** Let the manager merge PRs into the default branch (the final PR). Off: the user merges it. */
-  autoMergeFinal: z.boolean().default(false),
+  autoMergeFinal: z.boolean().default(false).describe("Let the manager merge the final pull request into the default branch"),
   /**
    * Models of the manager agent, and the default models of the built-in flows it starts. Checked like a flow's
    * `harness` models here, so invalid roles are a 400 on the task, not a failure to start its manager.
    */
   managerModels: HarnessModels.superRefine((models, ctx) => {
     for (const message of harnessModelErrors(models, "")) ctx.addIssue({ code: "custom", message });
-  }),
+  }).describe("Models of the manager agent, and the defaults of the built-in flows it starts"),
   /** Network modes the built-in flows and the flows the manager creates may use. */
-  allowNetworkModes: z.array(NetworkMode).min(1).default(["gateway_only", "allowlist"]),
+  allowNetworkModes: z
+    .array(NetworkMode)
+    .min(1)
+    .default(["gateway_only", "allowlist"])
+    .describe("Sandbox network modes the built-in flows and the manager's own flows may use"),
   /** Child runs of the task that may be non-terminal at once. */
-  maxParallelRuns: z.number().int().min(1).max(20).default(3),
+  maxParallelRuns: z.number().int().min(1).max(20).default(3).describe("Most unfinished runs of the task at once"),
 });
 export type TaskSettings = z.infer<typeof TaskSettings>;
 export type TaskSettingsInput = z.input<typeof TaskSettings>;

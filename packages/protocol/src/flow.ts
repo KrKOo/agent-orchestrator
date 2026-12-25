@@ -5,9 +5,9 @@ export const ID_RE = /^[a-z][a-z0-9_]*$/;
 export const DOMAIN_RE = /^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 
 const inputBase = {
-  key: z.string().regex(ID_RE, "input key must match /^[a-z][a-z0-9_]*$/"),
-  label: z.string(),
-  required: z.boolean().default(true),
+  key: z.string().regex(ID_RE, "input key must match /^[a-z][a-z0-9_]*$/").describe("Name used in templates ({{inputs.<key>}}), bindings and when starting a run"),
+  label: z.string().describe("Label shown in the run dialog"),
+  required: z.boolean().default(true).describe("Whether a run needs a value (after the default)"),
 };
 
 /**
@@ -18,8 +18,9 @@ export const SelectOption = z.object({
   value: z
     .string()
     .min(1)
-    .refine((v) => v.trim() === v, "option values cannot start or end with whitespace"),
-  label: z.string().optional(),
+    .refine((v) => v.trim() === v, "option values cannot start or end with whitespace")
+    .describe("Value the run gets"),
+  label: z.string().optional().describe("Text shown instead of the value"),
 });
 export type SelectOption = z.infer<typeof SelectOption>;
 
@@ -29,7 +30,7 @@ export type SelectOption = z.infer<typeof SelectOption>;
  * `default` is used when the run leaves the input empty.
  */
 export const InputDef = z.discriminatedUnion("type", [
-  z.object({ ...inputBase, type: z.literal("text"), default: z.string().optional() }),
+  z.object({ ...inputBase, type: z.literal("text"), default: z.string().optional() }).describe("Free text"),
   z
     .object({
       ...inputBase,
@@ -46,20 +47,27 @@ export const InputDef = z.discriminatedUnion("type", [
       if (d.default !== undefined && d.default !== "" && !seen.has(d.default)) {
         ctx.addIssue({ code: "custom", path: ["default"], message: `default "${d.default}" is not one of the options` });
       }
-    }),
-  z.object({ ...inputBase, type: z.literal("model"), default: z.string().optional() }),
-  z.object({
-    ...inputBase,
-    type: z.literal("path"),
-    default: z
-      .string()
-      .refine((p) => p === "" || p.startsWith("/"), "default must be an absolute path")
-      .optional(),
-  }),
-  z.object({ ...inputBase, type: z.literal("number"), default: z.number().optional() }),
-  z.object({ ...inputBase, type: z.literal("boolean"), default: z.boolean().optional() }),
-  z.object({ ...inputBase, type: z.literal("github_issue") }),
-  z.object({ ...inputBase, type: z.literal("github_pull_request") }),
+    })
+    .describe("One of a fixed list of values"),
+  z.object({ ...inputBase, type: z.literal("model"), default: z.string().optional() }).describe("A model id"),
+  z
+    .object({
+      ...inputBase,
+      type: z.literal("path"),
+      default: z
+        .string()
+        .refine((p) => p === "" || p.startsWith("/"), "default must be an absolute path")
+        .optional(),
+    })
+    .describe("An absolute host path"),
+  z.object({ ...inputBase, type: z.literal("number"), default: z.number().optional() }).describe("A number"),
+  z.object({ ...inputBase, type: z.literal("boolean"), default: z.boolean().optional() }).describe("true or false"),
+  z
+    .object({ ...inputBase, type: z.literal("github_issue") })
+    .describe("An issue by URL; templates read its fields as {{inputs.<key>.url}}, .repo, .number, .title and .body"),
+  z
+    .object({ ...inputBase, type: z.literal("github_pull_request") })
+    .describe("A GitHub pull request by URL. A flow takes at most one; it must be required and needs workspace kind github_checkout"),
 ]);
 export type InputDef = z.infer<typeof InputDef>;
 export type InputType = InputDef["type"];
@@ -137,20 +145,30 @@ export function isSafeBranch(name: string): boolean {
 }
 export const BranchName = z.string().refine(isSafeBranch, "invalid branch name");
 
-export const LocalPathWorkspace = z.object({
-  kind: z.literal("local_path"),
-  path: z.string().refine((p) => p.startsWith("/"), "workspace.path must be absolute"),
-  isolation: z.enum(["worktree", "direct"]).default("worktree"),
-  baseRef: z.string().min(1).default("HEAD"),
-  access: z.enum(["rw", "ro"]).default("rw"),
-});
+export const LocalPathWorkspace = z
+  .object({
+    kind: z.literal("local_path"),
+    path: z
+      .string()
+      .refine((p) => p.startsWith("/"), "workspace.path must be absolute")
+      .describe("Absolute path on the runner's host, inside one of its allowedRoots"),
+    isolation: z
+      .enum(["worktree", "direct"])
+      .default("worktree")
+      .describe("worktree: the run gets its own git worktree and branch; direct: it works in the directory itself"),
+    baseRef: z.string().min(1).default("HEAD").describe("Git ref a worktree starts from"),
+    access: z.enum(["rw", "ro"]).default("rw").describe("ro mounts the workspace read-only"),
+  })
+  .describe("A directory on the runner's host");
 export type LocalPathWorkspace = z.infer<typeof LocalPathWorkspace>;
 
 /**
  * Head of the flow's `github_pull_request` input, checked out by the runner on the host and mounted
  * read-only, with the PR diff at `PR_DIFF_PATH`. Required by (and only valid for) flows with a PR input.
  */
-export const GitHubCheckoutWorkspace = z.object({ kind: z.literal("github_checkout") });
+export const GitHubCheckoutWorkspace = z
+  .object({ kind: z.literal("github_checkout") })
+  .describe("Read-only checkout of the head of the flow's github_pull_request input; required by, and only valid for, flows with such an input");
 
 /** Where a repository lives: github.com or the server's configured Gitea. Equal names on the two are different repositories. */
 export const RepoHost = z.enum(["github", "gitea"]);
@@ -185,13 +203,13 @@ export const GitHubRepoWorkspace = z.object({
    * Where `repo` lives; not bindable. Stored definitions are read back unparsed and older ones lack it, so test
    * `host === "gitea"`, never `host !== "github"`.
    */
-  host: RepoHost.default("github"),
-  repo: GitHubRepoName,
+  host: RepoHost.default("github").describe("Where repo lives: github.com or the server's configured Gitea"),
+  repo: GitHubRepoName.describe('Repository, "owner/name"'),
   /** Branch the run starts from; default: the repository's default branch, resolved by the runner. */
-  baseRef: BranchName.optional(),
+  baseRef: BranchName.optional().describe("Branch the run starts from; default: the repository's default branch"),
   /** `ro`: the run repo is mounted read-only with a detached HEAD. */
-  access: z.enum(["rw", "ro"]).default("rw"),
-});
+  access: z.enum(["rw", "ro"]).default("rw").describe("ro mounts the workspace read-only"),
+}).describe("A repository the runner clones for the run; changes leave it only through git_push and github_pr or gitea_pr steps");
 export type GitHubRepoWorkspace = z.infer<typeof GitHubRepoWorkspace>;
 
 export const WorkspaceSpec = z.discriminatedUnion("kind", [LocalPathWorkspace, GitHubCheckoutWorkspace, GitHubRepoWorkspace]);
@@ -209,8 +227,14 @@ export function isWritableWorktree(ws: WorkspaceSpec): boolean {
 }
 
 export const NetworkPolicy = z.object({
-  mode: z.enum(["gateway_only", "allowlist", "open"]).default("gateway_only"),
-  allow: z.array(z.string().regex(DOMAIN_RE, "allow entries must be domains like example.com or .example.com")).default([]),
+  mode: z
+    .enum(["gateway_only", "allowlist", "open"])
+    .default("gateway_only")
+    .describe("gateway_only: only the model gateway; allowlist: also the domains in allow; open: everything"),
+  allow: z
+    .array(z.string().regex(DOMAIN_RE, "allow entries must be domains like example.com or .example.com"))
+    .default([])
+    .describe('Domains for mode allowlist; a leading dot (".example.com") includes subdomains'),
 });
 export type NetworkPolicy = z.infer<typeof NetworkPolicy>;
 
@@ -248,28 +272,31 @@ export const SandboxSpec = z.object({
    * "docker" means "container sandbox": docker and kubernetes runners both accept it. Choose the runner
    * (and with it the backend) through `runnerLabels`.
    */
-  provider: z.literal("docker").default("docker"),
-  image: z.string().min(1).default(DEFAULT_SANDBOX_IMAGE),
-  network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }),
+  provider: z.literal("docker").default("docker").describe("Container sandbox; Docker and Kubernetes runners both accept it"),
+  image: z.string().min(1).default(DEFAULT_SANDBOX_IMAGE).describe("Container image"),
+  network: NetworkPolicy.default({ mode: "gateway_only", allow: [] }).describe("What the sandbox may reach"),
   /**
    * Unset (here and in `memoryMb`): the default of the runner that takes the run (`sandbox.resources` in its config).
    * No schema default, so stored flows do not freeze one. Older runners fill in their own schema default instead
    * (2 CPUs, 4096 MB), so this needs no wire protocol bump.
    */
-  cpus: z.number().positive().optional(),
-  memoryMb: z.number().int().positive().optional(),
+  cpus: z.number().positive().optional().describe("CPU limit; leave unset for the runner's default"),
+  memoryMb: z.number().int().positive().optional().describe("Memory limit in MB; leave unset for the runner's default"),
 });
 export type SandboxSpec = z.infer<typeof SandboxSpec>;
 
 export const HarnessSpec = z.object({
   /** Harness adapter id ("omp"); the runner rejects ids it has no adapter for. */
-  id: z.string().min(1),
+  id: z.string().min(1).describe('Harness adapter: "omp"'),
   /** Model for the `default` role: the main agent loop. */
-  model: z.string().min(1),
+  model: z.string().min(1).describe("Model id of the main agent; the catalog lists the ids online runners offer"),
   /** Model for the `smol` role (lightweight tasks and subagents); defaults to `model`. */
-  smolModel: z.string().min(1).optional(),
+  smolModel: z.string().min(1).optional().describe("Model id for lightweight tasks and subagents; defaults to model"),
   /** Further harness model roles (e.g. `slow`, `plan`, `task`); unset roles fall back to `model`. */
-  modelRoles: z.record(z.string(), z.string().min(1)).optional(),
+  modelRoles: z
+    .record(z.string(), z.string().min(1))
+    .optional()
+    .describe("Model ids of further roles, such as slow, plan or task; an unset role uses model. Not default or smol, which have their own fields"),
 });
 export type HarnessSpec = z.infer<typeof HarnessSpec>;
 
@@ -307,18 +334,28 @@ export const MODEL_ROLE_LABELS: Record<string, string> = {
 export const PR_EVENTS = ["opened", "synchronize", "reopened", "ready_for_review"] as const;
 export type PrEvent = (typeof PR_EVENTS)[number];
 
-export const ManualTrigger = z.object({ kind: z.literal("manual") });
+export const ManualTrigger = z.object({ kind: z.literal("manual") }).describe("Started by a user");
 /** Starts a run on each matching PR webhook event; the PR fills the flow's `github_pull_request` input. */
 export const GitHubPullRequestTrigger = z.object({
   kind: z.literal("github_pull_request"),
-  repos: z.array(z.string().regex(REPO_RE, 'repos entries must be "owner/name"')).min(1, "list at least one repo"),
-  events: z.array(z.enum(PR_EVENTS)).min(1).default(["opened", "synchronize", "reopened", "ready_for_review"]),
-  forkPolicy: z.enum(["skip", "require_approval", "run"]).default("require_approval"),
+  repos: z
+    .array(z.string().regex(REPO_RE, 'repos entries must be "owner/name"'))
+    .min(1, "list at least one repo")
+    .describe('Repositories to watch, as "owner/name"'),
+  events: z
+    .array(z.enum(PR_EVENTS))
+    .min(1)
+    .default(["opened", "synchronize", "reopened", "ready_for_review"])
+    .describe("Pull request events that start a run"),
+  forkPolicy: z
+    .enum(["skip", "require_approval", "run"])
+    .default("require_approval")
+    .describe("Pull requests from forks and first-time contributors: never run, wait for a user's approval, or run"),
   /** Check run name; defaults to the flow name (see `checkNameOf`). */
-  checkName: z.string().min(1).optional(),
+  checkName: z.string().min(1).optional().describe("Name of the GitHub check; defaults to the flow name"),
   /** Publish progress and results (with finding annotations) as a GitHub check run on the PR head. */
-  postChecks: z.boolean().default(true),
-});
+  postChecks: z.boolean().default(true).describe("Report progress and findings as a GitHub check on the pull request"),
+}).describe("Starts a run for each matching pull request event; needs a github_pull_request input, and every other input optional");
 export type GitHubPullRequestTrigger = z.infer<typeof GitHubPullRequestTrigger>;
 export const Trigger = z.discriminatedUnion("kind", [ManualTrigger, GitHubPullRequestTrigger]);
 export type Trigger = z.infer<typeof Trigger>;
@@ -375,11 +412,12 @@ export const StructuredOutput = z.object({
     .array(
       z.object({
         name: z.string().regex(ID_RE, "field name must match /^[a-z][a-z0-9_]*$/"),
-        description: z.string().min(1),
+        description: z.string().min(1).describe("Tells the agent what to submit"),
       }),
     )
     .min(1, "list at least one field")
-    .max(32, "at most 32 fields"),
+    .max(32, "at most 32 fields")
+    .describe("Every field is required and may be any JSON value"),
 });
 export type StructuredOutput = z.infer<typeof StructuredOutput>;
 
@@ -390,51 +428,68 @@ export type StructuredOutput = z.infer<typeof StructuredOutput>;
 const Bindings = z.record(z.string(), z.string().min(1)).optional();
 
 const stepBase = {
-  id: z.string().regex(ID_RE, "step id must match /^[a-z][a-z0-9_]*$/"),
-  name: z.string().min(1),
+  id: z.string().regex(ID_RE, "step id must match /^[a-z][a-z0-9_]*$/").describe("Unique id other steps refer to"),
+  name: z.string().min(1).describe("Display name"),
   /** `0` means no timeout: the step runs until it finishes or the run is cancelled. */
-  timeoutSec: z.number().int().min(0).default(1800),
+  timeoutSec: z.number().int().min(0).default(1800).describe("Time limit in seconds; 0: none"),
   /** Step field (`STEP_BINDABLE_FIELDS`) → input key; kept on the step so it follows renames and moves. */
-  bindings: Bindings,
+  bindings: Bindings.describe("Step field → key of the input that sets it"),
 };
 
-export const PromptStep = z.object({
-  ...stepBase,
-  kind: z.literal("prompt"),
-  prompt: z.string().min(1),
-  freshSession: z.boolean().default(false),
-  structured: StructuredOutput.optional(),
-});
-export const SkillStep = z.object({
-  ...stepBase,
-  kind: z.literal("skill"),
-  skill: z.string().min(1),
-  args: z.string().optional(),
-  freshSession: z.boolean().default(false),
-  structured: StructuredOutput.optional(),
-});
-export const CommandStep = z.object({
-  ...stepBase,
-  kind: z.literal("command"),
-  command: z.string().min(1),
-  args: z.string().optional(),
-  freshSession: z.boolean().default(false),
-  structured: StructuredOutput.optional(),
-});
+/** Texts of fields several step kinds share. */
+const GATE_TIMEOUT_TEXT = "Time limit in seconds for each wait for the user; unset or 0: none";
+const FRESH_SESSION_TEXT = "Start a new agent session instead of continuing the run's shared one";
+const STRUCTURED_TEXT = "Fields the agent must submit as JSON; later steps read them as {{steps.<id>.structured.<field>}}";
+
+export const PromptStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("prompt"),
+    prompt: z.string().min(1).describe("Prompt template: {{inputs.<key>}}, {{steps.<id>.output}} and {{steps.<id>.structured.<field>}} of earlier steps"),
+    freshSession: z.boolean().default(false).describe(FRESH_SESSION_TEXT),
+    structured: StructuredOutput.optional().describe(STRUCTURED_TEXT),
+  })
+  .describe("Sends a prompt to the agent; its reply is the step's output");
+export const SkillStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("skill"),
+    skill: z.string().min(1).describe("Skill name; the catalog lists what online runners offer"),
+    args: z.string().optional().describe("Arguments (template)"),
+    freshSession: z.boolean().default(false).describe(FRESH_SESSION_TEXT),
+    structured: StructuredOutput.optional().describe(STRUCTURED_TEXT),
+  })
+  .describe("Has the agent use a skill");
+export const CommandStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("command"),
+    command: z.string().min(1).describe("Command name; the catalog lists what online runners offer"),
+    args: z.string().optional().describe("Arguments (template)"),
+    freshSession: z.boolean().default(false).describe(FRESH_SESSION_TEXT),
+    structured: StructuredOutput.optional().describe(STRUCTURED_TEXT),
+  })
+  .describe("Has the agent run a command file of the runner");
 /** Built-in omp slash command (`/review`, `/plan`, …) run headless via `omp -p`; output is the step output. */
 export const SlashStep = z.object({
   ...stepBase,
   kind: z.literal("slash"),
   command: z
     .string()
-    .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/, "command must be a slash command name without leading / or whitespace"),
-  args: z.string().optional(),
-});
-export const GitCommitStep = z.object({
-  ...stepBase,
-  kind: z.literal("git_commit"),
-  messageFrom: z.string().min(1),
-});
+    .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/, "command must be a slash command name without leading / or whitespace")
+    .describe('Name without the slash, such as "review"'),
+  args: z.string().optional().describe("Arguments (template)"),
+}).describe("Runs a built-in slash command of the harness in a session of its own");
+export const GitCommitStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("git_commit"),
+    messageFrom: z
+      .string()
+      .min(1)
+      .describe("Commit message: an earlier prompt, skill or command step, as <stepId> or <stepId>.structured.<field>"),
+  })
+  .describe("Commits all changes; needs a writable worktree or github_repo workspace");
 /**
  * Runs a templated command as `bash -c <rendered command>` inside the sandbox at the workspace path.
  * Template values are rendered as environment variables (`renderShellCommand`), so untrusted text in
@@ -444,29 +499,35 @@ export const GitCommitStep = z.object({
 export const ShellStep = z.object({
   ...stepBase,
   kind: z.literal("shell"),
-  command: z.string().min(1),
-});
-export const GitPushStep = z.object({
-  ...stepBase,
-  kind: z.literal("git_push"),
-});
+  command: z.string().min(1).describe("Bash script (template); template values are passed as data, never as script text"),
+}).describe("Runs a script in the sandbox; stdout is the output, a non-zero exit fails the step");
+export const GitPushStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("git_push"),
+  })
+  .describe("Pushes the run's branch; needs a writable worktree or github_repo workspace");
 const pullRequestFields = {
-  titleFrom: z.string().min(1),
-  bodyFrom: z.string().min(1),
-  base: z.string().min(1).optional(),
-  draft: z.boolean().default(false),
+  titleFrom: z.string().min(1).describe("Title: an earlier prompt, skill or command step, as <stepId> or <stepId>.structured.<field>"),
+  bodyFrom: z.string().min(1).describe("Description: named like titleFrom"),
+  base: z.string().min(1).optional().describe("Base branch; default: the repository's default branch"),
+  draft: z.boolean().default(false).describe("Open it as a draft"),
 };
-export const GitHubPrStep = z.object({
-  ...stepBase,
-  kind: z.literal("github_pr"),
-  ...pullRequestFields,
-});
+export const GitHubPrStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("github_pr"),
+    ...pullRequestFields,
+  })
+  .describe("Opens a GitHub pull request; needs an earlier git_push step; the output is its URL");
 /** `github_pr` for a `github_repo` workspace with `host: "gitea"`. Its output is a Gitea URL, never a GitHub PR. */
-export const GiteaPrStep = z.object({
-  ...stepBase,
-  kind: z.literal("gitea_pr"),
-  ...pullRequestFields,
-});
+export const GiteaPrStep = z
+  .object({
+    ...stepBase,
+    kind: z.literal("gitea_pr"),
+    ...pullRequestFields,
+  })
+  .describe('Like github_pr, for a github_repo workspace with host "gitea"');
 /** One button of an intervention with choices: `id` is the value conditions compare against, `label` the button text. */
 export const InterventionChoice = z.object({
   id: z.string().regex(ID_RE, "choice id must match /^[a-z][a-z0-9_]*$/"),
@@ -484,10 +545,15 @@ export type InterventionChoice = z.infer<typeof InterventionChoice>;
 export const InterventionStep = z.object({
   ...stepBase,
   kind: z.literal("intervention"),
-  message: z.string().optional(),
-  timeoutSec: z.number().int().min(0).optional(),
-  choices: z.array(InterventionChoice).min(2, "list at least two choices").max(8, "at most 8 choices").optional(),
-});
+  message: z.string().optional().describe("What to tell or ask the user (template)"),
+  timeoutSec: z.number().int().min(0).optional().describe(GATE_TIMEOUT_TEXT),
+  choices: z
+    .array(InterventionChoice)
+    .min(2, "list at least two choices")
+    .max(8, "at most 8 choices")
+    .optional()
+    .describe("Buttons instead of Continue; later steps read the picked id as {{steps.<id>.structured.choice}}"),
+}).describe("Pauses the run until the user continues it; the user can chat with the run's agents meanwhile");
 export type InterventionStep = z.infer<typeof InterventionStep>;
 /**
  * Posts the output of `bodyFrom` as a comment on the issue or pull request of input `target` (a required
@@ -497,9 +563,12 @@ export type InterventionStep = z.infer<typeof InterventionStep>;
 export const GitHubCommentStep = z.object({
   ...stepBase,
   kind: z.literal("github_comment"),
-  target: z.string().min(1),
-  bodyFrom: z.string().min(1),
-});
+  target: z.string().min(1).describe("Key of a required github_issue or github_pull_request input"),
+  bodyFrom: z
+    .string()
+    .min(1)
+    .describe("Text: an earlier prompt, skill, command, slash, shell or intervention step, as <stepId> or, for agent steps, <stepId>.structured.<field>"),
+}).describe("Comments on the issue or pull request of an input; the output is the comment's URL");
 /**
  * Records the workspace (tracked and untracked files, minus those its `.gitignore` files ignore) as a git tree in a
  * runner-owned repo, never touching the user's repo, and writes the diff from a base tree to `snapshotDiffPath(id)` in
@@ -510,8 +579,11 @@ export const GitHubCommentStep = z.object({
 export const GitSnapshotStep = z.object({
   ...stepBase,
   kind: z.literal("git_snapshot"),
-  since: z.enum(["previous", "start"]).default("previous"),
-});
+  since: z
+    .enum(["previous", "start"])
+    .default("previous")
+    .describe("Base of the diff: this step's last pass (at first the start of the run), or always the start of the run"),
+}).describe("Records the changes in the workspace and writes their diff to a file; later steps read steps.<id>.structured.diffPath, .files, .fileCount and .changed");
 export type GitSnapshotStep = z.infer<typeof GitSnapshotStep>;
 /** Structured fields of a `git_snapshot` step (`{{steps.<id>.structured.<field>}}`). */
 export const SNAPSHOT_FIELDS = ["tree", "base", "since", "diffPath", "files", "fileCount", "changed"] as const;
@@ -551,9 +623,15 @@ export function snapshotDiffPath(stepId: string): string {
  * break out mid-body. `ask`: pause on an intervention gate that offers "repeat" next to "continue".
  */
 export const LoopStop = z.discriminatedUnion("when", [
-  z.object({ when: z.literal("max") }),
-  z.object({ when: z.literal("value"), ref: z.string().min(1), is: z.enum(["truthy", "falsy"]) }),
-  z.object({ when: z.literal("ask"), message: z.string().optional() }),
+  z.object({ when: z.literal("max") }).describe("Always run maxIterations passes"),
+  z
+    .object({
+      when: z.literal("value"),
+      ref: z.string().min(1).describe("<stepId>.output or <stepId>.structured.<field> of a step directly in the loop body"),
+      is: z.enum(["truthy", "falsy"]).describe('Falsy: empty text, "false", "no", "0", 0, null, [] and {}'),
+    })
+    .describe("Stop as soon as a value of the body is truthy or falsy"),
+  z.object({ when: z.literal("ask"), message: z.string().optional().describe("What to ask (template)") }).describe("Ask the user after each pass"),
 ]);
 export type LoopStop = z.infer<typeof LoopStop>;
 /** Hard cap for `maxIterations` of one loop (nested loops multiply). */
@@ -569,12 +647,15 @@ export const LOOP_MAX_ITERATIONS = 20;
 export const LoopStep = z.object({
   ...stepBase,
   kind: z.literal("loop"),
-  to: z.string().min(1),
-  maxIterations: z.number().int().min(1).max(LOOP_MAX_ITERATIONS),
-  stop: LoopStop.default({ when: "max" }),
-  onExhausted: z.enum(["continue", "fail"]).default("continue"),
-  timeoutSec: z.number().int().min(0).optional(),
-});
+  to: z.string().min(1).describe("Id of the earlier step the loop body starts at; the body ends before this step"),
+  maxIterations: z.number().int().min(1).max(LOOP_MAX_ITERATIONS).describe("Most passes of the body, the first one included"),
+  stop: LoopStop.default({ when: "max" }).describe("When to stop repeating"),
+  onExhausted: z
+    .enum(["continue", "fail"])
+    .default("continue")
+    .describe("What a value loop does when its passes run out: go on, or fail the run"),
+  timeoutSec: z.number().int().min(0).optional().describe(GATE_TIMEOUT_TEXT),
+}).describe("Repeats the steps from an earlier one up to here");
 export type LoopStep = z.infer<typeof LoopStep>;
 /** Comparisons of a `condition` step. `equals`/`not_equals` compare the trimmed text; `contains`/`not_contains` search it (case-sensitive); `truthy`/`falsy` follow `isTruthyValue`. */
 export const CONDITION_OPS = ["equals", "not_equals", "contains", "not_contains", "truthy", "falsy"] as const;
@@ -593,13 +674,13 @@ export function conditionNeedsValue(op: ConditionOp): boolean {
 export const ConditionStep = z.object({
   ...stepBase,
   kind: z.literal("condition"),
-  ref: z.string().min(1),
-  op: z.enum(CONDITION_OPS),
-  value: z.string().optional(),
-  thenEnd: z.string().min(1),
-  elseEnd: z.string().min(1).optional(),
-  timeoutSec: z.number().int().min(0).optional(),
-});
+  ref: z.string().min(1).describe("Value to test, without braces: inputs.<key>, steps.<id>.output or steps.<id>.structured.<field>"),
+  op: z.enum(CONDITION_OPS).describe("Comparison; truthy and falsy take no value"),
+  value: z.string().optional().describe("Text to compare with"),
+  thenEnd: z.string().min(1).describe("Id of the last step of the then-block, which starts at the next step"),
+  elseEnd: z.string().min(1).optional().describe("Id of the last step of the else-block, which starts after thenEnd; unset: no else-block"),
+  timeoutSec: z.number().int().min(0).optional().describe("Not used by conditions"),
+}).describe("If/else: runs one block of the following steps and skips the other");
 export type ConditionStep = z.infer<typeof ConditionStep>;
 
 export const Step = z.discriminatedUnion("kind", [
@@ -775,21 +856,23 @@ export function pullRequestInputOf(def: Pick<FlowDefinition, "inputs">): InputDe
 }
 
 export const FlowDefinition = z.object({
-  name: z.string().min(1),
-  inputs: z.array(InputDef).default([]),
-  workspace: WorkspaceSpec,
+  name: z.string().min(1).describe("Display name"),
+  inputs: z.array(InputDef).default([]).describe("Parameters a run is started with"),
+  workspace: WorkspaceSpec.describe("Where runs work"),
   sandbox: SandboxSpec.default({
     provider: "docker",
     image: DEFAULT_SANDBOX_IMAGE,
     network: { mode: "gateway_only", allow: [] },
-  }),
-  harness: HarnessSpec,
-  approval: z.enum(["auto", "ask"]).default("auto"),
-  runnerLabels: z.array(z.string().min(1)).default([]),
-  trigger: Trigger.default({ kind: "manual" }),
-  steps: z.array(Step).min(1, "flow needs at least one step"),
+  }).describe("The container the agent works in"),
+  harness: HarnessSpec.describe("The agent and its models"),
+  approval: z.enum(["auto", "ask"]).default("auto").describe("auto: tool calls of the agent are allowed; ask: a user answers each permission request"),
+  runnerLabels: z.array(z.string().min(1)).default([]).describe("Labels a runner must all have to take the runs"),
+  trigger: Trigger.default({ kind: "manual" }).describe("What starts runs"),
+  steps: z.array(Step).min(1, "flow needs at least one step").describe("Steps, run in order"),
   /** Flow field path (`FLOW_BINDABLE_FIELDS`, `harness.modelRoles.<role>`) → input key. */
-  bindings: Bindings,
+  bindings: Bindings.describe(
+    "Flow field path → key of the input that sets it for a run, such as {\"harness.model\": \"model\"}; an empty input keeps the field's own value",
+  ),
 });
 export type FlowDefinition = z.infer<typeof FlowDefinition>;
 export type FlowDefinitionInput = z.input<typeof FlowDefinition>;
