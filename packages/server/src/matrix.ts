@@ -588,8 +588,10 @@ export class MatrixService {
       }
       case "new":
         return this.reply(roomId, this.drafts.open(roomId, arg, this.boundTask(roomId)?.title, (tx) => this.markProcessed(tx, roomId, eventId)));
-      case "set":
-        return this.reply(roomId, this.drafts.set(roomId, arg, this.boundTask(roomId)?.title, (tx) => this.markProcessed(tx, roomId, eventId)));
+      case "skip":
+        return this.reply(roomId, this.drafts.skip(roomId, (tx) => this.markProcessed(tx, roomId, eventId)));
+      case "back":
+        return this.reply(roomId, this.drafts.back(roomId, (tx) => this.markProcessed(tx, roomId, eventId)));
       case "create":
         return this.createFromDraft(roomId, eventId, arg);
       case "discard":
@@ -657,9 +659,9 @@ export class MatrixService {
   }
 
   private plainText(roomId: string, eventId: string, text: string): void {
+    const answered = this.drafts.answer(roomId, text, (tx) => this.markProcessed(tx, roomId, eventId));
+    if (answered !== null) return this.reply(roomId, answered);
     const task = this.boundTask(roomId);
-    const drafted = this.drafts.addText(roomId, text, task?.title, (tx) => this.markProcessed(tx, roomId, eventId));
-    if (drafted !== null) return this.reply(roomId, drafted);
     if (task) {
       const body = PostTaskMessageBody.safeParse({ text });
       if (!body.success) return this.reply(roomId, `Your message was not sent: ${body.error.issues.map((i) => i.message).join("; ")}`);
@@ -679,13 +681,14 @@ export class MatrixService {
 
   /** `!create`: the draft goes in the transaction that stores its task, so neither a crash nor an error loses it. */
   private createFromDraft(roomId: string, eventId: string, arg: string): void {
-    const draft = this.drafts.taskBody(roomId, arg);
+    const record = (tx: Tx): void => this.markProcessed(tx, roomId, eventId);
+    const draft = this.drafts.taskBody(roomId, arg, record);
     if ("error" in draft) return this.reply(roomId, draft.error);
     try {
       this.storeTask(roomId, eventId, draft.body, createdWith(draft.body.settings), (tx) => this.drafts.remove(tx, roomId));
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
-      this.reply(roomId, this.drafts.refusedText(err.message));
+      this.reply(roomId, this.drafts.refused(roomId, err.message, record));
     }
   }
 
@@ -1109,7 +1112,7 @@ export class MatrixService {
     const next: Span[][] = [];
     if (task?.status === "archived") next.push(["The task is archived. Send ", code("!reopen"), " before you write to its manager."]);
     if (this.drafts.isOpen(roomId)) {
-      next.push(["A draft is open here: what you write goes into it until ", code("!create"), " or ", code("!discard"), "."]);
+      next.push(["A draft of a new task is open here: what you write answers its questions until ", code("!create"), " or ", code("!discard"), "."]);
     } else if (next.length === 0) next.push(["What you write here goes to its manager."]);
     const head: Span[] = created
       ? [`Created task "${safe(title, TASK_TITLE_MAX)}" · id `, id, ". This room follows it now."]

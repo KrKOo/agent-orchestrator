@@ -376,7 +376,7 @@ describe("arbitrary text", () => {
   test("help shows placeholders literally", () => {
     expect(body(HELP_VIEW)).toContain("!allow <run>[#request] [option] — allow a tool call");
     expect(html(HELP_VIEW)).toContain("<code>!allow &lt;run&gt;[#request] [option]</code>");
-    for (const name of "tasks dashboard managers use leave new set create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve help".split(" ")) {
+    for (const name of "tasks dashboard managers use leave new skip back create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve help".split(" ")) {
       expect(body(HELP_VIEW)).toMatch(new RegExp(`!${name}\\b`));
     }
   });
