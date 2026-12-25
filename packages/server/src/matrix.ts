@@ -61,9 +61,10 @@ import {
   utcTime,
 } from "./matrix-view";
 import type { OpenRequest } from "./manager";
-import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
+import { type OpError, opErrorMessage } from "./ops";
+import { approveRun, cancelRun, respondIntervention, respondPermission, retryRun } from "./run-ops";
 import { isTerminal } from "./runs";
-import { TaskError } from "./tasks";
+import { openQuestion, TaskError } from "./tasks";
 
 const { matrixRooms, matrixState } = schema;
 
@@ -161,13 +162,6 @@ type Resolved = { task: TaskRecord } | { error: RichText };
 /** A resolved `[task/]run` argument; `ref` is how replies name the run (task part only outside the task's rooms). */
 type ResolvedRun = { task: TaskRecord; run: RunRecord; ref: string } | { error: RichText };
 
-/** The open question, as in the web UI: the newest manager question while no user message follows it. */
-function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
-  const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
-  if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
-  return q;
-}
-
 /**
  * The server-built head of an event's text (`ManagerService.event`): `<kind> for run <id> "<name>" (flow <id>): `, and
  * for `run_finished` the `status <s>` its detail starts with. Everything after the head is detail (request ids, tool
@@ -242,10 +236,6 @@ export function historyPage(task: { id: string; title: string }, messages: TaskM
 function splitFirst(arg: string): [string, string] {
   const m = /^(\S*)\s*([\s\S]*)$/.exec(arg)!;
   return [m[1]!, m[2]!.trim()];
-}
-
-function opError(op: OpError): string {
-  return "error" in op.body ? op.body.error : op.body.errors.join("; ");
 }
 
 /** A choice by 1-based number, id or label (case-insensitive, also copied as the bot shows it), as `!pick` and `!continue` take it. */
@@ -623,7 +613,7 @@ export class MatrixService {
           const run = this.deps.tasks.liveManagerRun(task);
           if (!run) return this.reply(roomId, line("The manager of ", taskName(task), " is not running."));
           const out = cancelRun(this.deps, run.id);
-          if (!out.ok) return this.reply(roomId, line(`That did not work: ${safe(opError(out), ERROR_MAX)}`));
+          if (!out.ok) return this.reply(roomId, line(`That did not work: ${safe(opErrorMessage(out), ERROR_MAX)}`));
           this.reply(roomId, line("Stopping the manager of ", taskName(task), "."));
         });
       case "pick":
@@ -866,7 +856,7 @@ export class MatrixService {
   }
 
   private runError(roomId: string, ref: string, err: OpError): void {
-    this.reply(roomId, line("That did not work for run ", code(ref), `: ${safe(opError(err), ERROR_MAX)}`));
+    this.reply(roomId, line("That did not work for run ", code(ref), `: ${safe(opErrorMessage(err), ERROR_MAX)}`));
   }
 
   private runOverview(task: TaskRecord, runId: string): RunOverview | undefined {

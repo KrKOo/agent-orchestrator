@@ -188,6 +188,14 @@ export class ManagerService {
   }
 
   /**
+   * The run's unanswered elicitations, oldest first. Apart from `openRequests`, which feeds the manager and the Matrix
+   * bridge: only the user answers elicitations.
+   */
+  openElicitations(runId: string): FormRequest[] {
+    return (this.unansweredRequestsOf([runId]).get(runId) ?? []).filter((e) => e.type === "acp.elicitation_request");
+  }
+
+  /**
    * The unanswered requests of each run that has any, forms included, oldest first, in one query. Only the
    * current attempt counts (a retry starts with the server's `run.status queued` event): an earlier attempt's requests
    * died with it.

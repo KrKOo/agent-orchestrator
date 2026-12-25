@@ -40,6 +40,7 @@ import { GiteaError } from "./gitea/api";
 import { GITEA_NOT_CONFIGURED, isTaskScratchWorkspace } from "./gitea/workspace";
 import { parsePullUrl } from "./github/api";
 import { neutralizeClosingKeywords, neutralizeMentions, stripClosingLines } from "./github/sanitize";
+import { opErrorMessage } from "./ops";
 import { getUpstreamIssue, giteaPullNumber, isMergeRefusal, parseIssueRef, repoApi } from "./repo-api";
 import {
   BUILTIN_FLOW_VERSION,
@@ -64,12 +65,6 @@ const STEP_OUTPUT_MAX = 4_000;
 
 /** Errors from the dispatch, returned to the manager agent as the tool result. */
 export class ManagerToolError extends Error {}
-
-/** Flattens a run-ops `OpError` body (`{error}` or `{errors}`) into one message. */
-function opErrorMessage(err: { body: { error?: string; errors?: string[] } }): string {
-  if (err.body.error !== undefined) return err.body.error;
-  return err.body.errors?.join("; ") ?? "operation failed";
-}
 
 /** The app graph pieces the run operations need (`run-ops.ts` takes them as `AppDeps`). */
 export type ManagerToolDeps = AppDeps;
