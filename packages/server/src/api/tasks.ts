@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import type { AppDeps } from "../deps";
 import { HandoffError, handoffPatch, taskHandoff } from "../handoff";
 import { TaskError } from "../tasks";
-import { issueMessages, readJson } from "./util";
+import { issueMessages, liftIdleTimeout, readJson } from "./util";
 
 export function taskRoutes(deps: AppDeps): Hono {
   const app = new Hono();
@@ -80,10 +80,8 @@ export function taskRoutes(deps: AppDeps): Hono {
 
   /** The patch of the same work, as a file. */
   app.get("/:id/handoff/patch", async (c) => {
-    // `Bun.serve` closes a request that is silent for 10 seconds, and Gitea may need minutes. Hono passes the server as
-    // `env`; `app.request()` in tests has none.
-    const server = c.env as { timeout?: (req: Request, seconds: number) => void } | undefined;
-    server?.timeout?.(c.req.raw, 0);
+    // Gitea may need minutes.
+    liftIdleTimeout(c);
     try {
       const { patch, patchFile } = await handoffPatch(deps, c.req.param("id")!, c.req.query("upstream"));
       return c.body(patch, 200, {

@@ -1,6 +1,6 @@
 // The user tools: every action of the web UI as a tool with a JSON Schema, on the same operations as the REST API. This
-// is the registry only; nothing serves it yet. No Hono and no MCP in here or in anything it imports, so whatever serves
-// it later stays exchangeable.
+// is the registry only; `../mcp.ts` serves it. No Hono and no MCP in here or in anything it imports, so whatever serves
+// it stays exchangeable.
 import { z } from "zod";
 import { HandoffError } from "../handoff";
 import { issueMessages } from "../ops";

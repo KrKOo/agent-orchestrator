@@ -17,3 +17,12 @@ export async function readJson(c: Context): Promise<JsonBody> {
 export function opError(c: Context, op: OpError): Response {
   return c.json(op.body, op.status);
 }
+
+/**
+ * `Bun.serve` closes a request that is silent for 10 seconds; this lifts the limit for one that may take longer. Hono
+ * passes the server as `env`; `app.request()` in tests has none.
+ */
+export function liftIdleTimeout(c: Context): void {
+  const server = c.env as { timeout?: (req: Request, seconds: number) => void } | undefined;
+  server?.timeout?.(c.req.raw, 0);
+}

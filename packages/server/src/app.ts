@@ -24,6 +24,7 @@ import { handleWebhook } from "./github/webhook";
 import { Hub } from "./hub";
 import { ManagerService } from "./manager";
 import { MatrixService } from "./matrix";
+import { registerMcp } from "./mcp";
 import { RunService } from "./runs";
 import { Scheduler } from "./scheduler";
 import { managerContext, startManagerRun, TaskService } from "./tasks";
@@ -217,6 +218,9 @@ export function createApp(deps: AppDeps): Hono {
       return c.json(res.body, res.status);
     });
   }
+
+  // Outside `/api/*`: it takes MCP tokens and never the session cookie.
+  registerMcp(app, deps);
 
   // Public like the rest of the web bundle: index.html loads it before any session exists.
   app.get("/theme.css", (c) => serveTheme(deps, getCookie(c, THEME_COOKIE)));
