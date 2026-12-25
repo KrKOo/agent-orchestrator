@@ -35,6 +35,29 @@ function offerModels(deps: AppDeps, ids: string[]): void {
   connectRunner(deps, "r1", caps({ models: ids.map((id) => ({ id, name: id })) }));
 }
 
+type Say = (text: string) => Promise<string[]>;
+const FIELDS = ["title", "description", "repo", "model", "merge", "answers", "automerge", "parallel"];
+
+/** Opens a draft titled X and goes to the question of `field`; returns that question. */
+async function openAt(say: Say, field: string): Promise<string> {
+  let [reply] = await say("!new X");
+  for (let i = 1; i < FIELDS.indexOf(field); i++) [reply] = await say("!skip");
+  expect(reply).toContain(`${FIELDS.indexOf(field) + 1}/8 · `);
+  return reply!;
+}
+
+/** Opens a draft titled X and goes to its review; returns that. */
+async function openReview(say: Say): Promise<string> {
+  await openAt(say, "parallel");
+  return (await say("!skip"))[0]!;
+}
+
+/** From the review: asks `field` again and answers it. */
+async function edit(say: Say, field: string, value: string): Promise<string> {
+  await say(field);
+  return (await say(value))[0]!;
+}
+
 /** Makes the next transaction fail, as a crash right before or after its commit would. */
 function crash(deps: AppDeps, when: "before commit" | "after commit"): void {
   const real = deps.db.transaction.bind(deps.db);
@@ -51,33 +74,42 @@ function crash(deps: AppDeps, when: "before commit" | "after commit"): void {
 }
 
 describe("Matrix task drafts", () => {
-  test("!new shows every setting and creates nothing; !create creates the task and binds the room", async () => {
+  test("asks one field at a time, reviews them, and !create creates the task and binds the room", async () => {
     const { deps, say } = setup({ taskSettings });
-    const [card] = await say("!new Fix the login\nIt fails on Safari.\nSee the logs.");
-    expect(deps.tasks.list(true)).toHaveLength(0);
-    for (const part of [
-      "Title: Fix the login",
-      "Description: It fails on Safari. See the logs.",
-      "Repo: acme/app",
-      `Model: ${MODEL}`,
-      "smol: anthropic/haiku",
-      "plan: openai/gpt-plan",
-      "Merge: auto – ",
-      "Answers: manager – ",
-      "Automerge: off – ",
-      "Parallel: 3 – ",
-      "!set <field> <value>",
-      "!create",
-      "!discard",
-    ]) {
-      expect(card).toContain(part);
+    withRepos(deps, [{ host: "github", github: "acme/lib" }], { status: "archived" });
+    offerModels(deps, [MODEL, "openai/gpt-5"]);
+    const path: [string, string[]][] = [
+      ["!new", ["Nothing is created before !create", "1/8 · Title", "Now: missing", "!discard"]],
+      ["Fix the login", ["✅ Title: Fix the login", "2/8 · Description", "Now: none", "!skip", "!back", "!create"]],
+      ["It fails on Safari.\nSee the logs.", ["✅ Description: It fails on Safari. See the logs.", "3/8 · Repo", "Now: acme/app", "2. acme/lib"]],
+      ["2, 1", ["✅ Repo: 2 repositories", "4/8 · Model", `1. ${MODEL} (current)`, "2. openai/gpt-5"]],
+      ["2", ["✅ Model: openai/gpt-5", "5/8 · Merge", "Now: auto", "2. integration – ", "3. direct – "]],
+      ["3", ["✅ Merge: direct", "6/8 · Answers", "Now: manager", "1. manager – ", "2. me – "]],
+      ["ME", ["✅ Answers: me", "7/8 · Automerge", "Now: off", "1. on – ", "2. off – "]],
+      ["1", ["✅ Automerge: on", "8/8 · Parallel", "Now: 3", "1 to 20"]],
+      ["2", ["✅ Parallel: 2", "Review", "1. Title: Fix the login", "2. Description: It fails", "3. Repo: 2 repositories", "4. Model: openai/gpt-5", "smol: anthropic/haiku", "plan: openai/gpt-plan", "5. Merge: direct", "6. Answers: me", "7. Automerge: on", "8. Parallel: 2", "Ready to create"]],
+    ];
+    for (const [text, parts] of path) {
+      const replies = await say(text);
+      expect(replies).toHaveLength(1);
+      for (const part of parts) expect(replies[0]).toContain(part);
+      expect(replies[0]!.match(/^\d\/8 · /gm) ?? []).toHaveLength(parts.includes("Review") ? 0 : 1);
     }
+    expect(deps.tasks.list(false)).toHaveLength(0);
     const [created] = await say("!create");
     expect(created).toContain('Created task "Fix the login"');
-    expect(created).toContain(`Model: ${MODEL}`);
+    expect(created).toContain("Model: openai/gpt-5");
     const [task] = deps.tasks.list(false);
     expect(deps.tasks.messages(task!.id).map((m) => m.text)).toEqual(["It fails on Safari.\nSee the logs."]);
-    expect(task!.settings).toEqual(deps.config.matrix!.taskSettings!);
+    expect(task!.settings).toEqual({
+      repos: [{ host: "github", github: "acme/lib" }, { host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
+      merge: "direct",
+      interventions: "user",
+      autoMergeFinal: true,
+      maxParallelRuns: 2,
+      managerModels: { ...taskSettings.managerModels, model: "openai/gpt-5" },
+      allowNetworkModes: ["gateway_only", "allowlist"],
+    });
     expect(deps.db.select().from(schema.matrixRooms).get()).toMatchObject({ roomId: ROOM, taskId: task!.id });
     expect(stored(deps)).toBeUndefined();
     // The draft is gone: plain text goes to the manager again.
@@ -85,21 +117,131 @@ describe("Matrix task drafts", () => {
     expect(deps.tasks.messages(task!.id)).toHaveLength(2);
   });
 
-  test("!new without a title asks for one; the next text is the title, later ones the description", async () => {
+  test("!new takes the title and the description, and starts at the first question they do not answer", async () => {
     const { deps, say } = setup({ taskSettings });
-    const [card] = await say("!new");
-    expect(card).toContain("title: missing. Send it as your next message.\nTo fix: !set title <text>");
-    const [refused] = await say("!create");
-    expect(refused).toContain("title: missing. Send it as your next message.\nTo fix: !set title <text>");
-    expect(stored(deps)).toBeDefined();
-    expect((await say("Fix the login"))[0]).toContain("went to the draft: title.");
-    expect((await say("first"))[0]).toContain("went to the draft: description.");
-    await say("second");
-    expect(deps.tasks.list(true)).toHaveLength(0);
+    const [one] = await say("!new Fix the login");
+    expect(one).toContain("✅ Title: Fix the login");
+    expect(one).toContain("2/8 · Description");
+    await say("!discard");
+    const [both] = await say("!new Fix the login\nIt fails.\nSee the logs.");
+    expect(both).toContain("✅ Description: It fails. See the logs.");
+    expect(both).toContain("3/8 · Repo");
+    // The defaults are fine: no more answers needed.
     await say("!create");
     const [task] = deps.tasks.list(false);
-    expect(task!.title).toBe("Fix the login");
-    expect(deps.tasks.messages(task!.id)[0]!.text).toBe("first\n\nsecond");
+    expect(task!.settings).toEqual(deps.config.matrix!.taskSettings!);
+    expect(deps.tasks.messages(task!.id)[0]!.text).toBe("It fails.\nSee the logs.");
+  });
+
+  test("!skip keeps every default but not a missing title; !create asks for that too", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await say("!new");
+    const [refused] = await say("!skip");
+    expect(refused).toContain("cannot be skipped");
+    expect(refused).toContain("1/8 · Title");
+    await say("Fix it");
+    for (const field of FIELDS.slice(2)) expect((await say("!skip"))[0]!.toLowerCase()).toContain(`/8 · ${field}`);
+    expect((await say("!skip"))[0]).toContain("Review");
+    await say("!create");
+    expect(deps.tasks.list(false)[0]!.settings).toEqual(deps.config.matrix!.taskSettings!);
+
+    await say("!new");
+    const [missing] = await say("!create");
+    expect(missing).toContain("not created");
+    expect(missing).toContain("1/8 · Title");
+    expect(deps.tasks.list(false)).toHaveLength(1);
+    expect((await say("Second"))[0]).toContain("Review");
+    await say("!create");
+    expect(deps.tasks.list(false).map((t) => t.title).sort()).toEqual(["Fix it", "Second"]);
+  });
+
+  test("the title and the description are literal; a title with more lines fills both", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await say("!new");
+    expect((await say("3"))[0]).toContain("✅ Title: 3");
+    expect((await say("skip"))[0]).toContain("✅ Description: skip");
+    expect(stored(deps)).toMatchObject({ title: "3", description: "skip", question: "repo" });
+    await say("!discard");
+    await say("!new");
+    const [both] = await say("Title\n\n2\nmore");
+    expect(both).toContain("3/8 · Repo");
+    expect(stored(deps)).toMatchObject({ title: "Title", description: "2\nmore" });
+    // A new answer replaces the old one.
+    expect((await say("!back"))[0]).toContain("Now: 2 more");
+    await say("other");
+    expect(stored(deps)!.description).toBe("other");
+  });
+
+  test("!back returns to the previous question, and stays at the first one", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await openAt(say, "merge");
+    await say("direct");
+    const [merge] = await say("!back");
+    expect(merge).toContain("5/8 · Merge");
+    expect(merge).toContain("Now: direct");
+    for (const field of ["Model", "Repo", "Description", "Title"]) expect((await say("!back"))[0]).toContain(`/8 · ${field}`);
+    const [first] = await say("!back");
+    expect(first).toContain("first question");
+    expect(first).toContain("1/8 · Title");
+    expect((await say("Renamed"))[0]).toContain("2/8 · Description");
+    expect(stored(deps)).toMatchObject({ title: "Renamed", merge: "direct" });
+  });
+
+  test("the review asks one field again, by number or name, and comes back", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await openReview(say);
+    expect((await say("5"))[0]).toContain("5/8 · Merge");
+    const [changed] = await say("direct");
+    expect(changed).toContain("Review");
+    expect(changed).toContain("5. Merge: direct");
+    expect((await say("Parallel"))[0]).toContain("8/8 · Parallel");
+    expect((await say("nope"))[0]).toContain("8/8 · Parallel");
+    expect((await say("5"))[0]).toContain("8. Parallel: 5");
+    const before = stored(deps)!;
+    for (const command of ["!skip", "!back"]) {
+      await say("merge");
+      expect((await say(command))[0]).toContain("Review");
+      // There is no question to leave at the review itself.
+      expect((await say(command))[0]).toContain("Review");
+    }
+    for (const other of ["0", "9", "looks good"]) {
+      const [hint] = await say(other);
+      expect(hint).toContain("Nothing changed");
+      expect(hint).toContain("5 merge");
+    }
+    expect({ ...stored(deps), updatedAt: 0 }).toEqual({ ...before, updatedAt: 0 });
+    // A longer title must not take the place of the description.
+    await edit(say, "description", "keep me");
+    expect(await edit(say, "title", "x".repeat(201))).toContain("at most 200");
+    expect(stored(deps)).toMatchObject({ title: "X", description: "keep me", question: "title" });
+  });
+
+  test("!set is an unknown command; !skip and !back need a draft", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await say("!new X");
+    const before = stored(deps);
+    expect((await say("!set merge direct"))[0]).toContain("Unknown command !set");
+    expect(stored(deps)).toEqual(before);
+    await say("!discard");
+    for (const cmd of ["!skip", "!back"]) expect((await say(cmd))[0]).toContain("No draft is open");
+  });
+
+  test("a draft of the version without questions goes on at the review, or at its missing title", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const old = (title: string) => {
+      const { question: _, toReview: __, repoList: ___, ...draft } = stored(deps)!;
+      putDraft(deps, JSON.stringify({ ...draft, title, merge: "direct" }));
+    };
+    await say("!new X");
+    old("X");
+    expect((await say("more detail"))[0]).toContain("this is the review");
+    expect((await say("!new"))[0]).toContain("5. Merge: direct");
+    expect((await say("3"))[0]).toContain("3/8 · Repo");
+    expect((await say("1"))[0]).toContain("Review");
+    old("");
+    expect((await say("The title"))[0]).toContain("1. Title: The title");
+    await say("!create");
+    expect(deps.tasks.list(false)[0]).toMatchObject({ title: "The title", settings: { merge: "direct" } });
   });
 
   test("without a description the title is the first message; a first line too long for a title is kept whole", async () => {
@@ -117,29 +259,38 @@ describe("Matrix task drafts", () => {
   test("a title needs a visible character", async () => {
     const { deps, say } = setup({ taskSettings });
     for (const blank of ["\u202E", "\u200B", "\u3164"]) {
-      expect((await say(`!new ${blank}`))[0]).toContain("title: missing");
+      expect((await say(`!new ${blank}`))[0]).toContain("1/8 · Title");
       const before = stored(deps);
-      expect((await say(blank))[0]).toContain("no visible characters");
-      expect((await say(`!set title ${blank}`))[0]).toContain("Not changed");
+      const [refused] = await say(blank);
+      expect(refused).toContain("needs visible characters");
+      expect(refused).toContain("1/8 · Title");
       expect(stored(deps)).toEqual(before);
-      expect((await say("!create"))[0]).toContain("title: missing");
+      await say("Real title");
+      expect((await say(blank))[0]).toContain("no visible characters");
+      expect(stored(deps)).toMatchObject({ title: "Real title", description: "", question: "description" });
       await say("!discard");
     }
     await say("!new \u200B\nReal title\ndetails");
     expect(stored(deps)).toMatchObject({ title: "Real title", description: "details" });
   });
 
-  test("in a bound room text goes to the draft, not to the manager, and other commands keep working", async () => {
+  test("in a bound room answers do not reach the manager, and other commands keep working", async () => {
     const { deps, svc, say } = setup({ taskSettings });
     const id = addTask(deps, { title: "Old task" });
     svc.bind(ROOM, id);
-    expect((await say("!new Next thing"))[0]).toContain('This room follows "Old task"');
+    const [start] = await say("!new Next thing");
+    expect(start).toContain('This room follows "Old task"');
+    expect(start).toContain("does not reach its manager");
     const [reply] = await say("more detail");
-    expect(reply).toContain("went to the draft");
-    expect(reply).toContain('not sent to the manager of "Old task"');
+    expect(reply).toContain("✅ Description: more detail");
+    expect(reply).not.toContain("Old task");
+    await say("nonsense");
     expect(deps.tasks.messages(id)).toHaveLength(0);
+    const before = stored(deps);
     expect((await say("!status"))[0]).toContain("Old task");
-    expect((await say(`!use ${id}`))[0]).toContain("A draft is open here");
+    expect((await say("!tasks"))[0]).toContain("Old task");
+    expect((await say(`!use ${id}`))[0]).toContain("what you write answers its questions");
+    expect(stored(deps)).toEqual(before);
     // Drafts are per room.
     svc.bind("!other:ex.org", id);
     expect(await say("hello", ALICE, "!other:ex.org")).toEqual([]);
@@ -150,17 +301,17 @@ describe("Matrix task drafts", () => {
 
   test("a second !new keeps the open draft; !discard drops it", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new First");
+    await say("!new First\ndetails");
     const before = stored(deps);
     const [reply] = await say("!new Second");
     expect(reply).toContain("already open");
-    expect(reply).toContain("Title: First");
+    expect(reply).toContain("3/8 · Repo");
     expect(reply).toContain("!discard");
     expect(stored(deps)).toEqual(before);
     expect((await say("!discard"))[0]).toContain('"First"');
     expect(stored(deps)).toBeUndefined();
     expect(deps.tasks.list(true)).toHaveLength(0);
-    for (const cmd of ["!discard", "!create", "!set merge auto"]) expect((await say(cmd))[0]).toContain("No draft is open");
+    for (const cmd of ["!discard", "!create"]) expect((await say(cmd))[0]).toContain("No draft is open");
     expect((await say("!new Second"))[0]).toContain("Title: Second");
   });
 
@@ -180,7 +331,7 @@ describe("Matrix task drafts", () => {
 
   test("without taskSettings nothing can be drafted", async () => {
     const { deps, say } = setup();
-    for (const text of ["!new X", "!set merge auto", "!create", "!create X", "!discard", "hello", "!tasks"]) {
+    for (const text of ["!new X", "!skip", "!back", "!create", "!create X", "!discard", "hello", "!tasks"]) {
       const [reply] = await say(text);
       expect(reply).toContain("matrix.taskSettings");
       expect(reply).not.toContain("!new");
@@ -192,7 +343,8 @@ describe("Matrix task drafts", () => {
   test("user text stays on its line and cannot open a code block", async () => {
     const { say, sent } = setup({ taskSettings });
     await say("!new ``` <b>x</b> \u202Eabc @room\n```\ncode");
-    await say("!set merge ```");
+    await say("```");
+    await say("!back");
     await say("```\nmore");
     await say("!create");
     await say("a\u202Eb shortcut", ALICE, "!other:ex.org");
@@ -205,104 +357,80 @@ describe("Matrix task drafts", () => {
   });
 });
 
-describe("!set", () => {
-  test("alone shows all fields with their allowed values", async () => {
-    const { say } = setup({ taskSettings });
-    await say("!new X");
-    const [all] = await say("!set");
-    for (const f of ["title", "description", "repo", "model", "merge", "answers", "automerge", "parallel"]) expect(all).toContain(`!set ${f}`);
-    // Copies and Gitea need a configured Gitea.
-    expect(all).not.toContain("copy:");
-    expect((await say("!set colour red"))[0]).toContain("Fields: title, description");
-  });
-
-  const valid: [string, Record<string, unknown>][] = [
-    ["title New title", { title: "New title" }],
-    ["description one\ntwo", { description: "one\ntwo" }],
-    ["merge Direct", { merge: "direct" }],
-    ["merge integration", { merge: "integration" }],
-    ["answers me", { interventions: "user" }],
-    ["automerge on", { autoMergeFinal: true }],
-    ["parallel 20", { maxParallelRuns: 20 }],
-  ];
-  test.each(valid)("!set %s", async (args, expected) => {
+describe("answers", () => {
+  test.each([
+    ["title", "New title", { title: "New title" }],
+    ["description", "one\ntwo", { description: "one\ntwo" }],
+    ["merge", "Direct", { merge: "direct" }],
+    ["merge", "2", { merge: "integration" }],
+    ["answers", "me", { interventions: "user" }],
+    ["answers", "2", { interventions: "user" }],
+    ["automerge", "On", { autoMergeFinal: true }],
+    ["automerge", "1", { autoMergeFinal: true }],
+    ["parallel", "20", { maxParallelRuns: 20 }],
+    ["parallel", "1", { maxParallelRuns: 1 }],
+  ])("%s takes %p", async (field, value, expected) => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new X\nold description");
-    expect((await say(`!set ${args}`))[0]).toContain("Draft changed");
+    await openReview(say);
+    expect(await edit(say, field, value)).toContain("✅ ");
     expect(stored(deps)).toMatchObject(expected);
   });
 
   test.each([
-    ["merge auto", { merge: "auto" }],
-    ["answers manager", { interventions: "manager" }],
-    ["automerge off", { autoMergeFinal: false }],
-    ["parallel 1", { maxParallelRuns: 1 }],
-  ])("!set %s changes a different default", async (args, expected) => {
+    ["merge", "auto", { merge: "auto" }],
+    ["answers", "manager", { interventions: "manager" }],
+    ["automerge", "off", { autoMergeFinal: false }],
+    ["automerge", "2", { autoMergeFinal: false }],
+  ])("%s takes %p over a different default", async (field, value, expected) => {
     const defaults = { merge: "direct", interventions: "user", autoMergeFinal: true, maxParallelRuns: 9 };
     const { deps, say } = setup({ taskSettings: { ...taskSettings, ...defaults } });
-    await say("!new X");
+    await openReview(say);
     expect(stored(deps)).toMatchObject(defaults);
-    expect((await say(`!set ${args}`))[0]).toContain("Draft changed");
+    await edit(say, field, value);
     expect(stored(deps)).toMatchObject({ ...defaults, ...expected });
   });
 
-  const invalid: [string, string][] = [
-    [`title ${"x".repeat(201)}`, "at most 200"],
-    ["title a\nb", "one line"],
-    [`description ${"x".repeat(20_001)}`, "at most 20000"],
-    ["merge squash", "• integration"],
-    ["answers bob", "• me"],
-    ["automerge maybe", "• off"],
-    ["parallel 0", "1 to 20"],
-    ["parallel 21", "1 to 20"],
-    ["parallel 2.5", "1 to 20"],
-    ["repo 9", "Known repositories"],
-    ["repo nonsense", "owner/name"],
-    ["repo ../x", "owner/name"],
-    ["repo acme/lib acme/lib", "acme/lib is named more than once"],
+  test.each([
+    ["description", "x".repeat(20_001), "at most 20000"],
+    ["merge", "squash", "2. integration"],
+    ["merge", "4", "none of the choices"],
+    ["merge", "0", "none of the choices"],
+    ["answers", "bob", "2. me"],
+    ["automerge", "maybe", "2. off"],
+    ["parallel", "0", "1 to 20"],
+    ["parallel", "21", "1 to 20"],
+    ["parallel", "2.5", "1 to 20"],
+    ["repo", "9", "no number 9"],
+    ["repo", "nonsense", "owner/name"],
+    ["repo", "../x", "owner/name"],
+    ["repo", "acme/lib acme/lib", "acme/lib is named more than once"],
     // Also with a local clone, which `TaskSettings` alone would accept twice.
-    ["repo 1 1", "acme/app is named more than once"],
-    ["repo 1 ACME/app", "named more than once"],
-    ["repo ,", "at least one"],
-    [`repo ${Array.from({ length: 11 }, (_, i) => `acme/r${i}`).join(" ")}`, "at most 10 repositories"],
-    ["repo gitea:orch/app", "Gitea is not configured"],
-    ["repo copy:up/lib", "Gitea is not configured"],
-  ];
-  test.each(invalid)("!set %p is refused with what is allowed", async (args, hint) => {
+    ["repo", "1 1", "acme/app is named more than once"],
+    ["repo", "1 ACME/app", "named more than once"],
+    ["repo", ",", "at least one"],
+    ["repo", Array.from({ length: 11 }, (_, i) => `acme/r${i}`).join(" "), "at most 10 repositories"],
+    ["repo", "gitea:orch/app", "Gitea is not configured"],
+    ["repo", "copy:up/lib", "Gitea is not configured"],
+  ])("%s refuses %p, says why and asks again", async (field, value, hint) => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new X");
+    // Copies and Gitea need a configured Gitea.
+    expect(await openAt(say, field)).not.toContain("copy:");
     const before = stored(deps);
-    const [reply] = await say(`!set ${args}`);
+    const [reply] = await say(value);
     expect(reply).toContain("Not changed");
     expect(reply).toContain(hint);
-    expect(stored(deps)).toMatchObject(before!);
-  });
-
-  test("the description limit also holds for added text", async () => {
-    const { deps, say } = setup({ taskSettings });
-    await say(`!new X\n${"x".repeat(19_990)}`);
-    const before = stored(deps);
-    expect((await say("more than ten characters"))[0]).toContain("does not fit");
+    expect(reply!.toLowerCase()).toContain(`${FIELDS.indexOf(field) + 1}/8 · ${field}`);
     expect(stored(deps)).toEqual(before);
   });
 
-  test("the chosen settings reach the task; the others come from taskSettings", async () => {
+  test("a title whose further lines are too long for a description is refused", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new X");
-    for (const args of ["merge direct", "answers me", "automerge on", "parallel 7", "repo acme/lib, acme/app", "model openai/other"]) await say(`!set ${args}`);
-    await say("!create");
-    expect(deps.tasks.list(false)[0]!.settings).toEqual({
-      repos: [{ host: "github", github: "acme/lib" }, { host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" }],
-      merge: "direct",
-      interventions: "user",
-      autoMergeFinal: true,
-      maxParallelRuns: 7,
-      managerModels: { ...taskSettings.managerModels, model: "openai/other" },
-      allowNetworkModes: ["gateway_only", "allowlist"],
-    });
+    await say("!new");
+    expect((await say(`Title\n${"x".repeat(20_001)}`))[0]).toContain("at most 20000");
+    expect(stored(deps)).toMatchObject({ title: "", description: "", question: "title" });
   });
 
-  test("!set repo lists known repositories once; another task's copy is offered as a copy of its upstream", async () => {
+  test("repo lists known repositories once; another task's copy is offered as a copy of its upstream", async () => {
     const { deps, say } = setup({ taskSettings }, { gitea: GITEA });
     const copy = `orch/copy-${"0".repeat(26)}-up-lib-0123456789`;
     withRepos(deps, [
@@ -313,62 +441,60 @@ describe("!set", () => {
       // The same kind of copy, listed without what it is a copy of.
       { host: "gitea", github: `orch/copy-${"1".repeat(26)}-up-other-0123456789` },
     ]);
-    await say("!new X");
-    const [list] = await say("!set repo");
-    expect(list!.match(/^\d+\. \S+/gm)).toEqual(["1. acme/app", "2. copy:up/lib", "3. gitea:orch/tools"]);
+    const list = await openAt(say, "repo");
+    expect(list.match(/^\d+\. \S+/gm)).toEqual(["1. acme/app", "2. copy:up/lib", "3. gitea:orch/tools"]);
     expect(list).not.toContain(copy);
     // Numbers mean the list as shown, also when other repositories became known since.
     withRepos(deps, [{ host: "github", github: "acme/newer" }]);
-    await say("!set repo 2 1");
+    await say("2 1");
     expect(stored(deps)!.repos).toEqual([
       { host: "github", github: "up/lib", copy: true },
       { host: "github", github: "acme/app", localPath: "/Users/me/Documents/repo" },
     ]);
-    expect((await say("!set repo gitea:other/x"))[0]).toContain("not in the configured Gitea organization");
-    await say("!set repo gitea:orch/new");
+    await say("!back");
+    expect((await say("gitea:other/x"))[0]).toContain("not in the configured Gitea organization");
+    await say("gitea:orch/new");
     expect(stored(deps)!.repos).toEqual([{ host: "gitea", github: "orch/new" }]);
   });
 
   test("a repository and its copy are separate entries, also from archived tasks, but one choice", async () => {
     const { deps, say } = setup({ taskSettings }, { gitea: GITEA });
     withRepos(deps, [{ host: "gitea", github: "orch/x", upstream: "up/lib" }], { status: "archived" });
-    await say("!new X");
-    await say("!set repo up/lib");
+    await openAt(say, "repo");
+    await say("up/lib");
     expect(stored(deps)!.repos).toEqual([{ host: "github", github: "up/lib" }]);
     withRepos(deps, [{ host: "github", github: "up/lib", localPath: "/c/lib" }], { updatedAt: 1 });
-    const [list] = await say("!set repo");
+    const [list] = await say("!back");
     expect(list!.match(/^\d+\. \S+/gm)).toEqual(["1. acme/app", "2. copy:up/lib", "3. up/lib"]);
-    expect((await say("!set repo 2 3"))[0]).toContain("named more than once");
+    expect((await say("2 3"))[0]).toContain("named more than once");
   });
 
   test("a refused number shows a list, and later numbers mean that one", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new X");
-    await say("!set repo");
+    await openAt(say, "repo");
     withRepos(deps, [{ host: "github", github: "acme/newer" }]);
-    expect((await say("!set repo 9"))[0]).toContain("2. acme/newer");
+    expect((await say("9"))[0]).toContain("2. acme/newer");
     withRepos(deps, [{ host: "github", github: "acme/newest" }], { updatedAt: Date.now() + 60_000 });
-    await say("!set repo 2");
+    await say("2");
     expect(stored(deps)!.repos).toEqual([{ host: "github", github: "acme/newer" }]);
 
     offerModels(deps, ["openai/gpt-5", "openai/gpt-5-mini", MODEL]);
-    await say("!set model gpt");
-    expect((await say("!set model 9"))[0]).toContain("3. openai/gpt-5-mini");
-    await say("!set model 3");
+    await say("gpt");
+    expect((await say("9"))[0]).toContain("3. openai/gpt-5-mini");
+    await say("3");
     expect(stored(deps)!.model).toBe("openai/gpt-5-mini");
   });
 
   test("a repository past the shown list keeps its local clone when named", async () => {
     const { deps, say } = setup({ taskSettings });
     for (let i = 0; i < 40; i++) withRepos(deps, [{ host: "github", github: `acme/r${i}`, localPath: `/c/r${i}` }], { updatedAt: 1000 + i });
-    await say("!new X");
-    const [list] = await say("!set repo");
-    expect(list!.match(/^\d+\. /gm)).toHaveLength(DRAFT_LIST_MAX);
+    const list = await openAt(say, "repo");
+    expect(list.match(/^\d+\. /gm)).toHaveLength(DRAFT_LIST_MAX);
     expect(list).toContain("and 11 more");
     expect(list).not.toContain("acme/r0 ");
-    await say("!set repo acme/r0");
+    expect((await say("31"))[0]).toContain("no number 31");
+    await say("acme/r0");
     expect(stored(deps)!.repos).toEqual([{ host: "github", github: "acme/r0", localPath: "/c/r0" }]);
-    expect((await say("!set repo 31"))[0]).toContain("no number 31");
   });
 
   test.each([
@@ -382,11 +508,10 @@ describe("!set", () => {
     withRepos(deps, [repo("shared")], { createdBy: owner, updatedAt: 4 });
     withRepos(deps, [repo("shared", "/own/shared")], { createdBy: owner, updatedAt: 3 });
     withRepos(deps, [repo("shared", "/own/older"), repo("app", "/own/app")], { createdBy: owner, updatedAt: 2 });
-    await say("!new X");
-    const [list] = await say("!set repo");
+    const list = await openAt(say, "repo");
     expect(list).toContain("2. acme/shared – GitHub, local clone /own/shared\n3. acme/foreign – GitHub, cloned by the runner\n");
     expect(list).not.toContain("/other/");
-    await say("!set repo acme/shared acme/foreign acme/app");
+    await say("acme/shared acme/foreign acme/app");
     // What `taskSettings` says about a repository stands, whatever the tasks have.
     expect(stored(deps)!.repos).toEqual([repo("shared", "/own/shared"), repo("foreign"), repo("app", "/Users/me/Documents/repo")]);
   });
@@ -396,11 +521,11 @@ describe("!set", () => {
     const repo = (name: string, localPath?: string) => ({ host: "github" as const, github: `acme/${name}`, ...(localPath ? { localPath } : {}) });
     withRepos(deps, [repo("foreign", "/other/foreign"), repo("shared", "/other/shared")], { createdBy: "password" });
     withRepos(deps, [repo("shared", "/own/shared")], { createdBy: null });
-    await say("!new X");
+    await openAt(say, "repo");
     // As a server that still offered every task's clones saved it; no task has "gone" anymore.
     const repoList = [repo("foreign", "/other/foreign"), repo("shared", "/other/shared"), repo("gone", "/other/gone"), repo("app", "/Users/me/Documents/repo")];
     putDraft(deps, JSON.stringify({ ...stored(deps), repoList }));
-    await say("!set repo 1 2 3 4");
+    await say("1 2 3 4");
     expect(stored(deps)!.repos).toEqual([repo("foreign"), repo("shared", "/own/shared"), repo("gone"), repo("app", "/Users/me/Documents/repo")]);
   });
 
@@ -410,10 +535,10 @@ describe("!set", () => {
     withRepos(deps, [repo("foreign", "/other/foreign"), repo("shared", "/other/shared")], { createdBy: "password", updatedAt: 5 });
     withRepos(deps, [repo("shared", "/own/shared"), repo("mine", "/own/newer")], { createdBy: null, updatedAt: 4 });
     withRepos(deps, [repo("mine", "/own/older")], { createdBy: null, updatedAt: 3 });
-    await say("!new X");
+    await openAt(say, "repo");
     const repos = [repo("foreign", "/other/foreign"), repo("shared", "/other/shared"), repo("mine", "/own/older"), repo("app", "/Users/me/Documents/repo")];
     putDraft(deps, JSON.stringify({ ...stored(deps), repos }));
-    const [card] = await say("!set");
+    const [card] = await say("!new");
     expect(card).not.toContain("/other/");
     expect(card).toContain("acme/foreign – GitHub, cloned by the runner");
     const before = new Set(deps.tasks.list(true).map((t) => t.id));
@@ -426,11 +551,11 @@ describe("!set", () => {
     const { say, sent } = setup({ taskSettings });
     await say("!new See https://evil.test\nask @bob:ex.org");
     const card = sent.at(-1)!;
-    expect(card.formatted_body).toContain("Repo: <code>acme/app</code> – GitHub, local clone <code>/Users/me/Documents/repo</code>");
-    expect(card.formatted_body).toContain("<code>!create</code> – create the task");
+    expect(card.formatted_body).toContain("Now: <code>acme/app</code> – GitHub, local clone <code>/Users/me/Documents/repo</code>");
+    expect(card.formatted_body).toContain("<code>!create</code> creates the task now");
     for (const text of [card.body, card.formatted_body!]) expect(text).not.toMatch(/https:\/\/evil|@bob:/);
     // A name is copied into commands: nothing invisible may be in it.
-    await say("!set repo acme/site.js");
+    await say("acme/site.js");
     expect(sent.at(-1)!.body).toContain("Repo: acme/site.js – GitHub");
   });
 
@@ -445,8 +570,8 @@ describe("!set", () => {
   test("a very long repository name is shortened in replies", async () => {
     const { say, sent } = setup({ taskSettings }, { gitea: GITEA });
     const name = "y".repeat(30_000);
-    await say("!new X");
-    for (const text of [`!set repo acme/${name}`, "!set", `!set repo gitea:other/${name}`, `!set repo a/${name} a/${name}`, "!create"]) {
+    await openAt(say, "repo");
+    for (const text of [`gitea:other/${name}`, `a/${name} a/${name}`, `acme/${name}`, "!back", "!create"]) {
       const replies = await say(text);
       expect(replies).toHaveLength(1);
       expect(replies[0]!.length).toBeLessThan(3000);
@@ -459,8 +584,8 @@ describe("!set", () => {
     // No network: the copy only has to be requested.
     const started: string[] = [];
     deps.copies.start = (_task, upstream) => void started.push(upstream);
-    await say("!new X");
-    await say("!set repo copy:up/lib");
+    await openAt(say, "repo");
+    await say("copy:up/lib");
     expect((await say("!create"))[0]).toContain("Repository: copy:up/lib");
     const task = deps.tasks.get(deps.tasks.list(false)[0]!.id)!;
     expect(task.settings.repos[0]).toMatchObject({ host: "gitea", upstream: "up/lib" });
@@ -469,80 +594,83 @@ describe("!set", () => {
     for (const s of sent) expect(s.body).not.toContain(GITEA.token);
   });
 
-  test("!set model takes a number, an id or a unique part of one, from online runners", async () => {
+  test("model takes a number, an id or a unique part of one, from online runners", async () => {
     const { deps, say } = setup({ taskSettings });
     offerModels(deps, ["openai/gpt-5", "openai/gpt-5-mini", MODEL]);
-    await say("!new X");
-    const [list] = await say("!set model");
-    expect(list).toContain(`1. ${MODEL} (current)\n2. openai/gpt-5\n3. openai/gpt-5-mini`);
-    await say("!set model 3");
+    await openReview(say);
+    expect((await say("model"))[0]).toContain(`1. ${MODEL} (current)\n2. openai/gpt-5\n3. openai/gpt-5-mini`);
+    await say("3");
     expect(stored(deps)!.model).toBe("openai/gpt-5-mini");
-    await say("!set model openai/gpt-5");
+    await edit(say, "model", "openai/gpt-5");
     expect(stored(deps)!.model).toBe("openai/gpt-5");
-    await say("!set model SONNET");
+    await edit(say, "model", "SONNET");
     expect(stored(deps)!.model).toBe(MODEL);
 
-    expect((await say("!set model gpt"))[0]).toContain("fits several models");
-    expect((await say("!set model llama"))[0]).toContain("Not changed");
-    expect((await say("!set model 4"))[0]).toContain("no number 4");
+    expect(await edit(say, "model", "gpt")).toContain("fits several models");
+    expect((await say("llama"))[0]).toContain("Not changed");
+    expect((await say("4"))[0]).toContain("no number 4");
     expect(stored(deps)!.model).toBe(MODEL);
     // The numbers are those of the last list, here the narrowed one.
-    await say("!set model gpt");
-    await say("!set model 1");
+    await say("gpt");
+    await say("1");
     expect(stored(deps)!.model).toBe("openai/gpt-5");
   });
 
   test("a long model list is cut, and a number it did not show is refused", async () => {
     const { deps, say } = setup({ taskSettings });
     offerModels(deps, Array.from({ length: 80 }, (_, i) => `p/model-${100 + i}`));
-    await say("!new X");
-    const [list] = await say("!set model");
-    expect(list!.match(/^\d+\. /gm)).toHaveLength(DRAFT_LIST_MAX);
+    const list = await openAt(say, "model");
+    expect(list.match(/^\d+\. /gm)).toHaveLength(DRAFT_LIST_MAX);
     expect(list).toContain("and 50 more");
-    expect((await say("!set model 31"))[0]).toContain("no number 31");
-    await say("!set model 179");
+    expect((await say("31"))[0]).toContain("no number 31");
+    await say("179");
     expect(stored(deps)!.model).toBe(MODEL);
-    await say("!set model model-179");
+    await say("model-179");
     expect(stored(deps)!.model).toBe("p/model-179");
   });
 
   test("with no runner online an exact id is accepted as not checked", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new X");
-    expect((await say("!set model"))[0]).toContain("No online runner");
-    expect((await say("!set model openai/gpt-5"))[0]).toContain("not checked");
-    expect(stored(deps)!.model).toBe("openai/gpt-5");
-    for (const bad of ["2", "the good one"]) expect((await say(`!set model ${bad}`))[0]).toContain("Not changed");
+    expect(await openAt(say, "model")).toContain("No online runner");
+    for (const bad of ["2", "the good one"]) expect((await say(bad))[0]).toContain("Not changed");
+    expect((await say("openai/gpt-5"))[0]).toContain("not checked");
     expect(stored(deps)!.model).toBe("openai/gpt-5");
   });
 });
 
 describe("draft errors and durability", () => {
-  test("a refused !create names the field and its command and keeps the draft", async () => {
+  test("a refused !create keeps the draft, asks for the field at fault and returns to the review", async () => {
     const unusable = setup({ taskSettings: { ...taskSettings, repos: [{ host: "gitea", github: "orch/app" }] } });
     await unusable.say("!new X");
     const [reply] = await unusable.say("!create");
-    expect(reply).toContain("repo: gitea:orch/app: Gitea is not configured");
-    expect(reply).toContain("!set repo");
-    expect(stored(unusable.deps)).toBeDefined();
+    expect(reply).toContain("Repo: gitea:orch/app: Gitea is not configured");
+    expect(reply).toContain("3/8 · Repo");
+    // Left as it is, the review names the problem.
+    const [review] = await unusable.say("!skip");
+    expect(review).toContain("⚠️ Repo: gitea:orch/app: Gitea is not configured");
+    expect(review).toContain("Reply 3 to change it");
+    expect(review).not.toContain("Ready to create");
 
     // Refused by `TaskService.create` itself: another task's unfinished copy.
     const { deps, say } = setup({ taskSettings }, { gitea: GITEA });
-    await say("!new X");
+    await openAt(say, "repo");
     // A name that reads like a model setting of the flow.
-    await say(`!set repo gitea:orch/copy-${"0".repeat(26)}-acme-harness-0123456789`);
+    await say(`gitea:orch/copy-${"0".repeat(26)}-acme-harness-0123456789`);
     const [refused] = await say("!create");
-    expect(refused).toContain("repo: Repository orch/copy-");
-    expect(refused).toContain("To fix: !set repo");
+    expect(refused).toContain("Repo: Repository orch/copy-");
+    expect(refused).toContain("3/8 · Repo");
     expect(deps.tasks.list(true)).toHaveLength(0);
-    await say("!set repo acme/app");
+    expect((await say("acme/app"))[0]).toContain("Review");
     await say("!create");
     expect(deps.tasks.list(true)).toHaveLength(1);
   });
 
-  test("a draft survives a restart; a malformed one counts as none", async () => {
+  test("a draft survives a restart with its open question; a malformed one counts as none", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new Fix the login");
+    await say("!new Fix the login\ndetails");
+    withRepos(deps, [{ host: "github", github: "acme/lib" }], { status: "archived" });
+    await say("!new");
+    withRepos(deps, [{ host: "github", github: "acme/newer" }], { status: "archived", updatedAt: Date.now() + 60_000 });
     const sent: string[] = [];
     const restarted = new MatrixService(deps, {
       fetch: (async (_url: unknown, init: RequestInit) => {
@@ -550,7 +678,12 @@ describe("draft errors and durability", () => {
         return Response.json({ event_id: "$x" });
       }) as unknown as typeof fetch,
     });
-    await restarted.handleMessage({ roomId: ROOM, eventId: "$after", sender: ALICE, body: "!create", msgtype: "m.text" });
+    await restarted.handleMessage({ roomId: ROOM, eventId: "$after1", sender: ALICE, body: "2", msgtype: "m.text" });
+    await restarted.flush();
+    expect(sent.join()).toContain("4/8 · Model");
+    // The number still means the list shown before the restart.
+    expect(stored(deps)!.repos).toEqual([{ host: "github", github: "acme/lib" }]);
+    await restarted.handleMessage({ roomId: ROOM, eventId: "$after2", sender: ALICE, body: "!create", msgtype: "m.text" });
     await restarted.flush();
     expect(sent.join()).toContain("Created task");
     expect(deps.tasks.list(false).map((t) => t.title)).toEqual(["Fix the login"]);
@@ -563,14 +696,15 @@ describe("draft errors and durability", () => {
     expect((await say("!new Fresh"))[0]).toContain("Title: Fresh");
   });
 
-  test("a draft is dropped after 24 hours without a change; showing a list is none", async () => {
+  test("a draft is dropped after 24 hours without a change; repeating a question is none", async () => {
     const { deps, say } = setup({ taskSettings });
-    await say("!new Fix the login");
+    await openAt(say, "repo");
     const nearlyOver = Date.now() - DRAFT_TTL_MS + 60_000;
     putDraft(deps, JSON.stringify({ ...stored(deps), updatedAt: nearlyOver }));
-    await say("!set repo");
+    await say("9");
+    await say("!new");
     expect(stored(deps)!.updatedAt).toBe(nearlyOver);
-    for (const change of ["!set parallel 4", "more detail"]) {
+    for (const change of ["acme/lib", "!skip", "!back"]) {
       putDraft(deps, JSON.stringify({ ...stored(deps), updatedAt: nearlyOver }));
       await say(change);
       expect(stored(deps)!.updatedAt).toBeGreaterThan(nearlyOver);
@@ -607,14 +741,22 @@ describe("draft errors and durability", () => {
     expect(keys).toEqual(["draft:!live:ex.org"]);
   });
 
-  test("redelivered text is added once, a redelivered !new and !create act once", async () => {
+  test("a redelivered answer, !skip or !back never moves a second question, a redelivered !new and !create act once", async () => {
     const { deps, svc } = setup({ taskSettings });
     const twice = async (eventId: string, body: string): Promise<void> => {
       for (let i = 0; i < 2; i++) await svc.handleMessage({ roomId: ROOM, eventId, sender: ALICE, body, msgtype: "m.text" });
     };
     await twice("$1", "!new X");
     await twice("$2", "detail");
-    expect(stored(deps)!.description).toBe("detail");
+    expect(stored(deps)).toMatchObject({ description: "detail", question: "repo" });
+    await twice("$skip1", "!skip");
+    await twice("$skip2", "!skip");
+    expect(stored(deps)!.question).toBe("merge");
+    // Also an answer to the next question.
+    await twice("$1st", "1");
+    expect(stored(deps)).toMatchObject({ question: "answers", interventions: "manager" });
+    await twice("$back", "!back");
+    expect(stored(deps)!.question).toBe("merge");
     await twice("$3", "!create");
     // The draft's text again, after the task exists: still handled already.
     await twice("$2", "detail");
@@ -624,7 +766,7 @@ describe("draft errors and durability", () => {
 
   test("the draft, the task and the event record commit together", async () => {
     const { deps, svc, say, sent } = setup({ taskSettings });
-    await say("!new X");
+    await say("!new");
     // The batch comes again after a crash, and only what the transaction stored counts.
     const deliver = (eventId: string, body: string) => svc.handleMessage({ roomId: ROOM, eventId, sender: ALICE, body, msgtype: "m.text" });
     for (const [i, when] of (["before commit", "after commit"] as const).entries()) {
@@ -632,7 +774,7 @@ describe("draft errors and durability", () => {
       await expect(deliver(`$t${i}`, `text ${i}`)).rejects.toThrow("crash");
       await deliver(`$t${i}`, `text ${i}`);
     }
-    expect(stored(deps)!.description).toBe("text 0\n\ntext 1");
+    expect(stored(deps)).toMatchObject({ title: "text 0", description: "text 1", question: "repo" });
 
     crash(deps, "before commit");
     await expect(deliver("$c", "!create")).rejects.toThrow("crash");

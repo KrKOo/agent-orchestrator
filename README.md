@@ -470,31 +470,50 @@ task's manager like a message from the web UI; manager replies arrive as message
 Status changes (needs you, done, active again) arrive as notices, except those made from the room itself. Plain text in
 an unbound room creates a new task with the defaults when `taskSettings` is set (first line = title, whole text = first
 message), binds the room to it and names the repositories and model used; without `taskSettings` the bot answers with a
-hint. While a draft of a new task is open in a room, bound or not, plain text there goes into the draft instead.
+hint. While a draft of a new task is open in a room, bound or not, plain text there answers the draft's questions instead.
 
-**New tasks.** `!new [title]` opens a draft (further lines are the description, the first message to the manager) and
-creates nothing yet. The bot answers with every setting, prefilled from `taskSettings`, what is still missing and the
-commands to change it. If all is fine, send `!create`: it creates the task and binds the room to it. `!discard` drops the
-draft. A room has at most one draft; a second `!new` shows the open one. While it is open:
+**New tasks.** `!new` opens a draft, prefilled from `taskSettings`, and the bot asks for one field at a time. Reply with
+text or the number of a choice; each question shows its progress, the current value and how to reply. Nothing is created
+before `!create`, which also binds the room to the new task:
 
-- Plain text fills the title if that is missing, and is added to the description otherwise. It never reaches a manager,
-  also in a bound room, and the bot says so each time. All other commands work as usual.
-- `!set <field> <value>` changes a field; a wrong value is refused and changes nothing. `!set` alone shows all fields with
-  their allowed values:
+```text
+You: !new Fix the login
+Bot: ✅ Title: Fix the login
+     2/8 · Description … Reply with the text.
+You: It fails on Safari.
+Bot: ✅ Description: It fails on Safari.
+     3/8 · Repo … 1. acme/app  2. acme/lib … Reply with one or more numbers …
+You: 2
+Bot: ✅ Repo: acme/lib – GitHub, cloned by the runner
+     4/8 · Model …
+You: !create
+Bot: Created task "Fix the login" …
+```
 
-  | Field | Values |
+- `!new <title>` takes the title from the command (further lines: the description) and starts at the first question they
+  do not answer. A room has at most one draft; a second `!new` only repeats the open question.
+- `!skip` keeps the shown value and goes on, `!back` returns to the previous question, `!discard` drops the draft.
+  `!create` works at any point once there is a title and uses the current values for everything not asked yet.
+- A wrong answer changes nothing: the bot says why and asks again. Numbers mean the list as last shown.
+- Plain text never reaches a manager while a draft is open, also in a bound room. All other commands work as usual and do
+  not change the open question.
+- The questions, in this order:
+
+  | Field | Answers |
   |---|---|
-  | `title`, `description` | Text; replaces the current one |
-  | `repo` | One to ten, separated by spaces or commas: numbers from the list `!set repo` shows, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks. A known one keeps its `localPath` from `taskSettings` or from a task with the owner the new task gets; the local clone of another user's task is never used, the runner clones the repository instead. Another task's copy is offered as a new copy of the same upstream |
-  | `model` | The manager's main model: a number from the list `!set model` shows, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
-  | `merge` | `auto`, `integration`, `direct` |
-  | `answers` | Who answers the runs' questions and permission requests: `manager` or `me` |
-  | `automerge` | `on`, `off`: whether the manager may merge into the default branch |
-  | `parallel` | 1 to 20 runs at the same time |
+  | `title` | One line, always taken literally. Further lines become the description, which is then not asked for |
+  | `description` | Text, also with many lines, always taken literally: the first message to the manager. Without one the title is the first message |
+  | `repo` | One to ten, separated by spaces or commas: numbers from the shown list, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks. A known one keeps its `localPath` from `taskSettings` or from a task with the owner the new task gets; the local clone of another user's task is never used, the runner clones the repository instead. Another task's copy is offered as a new copy of the same upstream |
+  | `model` | The manager's main model: a number from the shown list, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
+  | `merge` | `auto`, `integration`, `direct`, or its number |
+  | `answers` | Who answers the runs' questions and permission requests: `manager` or `me`, or its number |
+  | `automerge` | `on`, `off`, or its number: whether the manager may merge into the default branch |
+  | `parallel` | 1 to 20 runs at the same time; the number is the value |
 
-- Without a description the title is the first message. If the task cannot be created, the bot names the field and the
-  command that fixes it, and keeps the draft.
-- A draft survives a server restart and is dropped after 24 hours without a change.
+- After the last question comes a review of all fields. Reply with a field's number or name to change it; the bot asks that
+  one question and returns to the review (`!skip` and `!back` return without a change).
+- If the task cannot be created, the bot keeps the draft, asks for the field at fault and returns to the review.
+- A draft survives a server restart, with its open question, and is dropped after 24 hours without a change.
 
 Manager replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
 breaks, headings, emphasis, `~~strikethrough~~` (a single `~` stays literal), inline and fenced code, quotes, ordered,
@@ -584,9 +603,9 @@ page right after binding. Reading history never posts to the task or wakes its m
 | `!dashboard` | Posts an overview of all active tasks and their runs, and keeps it up to date by editing it. Only the newest one is live, over all rooms |
 | `!status [n\|id]` | What the task is doing, whether it needs you and with which command, its manager, its runs by status, and per repository the integration branch and final pull request once they exist |
 | `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
-| `!new [title]` | Opens a draft of a new task; nothing is created before `!create` |
-| `!set [field] [value]` | Changes the open draft; without a value or field, shows the allowed ones |
-| `!create` | Creates the task from the draft and binds the room |
+| `!new [title]` | Opens a draft of a new task and asks for its fields one at a time; nothing is created before `!create` |
+| `!skip` / `!back` | Keeps the shown value and goes on / returns to the previous question |
+| `!create` | Creates the task from the draft, also before the last question, and binds the room |
 | `!discard` | Drops the draft (`!cancel` is for runs) |
 | `!pick [n\|choice]` | Answers the manager's open question in this room's task by choice number, id or label; without an argument, shows the choices |
 | `!history [seq]` | The newest page of this room's task's chat; with `seq`, the page before message `#seq` |
@@ -622,7 +641,7 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   commands that answer it. Permission requests of runs the user handles raise no task event, so they show up only in
   `!tasks`, `!status`, `!runs` and `!requests`.
 - `taskSettings`: default settings of tasks created from Matrix (same fields as the New task form). A draft starts with them
-  and can change all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
+  and its questions cover all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
   server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
   another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
