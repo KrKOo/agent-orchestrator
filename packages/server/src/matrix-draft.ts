@@ -1,8 +1,10 @@
-// Drafts of new tasks in Matrix rooms: `!new` opens one, `!set` and plain text fill it, `!create` turns it into a task.
-// A room has at most one. It lives in `matrix_state`, so it survives a restart, and every change commits together with
-// the record of the event that made it (`record`), so a redelivered event changes nothing twice. Replies are `RichText`
-// built with the helpers of the listings (`matrix-view.ts`): prose goes through `safe`; values and commands the user may
-// copy are code, which shows them unchanged.
+// Drafts of new tasks in Matrix rooms: `!new` opens one and the bot asks for its fields one at a time, plain text is the
+// answer to the open question, a review of all fields follows the last one, and `!create` turns the draft into a task.
+// A room has at most one. It lives in `matrix_state` with its open question, so it survives a restart, and every change
+// (also moving to another question) commits together with the record of the event that made it (`record`), so a
+// redelivered event changes nothing twice and never answers a second question. Replies are `RichText` built with the
+// helpers of the listings (`matrix-view.ts`): prose goes through `safe`; values and commands the user may copy are code,
+// which shows them unchanged.
 import {
   copyUpstream,
   CreateTaskBody,
@@ -42,12 +44,18 @@ const PROBLEM_SHOWN = 500;
 export const NO_TASK_SETTINGS = "Tasks cannot be created from Matrix: the server config sets no matrix.taskSettings.";
 const NO_DRAFT = line("No draft is open in this room (one is dropped after 24 hours without a change). Send ", code("!new [title]"), " to open one.");
 
+/** What a draft asks for, in this order. */
+const FIELDS = ["title", "description", "repo", "model", "merge", "answers", "automerge", "parallel"] as const;
+type Field = (typeof FIELDS)[number];
+/** What the room's next plain text answers. */
+type Question = Field | "review";
+
 const S = TaskSettings.shape;
 /**
  * What the user can choose. All other settings come from `matrix.taskSettings` when the task is created, so a draft
  * never outlives a change of, for example, the allowed network modes.
  */
-const DraftState = z.object({
+const StoredDraft = z.object({
   /** Empty while missing. */
   title: z.string().max(TASK_TITLE_MAX),
   description: z.string().max(TASK_MESSAGE_MAX),
@@ -60,31 +68,58 @@ const DraftState = z.object({
   /** The lists as last shown: the numbers the user sends mean those entries, whatever changed since. */
   repoList: z.array(TaskRepo).optional(),
   modelList: z.array(z.string()).optional(),
+  question: z.enum([...FIELDS, "review"]).optional(),
+  /** The open question was asked on its own: the review follows it, not the next question. */
+  toReview: z.boolean().default(false),
   updatedAt: z.number(),
 });
+// Drafts stored before there were questions go on at the review. Their rooms were told to send a missing title next.
+const DraftState = StoredDraft.transform(({ question, toReview, ...draft }) => ({
+  ...draft,
+  question: question ?? ((draft.title === "" ? "title" : "review") satisfies Question),
+  toReview: question === undefined || toReview,
+}));
 type DraftState = z.infer<typeof DraftState>;
 
-const FIELDS = ["title", "description", "repo", "model", "merge", "answers", "automerge", "parallel"] as const;
-type Field = (typeof FIELDS)[number];
 type Problem = { field: Field; text: Line };
-/** A new value, or why it was refused: the reason, more lines below it and the numbered `list` the refusal shows. */
-type Change = { set: Partial<DraftState> } | { error: Line; more?: Block; list?: { text: RichText; state: Partial<DraftState> } };
+/** A new value, or why it was refused, with the `models` the repeated question lists instead of all. */
+type Change = { set: Partial<DraftState> } | { error: Line; models?: string[] };
 
 const MERGE_WORDS: Record<TaskSettings["merge"], string> = {
   auto: "the manager picks for each run",
   integration: "work is collected on one branch, then one final pull request",
   direct: "each pull request goes straight to the default branch",
 };
-const FIX: Record<Field, string> = {
-  title: "!set title <text>",
-  description: "!set description <text>",
-  repo: "!set repo",
-  model: "!set model",
-  merge: "!set merge <value>",
-  answers: "!set answers <value>",
-  automerge: "!set automerge <value>",
-  parallel: "!set parallel <number>",
+/** What the user picks by number or word; `is`: whether the draft has it. */
+type Choice = { word: string; text: string; set: Partial<DraftState>; is: (draft: DraftState) => boolean };
+const CHOICES: Record<"merge" | "answers" | "automerge", Choice[]> = {
+  merge: S.merge.unwrap().options.map((merge) => ({ word: merge, text: MERGE_WORDS[merge], set: { merge }, is: (d) => d.merge === merge })),
+  answers: [
+    { word: "manager", text: "the manager answers its runs", set: { interventions: "manager" }, is: (d) => d.interventions === "manager" },
+    { word: "me", text: "you answer them", set: { interventions: "user" }, is: (d) => d.interventions === "user" },
+  ],
+  automerge: [
+    { word: "on", text: "the manager may merge into the default branch", set: { autoMergeFinal: true }, is: (d) => d.autoMergeFinal },
+    { word: "off", text: "you do that yourself", set: { autoMergeFinal: false }, is: (d) => !d.autoMergeFinal },
+  ],
 };
+const MEANING: Record<Field, string> = {
+  title: "What the task is called, in one line.",
+  description: "What the manager should do; it is its first message. Optional, and may have many lines.",
+  repo: "The repositories the task may work on. The manager reads the first one.",
+  model: "The AI model the manager works with.",
+  merge: "How finished work gets into the default branch.",
+  answers: "Who answers the questions and permission requests of the runs.",
+  automerge: "Whether the manager may merge the finished work into the default branch.",
+  parallel: "How many runs may work at the same time.",
+};
+const REVIEW_HINT: RichText = [
+  [
+    ["⚠️ Nothing changed: this is the review, and no question is open."],
+    [`To change a field, reply with its number: ${FIELDS.map((f, i) => `${i + 1} ${f}`).join(", ")}.`],
+    [code("!create"), " creates the task, ", code("!discard"), " drops the draft, ", code("!new"), " shows the review again."],
+  ],
+];
 /** Settings as `CreateTaskBody` names them → the draft field that sets them. */
 const SETTING_FIELDS: Record<string, Field> = {
   repos: "repo",
@@ -101,6 +136,11 @@ export function matrixTaskOwner(config: ServerConfig): string | null {
   // same runners as their web tasks; otherwise a Matrix user maps to no account and the task has no owner.
   return config.auth.mode === "password" ? PASSWORD_USER_ID : null;
 }
+
+const labelOf = (field: Field): string => field[0]!.toUpperCase() + field.slice(1);
+const numberOf = (field: Field): number => FIELDS.indexOf(field) + 1;
+/** `block` with `label` in front of its first line. */
+const labelled = (label: string, [first, ...more]: Block): Block => [[`${label}: `, ...first!], ...more];
 
 /** Arbitrary text quoted in a sentence. */
 const quoted = (text: string): string => `"${safe(text, NAME_SHOWN)}"`;
@@ -121,7 +161,10 @@ function splitText(text: string): { title: string; rest: string } {
   const at = lines.findIndex(isVisible);
   if (at < 0) return { title: "", rest: "" };
   const first = lines[at]!.trim();
-  if (first.length <= TASK_TITLE_MAX) return { title: first, rest: lines.slice(at + 1).join("\n").trim() };
+  if (first.length <= TASK_TITLE_MAX) {
+    const rest = lines.slice(at + 1).join("\n").trim();
+    return { title: first, rest: isVisible(rest) ? rest : "" };
+  }
   return { title: `${safeSlice(first, TASK_TITLE_MAX - 1)}…`, rest: text };
 }
 
@@ -149,7 +192,7 @@ function repoText(repo: TaskRepo): Line {
   return [repoName(repo), " – GitHub, ", ...(repo.localPath === undefined ? ["cloned by the runner"] : ["local clone ", nameCode(repo.localPath)])];
 }
 
-/** `repo` as `!set repo` takes it, shortened for a reply. */
+/** `repo` as an answer names it, shortened for a reply. */
 function repoName(repo: TaskRepo): Span {
   return code(`${repo.copy ? "copy:" : repo.host === "gitea" ? "gitea:" : ""}${clip(repo.github, NAME_SHOWN)}`);
 }
@@ -223,7 +266,7 @@ export class MatrixDrafts {
     }
   }
 
-  // ---- Commands: each returns the reply ------------------------------------------------------------
+  // ---- The session: each returns the reply ---------------------------------------------------------
 
   /** `!new [text]`; `boundTitle`: the task the room follows now. */
   open(roomId: string, text: string, boundTitle: string | undefined, record: (tx: Tx) => void): RichText {
@@ -231,14 +274,11 @@ export class MatrixDrafts {
     if (!defaults) return line(NO_TASK_SETTINGS);
     const existing = this.get(roomId);
     if (existing) {
-      return [
-        [
-          ["⚠️ A draft is already open here, so no new one was started."],
-          ...(text === "" ? [] : [["The text you sent with ", code("!new"), " was not used."]]),
-          ["To start over, send ", code("!discard"), " and then ", code("!new"), " again."],
-        ],
-        ...this.card(existing, boundTitle),
-      ];
+      return this.show(roomId, existing, record, [
+        ["⚠️ A draft is already open here, so no new one was started."],
+        ...(text === "" ? [] : [["The text you sent with ", code("!new"), " was not used."]]),
+        ["To start over, send ", code("!discard"), " and then ", code("!new"), " again."],
+      ]);
     }
     const { title, rest } = splitText(text);
     if (rest.length > TASK_MESSAGE_MAX) return line(`No draft was opened. ${tooLong("description", rest.length, TASK_MESSAGE_MAX)}`);
@@ -251,70 +291,103 @@ export class MatrixDrafts {
       interventions: defaults.interventions,
       autoMergeFinal: defaults.autoMergeFinal,
       maxParallelRuns: defaults.maxParallelRuns,
+      question: title === "" ? "title" : rest === "" ? "description" : "repo",
+      toReview: false,
       updatedAt: Date.now(),
     };
-    this.save(roomId, draft, record);
-    return this.card(draft, boundTitle);
+    const head: Block = [["📝 New task. Nothing is created before ", code("!create"), "."]];
+    if (boundTitle !== undefined) {
+      head.push(
+        [`This room follows ${quoted(boundTitle)}. Until the draft is created or dropped, what you write here does not reach its manager.`],
+        [code("!create"), " moves the room to the new task."],
+      );
+    }
+    if (title !== "") head.push(...this.confirmation(draft, "title"));
+    if (rest !== "") head.push(...this.confirmation(draft, "description"));
+    return this.show(roomId, draft, record, head);
   }
 
-  /** Plain text in the room: null without an open draft, else it went there (or was refused) and nowhere else. */
-  addText(roomId: string, text: string, boundTitle: string | undefined, record: (tx: Tx) => void): RichText | null {
+  /** Plain text in the room: null without an open draft, else it was the answer to the open question and went nowhere else. */
+  answer(roomId: string, text: string, record: (tx: Tx) => void): RichText | null {
     const draft = this.get(roomId);
     if (!draft) return null;
-    const notSent = boundTitle === undefined ? "It was not sent to a manager." : `It was not sent to the manager of ${quoted(boundTitle)}.`;
-    if (!isVisible(text)) {
-      return [[["⚠️ A draft is open here, but your text has no visible characters."], [`The draft is unchanged. ${notSent}`]]];
+    const { question } = draft;
+    if (question === "review") {
+      const field = /^\d+$/.test(text) ? FIELDS[Number(text) - 1] : FIELDS.find((f) => f === text.toLowerCase());
+      return field ? this.goTo(roomId, { ...draft, toReview: true }, field, record) : REVIEW_HINT;
     }
-    const { title, rest } = draft.title === "" ? splitText(text) : { title: draft.title, rest: text };
-    const description = [draft.description, rest].filter((s) => s !== "").join("\n\n");
-    if (description.length > TASK_MESSAGE_MAX) {
-      return [
-        [
-          ["⚠️ A draft is open here, but your text does not fit into it."],
-          [tooLong("description", description.length, TASK_MESSAGE_MAX)],
-          [`The draft is unchanged. ${notSent}`],
-        ],
-      ];
-    }
-    const next = { ...draft, title, description, updatedAt: Date.now() };
-    this.save(roomId, next, record);
-    const parts = [...(draft.title === "" ? ["title"] : []), ...(rest === "" ? [] : ["description"])];
-    return [
-      [[`📝 Your text went to the draft: ${parts.join(" and ")}.`], [notSent]],
-      [...this.fieldText(next, "title"), ...this.fieldText(next, "description")],
-      this.nextSteps(next),
-    ];
+    const change = this.change(draft, question, text);
+    if ("error" in change) return this.show(roomId, draft, record, [["⚠️ Not changed. ", ...change.error]], change.models);
+    const next = { ...draft, ...change.set };
+    // A title with more lines has answered the description too.
+    const answered: Field[] = question === "title" && change.set.description !== undefined ? ["title", "description"] : [question];
+    return this.goOn(roomId, next, answered.at(-1)!, record, answered.flatMap((field) => this.confirmation(next, field)));
   }
 
-  /** `!set [field] [value]`. */
-  set(roomId: string, arg: string, boundTitle: string | undefined, record: (tx: Tx) => void): RichText {
+  /** `!skip`. */
+  skip(roomId: string, record: (tx: Tx) => void): RichText {
     if (!this.defaults) return line(NO_TASK_SETTINGS);
     const draft = this.get(roomId);
     if (!draft) return NO_DRAFT;
-    if (arg === "") return this.card(draft, boundTitle, true);
-    const [, name, value] = /^(\S+)\s*([\s\S]*)$/.exec(arg)!;
-    const field = FIELDS.find((f) => f === name!.toLowerCase());
-    if (!field) return [[[`The draft has no field ${quoted(name!)}.`], [`Fields: ${FIELDS.join(", ")}`]]];
-    if (value === "") {
-      if (field !== "repo" && field !== "model") return [this.fieldText(draft, field), this.allowedText(field)];
-      // Showing a list is no change of the draft: it does not extend its life.
-      if (field === "repo") {
+    const { question } = draft;
+    if (question === "review") return this.show(roomId, draft, record, [["Nothing to skip: this is the review, and no question is open."]]);
+    if (question === "title" && draft.title === "") return this.show(roomId, draft, record, [["⚠️ The title cannot be skipped: a task needs one."]]);
+    return this.goOn(roomId, draft, question, record, [[`${labelOf(question)} kept.`]]);
+  }
+
+  /** `!back`. */
+  back(roomId: string, record: (tx: Tx) => void): RichText {
+    if (!this.defaults) return line(NO_TASK_SETTINGS);
+    const draft = this.get(roomId);
+    if (!draft) return NO_DRAFT;
+    const { question } = draft;
+    if (question === "review") return this.show(roomId, draft, record, [["You are at the review already. Reply with a field's number to change it."]]);
+    if (draft.toReview) return this.goTo(roomId, { ...draft, toReview: false }, "review", record, [[`${labelOf(question)} not changed.`]]);
+    const previous = FIELDS[FIELDS.indexOf(question) - 1];
+    if (!previous) return this.show(roomId, draft, record, [["This is the first question; there is none before it."]]);
+    return this.goTo(roomId, draft, previous, record);
+  }
+
+  /** To what follows the answered or skipped `field`. */
+  private goOn(roomId: string, draft: DraftState, field: Field, record: (tx: Tx) => void, head: Block): RichText {
+    const next = draft.toReview ? "review" : (FIELDS[FIELDS.indexOf(field) + 1] ?? "review");
+    return this.goTo(roomId, { ...draft, toReview: false }, next, record, head);
+  }
+
+  /** Stores the changed `draft` with `question` open, and asks it below `head`. */
+  private goTo(roomId: string, draft: DraftState, question: Question, record: (tx: Tx) => void, head?: Block): RichText {
+    return this.show(roomId, { ...draft, question, updatedAt: Date.now() }, record, head);
+  }
+
+  /**
+   * The open question (or the review) below `head`. Stores the draft with the list the question shows; repeating a
+   * question is no change of the draft, so only `goTo` extends its life.
+   */
+  private show(roomId: string, draft: DraftState, record: (tx: Tx) => void, head?: Block, models?: string[]): RichText {
+    let text: RichText;
+    let shown = draft;
+    switch (draft.question) {
+      case "review":
+        text = this.reviewText(draft);
+        break;
+      case "repo": {
         const known = this.knownRepos();
-        this.save(roomId, { ...draft, repoList: known.slice(0, DRAFT_LIST_MAX) }, record);
-        return this.repoListText(known);
+        shown = { ...draft, repoList: known.slice(0, DRAFT_LIST_MAX) };
+        text = this.questionText(draft, "repo", this.repoOptions(known));
+        break;
       }
-      const ids = this.modelIds();
-      this.save(roomId, { ...draft, modelList: ids.slice(0, DRAFT_LIST_MAX) }, record);
-      return this.modelListText(draft, ids);
+      case "model": {
+        const ids = models ?? this.modelIds();
+        // Without any, the list shown before stays the one that numbers mean.
+        if (ids.length > 0) shown = { ...draft, modelList: ids.slice(0, DRAFT_LIST_MAX) };
+        text = this.questionText(draft, "model", this.modelOptions(draft, ids));
+        break;
+      }
+      default:
+        text = this.questionText(draft, draft.question, this.options(draft, draft.question));
     }
-    const change = this.change(draft, field, value!);
-    if ("error" in change) {
-      if (change.list) this.save(roomId, { ...draft, ...change.list.state }, record);
-      return [[["⚠️ Not changed. ", ...change.error], ...(change.more ?? [])], ...(change.list?.text ?? [])];
-    }
-    const next = { ...draft, ...change.set, updatedAt: Date.now() };
-    this.save(roomId, next, record);
-    return [[["📝 Draft changed."]], this.fieldText(next, field), this.nextSteps(next)];
+    this.save(roomId, shown, record);
+    return head ? [head, ...text] : text;
   }
 
   /** `!discard`. */
@@ -329,19 +402,22 @@ export class MatrixDrafts {
     return line(`🗑️ Draft discarded${draft.title === "" ? "" : `: ${quoted(draft.title)}`}. No task was created.`);
   }
 
-  /** `!create [arg]`: the task to create, or why it cannot be. The caller removes the draft in the transaction that stores the task. */
-  taskBody(roomId: string, arg: string): { body: CreateTaskBody } | { error: RichText } {
+  /**
+   * `!create [arg]`: the task to create, or why it cannot be, with the question of the field at fault open. The caller
+   * removes the draft in the transaction that stores the task.
+   */
+  taskBody(roomId: string, arg: string, record: (tx: Tx) => void): { body: CreateTaskBody } | { error: RichText } {
     const defaults = this.defaults;
     if (!defaults) return { error: line(NO_TASK_SETTINGS) };
     const draft = this.get(roomId);
     if (!draft) return { error: NO_DRAFT };
     if (arg !== "") {
       return {
-        error: line(code("!create"), " takes no text, so nothing was created. Add the text to the draft first, then send only ", code("!create"), "."),
+        error: line(code("!create"), " takes no text, so nothing was created and the draft is unchanged. Send only ", code("!create"), "."),
       };
     }
     const problems = this.problems(draft);
-    if (problems.length > 0) return { error: this.refusal(problems) };
+    if (problems.length > 0) return { error: this.refusal(roomId, draft, problems, record) };
     const parsed = CreateTaskBody.safeParse({
       title: draft.title,
       message: isVisible(draft.description) ? draft.description : draft.title,
@@ -358,10 +434,13 @@ export class MatrixDrafts {
     if (parsed.success) return { body: parsed.data };
     return {
       error: this.refusal(
+        roomId,
+        draft,
         parsed.error.issues.map((i) => ({
           field: i.path[0] === "settings" ? (SETTING_FIELDS[String(i.path[1])] ?? "repo") : i.path[0] === "title" ? "title" : "description",
           text: [safe(i.message, PROBLEM_SHOWN)],
         })),
+        record,
       ),
     };
   }
@@ -370,37 +449,45 @@ export class MatrixDrafts {
    * The reply when `TaskService.create` refuses a body `CreateTaskBody` accepted: always for a repository, since the
    * schema has checked everything else the manager runs with.
    */
-  refusedText(message: string): RichText {
-    return this.refusal([{ field: "repo", text: [safe(message, PROBLEM_SHOWN)] }]);
+  refused(roomId: string, message: string, record: (tx: Tx) => void): RichText {
+    const draft = this.get(roomId);
+    return draft ? this.refusal(roomId, draft, [{ field: "repo", text: [safe(message, PROBLEM_SHOWN)] }], record) : NO_DRAFT;
   }
 
-  private refusal(problems: Problem[]): RichText {
-    return [[["⚠️ The task was not created. Your draft is kept."]], problems.flatMap(problemText), [["Then send ", code("!create"), " again."]]];
+  /** Opens the question of the first of `problems`; the review follows it and shows what is still wrong. */
+  private refusal(roomId: string, draft: DraftState, problems: Problem[], record: (tx: Tx) => void): RichText {
+    return this.goTo(roomId, { ...draft, toReview: true }, problems[0]!.field, record, [
+      ["⚠️ The task was not created. Your draft is kept."],
+      ...problems.map((p): Line => [`${labelOf(p.field)}: `, ...p.text]),
+    ]);
   }
 
   // ---- Values --------------------------------------------------------------------------------------
 
   private change(draft: DraftState, field: Field, value: string): Change {
-    const bad = (): Change => ({ error: [`${quoted(value)} is not a value of ${field}.`], more: this.allowedText(field) });
-    const word = value.toLowerCase();
     switch (field) {
-      case "title":
-        if (value.includes("\n")) return { error: ["A title is one line. For more text use ", code(FIX.description), "."] };
-        if (!isVisible(value)) return { error: ["A title needs visible characters."], more: this.allowedText("title") };
-        return value.length > TASK_TITLE_MAX ? { error: [tooLong("title", value.length, TASK_TITLE_MAX)] } : { set: { title: value } };
-      case "description":
-        return value.length > TASK_MESSAGE_MAX ? { error: [tooLong("description", value.length, TASK_MESSAGE_MAX)] } : { set: { description: value } };
-      case "merge": {
-        const merge = S.merge.safeParse(word);
-        return merge.success ? { set: { merge: merge.data } } : bad();
+      case "title": {
+        const { title, rest } = splitText(value);
+        if (title === "") return { error: ["A title needs visible characters."] };
+        if (rest === "") return { set: { title } };
+        // One line too long for a title would take the place of a description that is there already.
+        if (!value.includes("\n") && isVisible(draft.description)) return { error: [tooLong("title", value.length, TASK_TITLE_MAX)] };
+        if (rest.length > TASK_MESSAGE_MAX) return { error: [tooLong("description", rest.length, TASK_MESSAGE_MAX)] };
+        return { set: { title, description: rest } };
       }
+      case "description":
+        if (!isVisible(value)) return { error: ["Your text has no visible characters."] };
+        return value.length > TASK_MESSAGE_MAX ? { error: [tooLong("description", value.length, TASK_MESSAGE_MAX)] } : { set: { description: value } };
+      case "merge":
       case "answers":
-        return word === "manager" ? { set: { interventions: "manager" } } : word === "me" ? { set: { interventions: "user" } } : bad();
-      case "automerge":
-        return word === "on" || word === "off" ? { set: { autoMergeFinal: word === "on" } } : bad();
+      case "automerge": {
+        const word = value.toLowerCase();
+        const choice = /^\d+$/.test(word) ? CHOICES[field][Number(word) - 1] : CHOICES[field].find((c) => c.word === word);
+        return choice ? { set: choice.set } : { error: [`${quoted(value)} is none of the choices.`] };
+      }
       case "parallel": {
-        const n = /^\d+$/.test(word) ? S.maxParallelRuns.safeParse(Number(word)) : undefined;
-        return n?.success ? { set: { maxParallelRuns: n.data } } : bad();
+        const n = /^\d+$/.test(value) ? S.maxParallelRuns.safeParse(Number(value)) : undefined;
+        return n?.success ? { set: { maxParallelRuns: n.data } } : { error: [`${quoted(value)} is not a number from 1 to 20.`] };
       }
       case "repo":
         return this.changeRepos(draft, value);
@@ -411,22 +498,16 @@ export class MatrixDrafts {
 
   private changeRepos(draft: DraftState, value: string): Change {
     const known = this.knownRepos();
-    const list = draft.repoList ?? known.slice(0, DRAFT_LIST_MAX);
     const repos: TaskRepo[] = [];
-    const refuse = (...why: Line): Change => ({ error: why, more: this.allowedText("repo") });
+    const refuse = (...why: Line): Change => ({ error: why });
     const words = value.split(/[\s,]+/).filter((w) => w !== "");
     if (words.length === 0) return refuse("Name at least one repository.");
     if (words.length > TASK_REPOS_MAX) return refuse(`A task can have at most ${TASK_REPOS_MAX} repositories, not ${words.length}.`);
     for (const word of words) {
       let repo: TaskRepo | undefined;
       if (/^\d+$/.test(word)) {
-        repo = list[Number(word) - 1];
-        if (!repo) {
-          return {
-            error: [`The list has no number ${safe(word, NAME_SHOWN)}.`],
-            list: { text: this.repoListText(known), state: { repoList: known.slice(0, DRAFT_LIST_MAX) } },
-          };
-        }
+        repo = draft.repoList?.[Number(word) - 1];
+        if (!repo) return refuse(`The list has no number ${safe(word, NAME_SHOWN)}.`);
       } else {
         const [, prefix, name] = /^(?:(gitea|copy):)?([\s\S]*)$/i.exec(word)!;
         const kind = prefix?.toLowerCase();
@@ -454,14 +535,10 @@ export class MatrixDrafts {
   private changeModel(draft: DraftState, value: string): Change {
     const ids = this.modelIds();
     if (ids.includes(value)) return { set: { model: value } };
-    const refuse = (why: Line, shown: string[]): Change => ({
-      error: why,
-      list: { text: this.modelListText(draft, shown), state: { modelList: shown.slice(0, DRAFT_LIST_MAX) } },
-    });
+    const refuse = (why: Line, models: string[]): Change => ({ error: why, models });
     const noModels = "No online runner lists models right now";
     if (/^\d+$/.test(value)) {
-      const list = draft.modelList ?? ids.slice(0, DRAFT_LIST_MAX);
-      const id = list[Number(value) - 1];
+      const id = draft.modelList?.[Number(value) - 1];
       if (id !== undefined && (ids.length === 0 || ids.includes(id))) return { set: { model: id } };
       if (ids.length === 0) return { error: [`${noModels}, so there is no number ${safe(value, NAME_SHOWN)}. Send the exact id of a model.`] };
       return refuse(id === undefined ? [`The list has no number ${safe(value, NAME_SHOWN)}.`] : ["No online runner offers ", nameCode(id), " anymore."], ids);
@@ -522,7 +599,7 @@ export class MatrixDrafts {
   }
 
   private problems(draft: DraftState): Problem[] {
-    const problems: Problem[] = draft.title.trim() === "" ? [{ field: "title", text: ["missing. Send it as your next message."] }] : [];
+    const problems: Problem[] = draft.title === "" ? [{ field: "title", text: ["missing, a task needs one."] }] : [];
     for (const repo of draft.repos) {
       const text = this.repoError(repo);
       if (text !== null) problems.push({ field: "repo", text });
@@ -532,51 +609,65 @@ export class MatrixDrafts {
 
   // ---- Texts ---------------------------------------------------------------------------------------
 
-  /** The whole draft; `help`: with the allowed values of every field. */
-  private card(draft: DraftState, boundTitle: string | undefined, help = false): RichText {
-    const text: RichText = [[["📝 Draft of a new task"], ["Nothing is created yet."]]];
-    if (help) text.push(...FIELDS.map((field) => [...this.fieldText(draft, field), ...this.allowedText(field)]));
-    else {
-      text.push(
-        FIELDS.flatMap((field) => this.fieldText(draft, field)),
-        [
-          ["Change it:"],
-          [code("!set <field> <value>")],
-          [code("!set"), " – all fields with their allowed values"],
-          [code("!set repo"), ", ", code("!set model"), " – lists to choose from"],
-        ],
-      );
-    }
-    const where: Block = [["Plain text sent here goes into the draft, not to a manager."]];
-    if (boundTitle !== undefined) where.push([`This room follows ${quoted(boundTitle)}; `, code("!create"), " moves it to the new task."]);
-    text.push(where, this.nextSteps(draft));
-    return text;
-  }
-
-  private nextSteps(draft: DraftState): Block {
+  /** All fields with their numbers and values, what is wrong with them, and how to go on. */
+  private reviewText(draft: DraftState): RichText {
+    const others = this.defaults?.managerModels;
+    const roles = [...(others?.smolModel === undefined ? [] : [["smol", others.smolModel]]), ...Object.entries(others?.modelRoles ?? {})];
     const problems = this.problems(draft);
     return [
-      ...(problems.length === 0 ? [["✅ Ready to create."]] : problems.flatMap(problemText)),
-      [code("!create"), " – create the task"],
-      [code("!discard"), " – drop the draft"],
+      [[{ bold: "📝 Review of the new task" }], ["Nothing is created yet."]],
+      FIELDS.flatMap((field) => [
+        ...labelled(`${numberOf(field)}. ${labelOf(field)}`, this.valueText(draft, field)),
+        ...(field === "model" ? roles.map(([role, id]): Line => [`• ${safe(role!)}: `, nameCode(id!), " (from the server config)"]) : []),
+      ]),
+      [
+        ...problems.map((p): Line => [`⚠️ ${labelOf(p.field)}: `, ...p.text, ` Reply ${numberOf(p.field)} to change it.`]),
+        ...(problems.length === 0 ? [["✅ Ready to create."]] : []),
+        ["To change a field, reply with its number."],
+        [code("!create"), " – create the task"],
+        [code("!discard"), " – drop the draft"],
+      ],
     ];
   }
 
-  /** A field with its current value in plain words. */
-  private fieldText(draft: DraftState, field: Field): Block {
+  /** One question; `options`: what can be chosen and how to reply. */
+  private questionText(draft: DraftState, field: Field, options: Block): RichText {
+    const now: Block = field === "merge" || field === "answers" || field === "automerge" ? [[CHOICES[field].find((c) => c.is(draft))!.word]] : this.valueText(draft, field);
+    const missing = field === "title" && draft.title === "";
+    const controls: Line[] = [];
+    if (draft.toReview) controls.push(missing ? [code("!back"), " to the review"] : [code("!skip"), " keeps it, back to the review"]);
+    else {
+      if (!missing) controls.push([code("!skip"), " keeps it"]);
+      if (field !== FIELDS[0]) controls.push([code("!back"), " previous question"]);
+    }
+    if (!missing) controls.push([code("!create"), draft.toReview ? " creates the task" : " creates the task now, without more questions"]);
+    controls.push([code("!discard"), " drops the draft"]);
+    return [
+      [[{ bold: `${numberOf(field)}/${FIELDS.length} · ${labelOf(field)}` }], [MEANING[field]], ...labelled("Now", now)],
+      options,
+      [controls.flatMap((c, i) => (i === 0 ? c : [" · ", ...c]))],
+    ];
+  }
+
+  private confirmation(draft: DraftState, field: Field): Block {
+    return labelled(`✅ ${labelOf(field)}`, this.valueText(draft, field));
+  }
+
+  /** The current value of a field in plain words. */
+  private valueText(draft: DraftState, field: Field): Block {
     switch (field) {
       case "title":
-        return [[`Title: ${draft.title === "" ? "missing" : safe(draft.title, TASK_TITLE_MAX)}`]];
+        return [[draft.title === "" ? "missing" : safe(draft.title, TASK_TITLE_MAX)]];
       case "description": {
         const { length } = draft.description;
-        if (!isVisible(draft.description)) return [["Description: none – the title becomes the first message to the manager"]];
+        if (!isVisible(draft.description)) return [["none – the title becomes the first message to the manager"]];
         const cut = length > DESCRIPTION_SHOWN ? ` (${length} characters)` : "";
-        return [[`Description: ${safe(draft.description, DESCRIPTION_SHOWN)}${cut}`]];
+        return [[`${safe(draft.description, DESCRIPTION_SHOWN)}${cut}`]];
       }
       case "repo": {
         const [first, ...more] = draft.repos.map(repoText);
-        if (more.length === 0) return [["Repo: ", ...first!]];
-        return [["Repo:"], ["• ", ...first!, " (the manager reads this one)"], ...more.map((r): Line => ["• ", ...r])];
+        if (more.length === 0) return [first!];
+        return [[`${draft.repos.length} repositories`], ["• ", ...first!, " (the manager reads this one)"], ...more.map((r): Line => ["• ", ...r])];
       }
       case "model": {
         const models = this.modelIds();
@@ -586,111 +677,72 @@ export class MatrixDrafts {
             : models.includes(draft.model)
               ? "the manager's main model"
               : "no online runner offers it right now";
-        const others = this.defaults?.managerModels;
-        const roles = [...(others?.smolModel === undefined ? [] : [["smol", others.smolModel]]), ...Object.entries(others?.modelRoles ?? {})];
-        return [
-          ["Model: ", nameCode(draft.model), ` – ${note}`],
-          ...roles.map(([role, id]): Line => [`• ${safe(role!)}: `, nameCode(id!), " (from the server config)"]),
-        ];
+        return [[nameCode(draft.model), ` – ${note}`]];
       }
       case "merge":
-        return [
-          [`Merge: ${draft.merge} – ${MERGE_WORDS[draft.merge]}${draft.merge === "direct" && draft.repos.some((r) => r.copy) ? "; private copies still use one branch" : ""}`],
-        ];
+        return [[`${draft.merge} – ${MERGE_WORDS[draft.merge]}${draft.merge === "direct" && draft.repos.some((r) => r.copy) ? "; private copies still use one branch" : ""}`]];
       case "answers":
         return [
           [
             draft.interventions === "manager"
-              ? "Answers: manager – it answers the questions and permission requests of its runs"
-              : "Answers: me – you answer the questions and permission requests of the runs",
+              ? "manager – it answers the questions and permission requests of its runs"
+              : "me – you answer the questions and permission requests of the runs",
           ],
         ];
       case "automerge":
         return [
           [
             draft.autoMergeFinal
-              ? `Automerge: on – the manager may merge into the default branch${draft.repos.some((r) => r.copy) ? ", except in private copies" : ""}`
-              : "Automerge: off – you merge into the default branch yourself",
+              ? `on – the manager may merge into the default branch${draft.repos.some((r) => r.copy) ? ", except in private copies" : ""}`
+              : "off – you merge into the default branch yourself",
           ],
         ];
       case "parallel":
-        return [[`Parallel: ${draft.maxParallelRuns} – at most ${plural(draft.maxParallelRuns, "run")} at the same time`]];
+        return [[`${draft.maxParallelRuns} – at most ${plural(draft.maxParallelRuns, "run")} at the same time`]];
     }
   }
 
-  private allowedText(field: Field): Block {
+  private options(draft: DraftState, field: Exclude<Field, "repo" | "model">): Block {
     switch (field) {
       case "title":
-        return [[code(FIX.title), ` – one line, up to ${TASK_TITLE_MAX} characters`]];
+        return [["Reply with the title. If you send more lines, they become the description."]];
       case "description":
-        return [[code(FIX.description), ` – replaces it, up to ${TASK_MESSAGE_MAX} characters`]];
-      case "repo": {
-        const { gitea } = this.deps.config;
-        return [
-          [code("!set repo"), " – shows a numbered list"],
-          [code(`!set repo <1 to ${TASK_REPOS_MAX} of them>`), " – numbers from the list, or:"],
-          ["• ", code("owner/name"), " – on GitHub"],
-          ...(gitea
-            ? [
-                ["• ", code(`gitea:${gitea.org}/name`), " – on Gitea"],
-                ["• ", code("copy:owner/name"), " – private Gitea copy of a public GitHub repository"],
-              ]
-            : []),
-        ];
-      }
-      case "model":
-        return [[code("!set model"), " – shows a numbered list"], [code("!set model <number, id or unique part of the id>")]];
-      case "merge":
-        return [[code(FIX.merge)], ...S.merge.unwrap().options.map((m): Line => [`• ${m} – ${MERGE_WORDS[m]}`])];
-      case "answers":
-        return [[code(FIX.answers)], ["• manager – the manager answers its runs"], ["• me – you answer them"]];
-      case "automerge":
-        return [[code(FIX.automerge)], ["• on – the manager may merge into the default branch"], ["• off – you do that yourself"]];
+        return [[isVisible(draft.description) ? "Reply with a new text; it replaces this one." : "Reply with the text."]];
       case "parallel":
-        return [[code(FIX.parallel), " – 1 to 20"]];
+        return [["Reply with a number from 1 to 20."]];
+      default:
+        return [...CHOICES[field].map((c, i): Line => [`${i + 1}. ${c.word} – ${c.text}`]), ["Reply with a number or the word."]];
     }
   }
 
-  private repoListText(known: TaskRepo[]): RichText {
-    if (known.length === 0) return [[["No repositories are known yet."], ...this.allowedText("repo")]];
+  private repoOptions(known: TaskRepo[]): Block {
+    const { gitea } = this.deps.config;
     const shown = known.slice(0, DRAFT_LIST_MAX);
     return [
-      [
-        ["Known repositories:"],
-        ...shown.map((r, i): Line => [`${i + 1}. `, ...repoText(r)]),
-        ...(known.length > shown.length ? [[`… and ${known.length - shown.length} more; choose those by name, like `, code("owner/name"), "."]] : []),
-      ],
-      [
-        ["Choose with ", code("!set repo 1"), ...(shown.length > 1 ? [" or ", code("!set repo 1 2")] : []), "."],
-        ...this.allowedText("repo"),
-      ],
+      ...shown.map((r, i): Line => [`${i + 1}. `, ...repoText(r)]),
+      ...(known.length > shown.length ? [[`… and ${known.length - shown.length} more; choose those by name.`]] : []),
+      shown.length === 0
+        ? ["No repositories are known yet. Reply with one or more names:"]
+        : ["Reply with one or more numbers", ...(shown.length > 1 ? [", like ", code("1 2"), ","] : []), " or names:"],
+      ["• ", code("owner/name"), " – on GitHub"],
+      ...(gitea
+        ? [
+            ["• ", code(`gitea:${gitea.org}/name`), " – on Gitea"],
+            ["• ", code("copy:owner/name"), " – private Gitea copy of a public GitHub repository"],
+          ]
+        : []),
     ];
   }
 
-  private modelListText(draft: DraftState, ids: string[]): RichText {
-    if (ids.length === 0) {
-      return [
-        this.fieldText(draft, "model"),
-        [["No online runner lists models right now."], ["You can still send ", code("!set model <exact id>"), "; it is not checked then."]],
-      ];
-    }
+  private modelOptions(draft: DraftState, ids: string[]): Block {
+    if (ids.length === 0) return [["No online runner lists models right now. Reply with the exact id of a model; it is not checked."]];
     const shown = ids.slice(0, DRAFT_LIST_MAX);
     return [
-      [
-        ["Models:"],
-        ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), id === draft.model ? " (current)" : ""]),
-        ...(ids.length > shown.length ? [[`… and ${ids.length - shown.length} more; `, code("!set model <part of the id>"), " finds them."]] : []),
-      ],
-      [["Choose with ", code("!set model <number, id or unique part of the id>"), "."]],
+      ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), id === draft.model ? " (current)" : ""]),
+      ...(ids.length > shown.length ? [[`… and ${ids.length - shown.length} more; a part of the id finds them.`]] : []),
+      ["Reply with a number, an id or a unique part of one."],
     ];
   }
-}
-
-function problemText(p: Problem): Block {
-  return [
-    [`⚠️ ${p.field}: `, ...p.text],
-    ["To fix: ", code(FIX[p.field])],
-  ];
 }
 
 function parseDraft(value: string): DraftState | undefined {
