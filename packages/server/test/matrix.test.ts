@@ -4,8 +4,7 @@ import { eq } from "drizzle-orm";
 import { PASSWORD_USER_ID } from "../src/auth/session";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
-import { MatrixError } from "../src/matrix-client";
-import { MatrixService, reconnectDelayMs, sleep } from "../src/matrix";
+import { MatrixService, sleep } from "../src/matrix";
 import { CHUNK_MAX } from "../src/matrix-format";
 import { RUNS_SHOWN_MAX } from "../src/matrix-view";
 import { addRun, addTask, flowDef, testDeps } from "./helpers";
@@ -19,18 +18,6 @@ const taskSettings = {
 function binding(deps: AppDeps, roomId = ROOM): string | undefined {
   return deps.db.select().from(schema.matrixRooms).where(eq(schema.matrixRooms.roomId, roomId)).get()?.taskId;
 }
-
-describe("reconnectDelayMs", () => {
-  test("a 429 waits at least its retry_after", () => {
-    expect(reconnectDelayMs(new MatrixError("limited", 429, 5000), 1000)).toBe(5000);
-    expect(reconnectDelayMs(new MatrixError("limited", 429, 100), 4000)).toBe(4000);
-  });
-
-  test("other errors wait the backoff", () => {
-    expect(reconnectDelayMs(new MatrixError("down", 502, 5000), 1000)).toBe(1000);
-    expect(reconnectDelayMs(new Error("boom"), 2000)).toBe(2000);
-  });
-});
 
 describe("sleep", () => {
   test("an abort ends a long sleep at once", async () => {
@@ -277,8 +264,8 @@ describe("MatrixService", () => {
     expect(deps.tasks.messages(id).at(-1)!.text).toContain("<untrusted_pr_text>\nfatal: not found");
   });
 
-  test("!tasks without tasks suggests !new only with taskSettings", async () => {
-    expect((await setup({ taskSettings }).say("!tasks"))[0]).toContain("!new <title>");
+  test("!tasks without tasks offers a draft only with taskSettings", async () => {
+    expect((await setup({ taskSettings }).say("!tasks"))[0]).toContain("!new [title] opens a draft");
     const [reply] = await setup().say("!tasks");
     expect(reply).toStartWith("There are no tasks. Create one in the web UI.");
     expect(reply).toContain("matrix.taskSettings");

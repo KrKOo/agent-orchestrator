@@ -19,23 +19,25 @@ import {
 import { and, eq, like, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { z } from "zod";
-import { PASSWORD_USER_ID } from "./auth/session";
 import type { MatrixConfig } from "./config";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
-import { MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage } from "./matrix-client";
+import { errorText, MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage, reconnectDelayMs } from "./matrix-client";
 import { safeSlice } from "./github/sanitize";
+import { type Clock, MatrixDashboard, SYSTEM_CLOCK } from "./matrix-dashboard";
 import { runOverviews, taskOverviews, taskRunStates } from "./matrix-data";
-import { createdWith, MatrixDrafts, NO_TASK_SETTINGS } from "./matrix-draft";
-import { balanceFences, joinChunks, type MessageChunk, richChunks, type RichText, sendChunks, type Span } from "./matrix-format";
+import { createdWith, MatrixDrafts, matrixTaskOwner, NO_TASK_SETTINGS } from "./matrix-draft";
+import { balanceFences, type Block, joinChunks, type MessageChunk, richChunks, type RichText, sendChunks, type Span } from "./matrix-format";
 import {
   choiceLines,
   clip,
+  code,
   defaultAllow,
   gateSession,
   HELP_VIEW,
   isShownLabel,
   labelText,
+  line,
   orderRuns,
   orderTasks,
   questionView,
@@ -53,8 +55,10 @@ import {
   statusNotice,
   statusView,
   TASK_LABELS,
+  taskSelector,
   tasksView,
   toolCallText,
+  utcTime,
 } from "./matrix-view";
 import type { OpenRequest } from "./manager";
 import { approveRun, cancelRun, type OpError, respondIntervention, respondPermission, retryRun } from "./run-ops";
@@ -73,8 +77,6 @@ type Choice = { id: string; label: string };
 const SYNC_TIMEOUT_MS = 30_000;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
-/** `setTimeout` fires at once for longer delays; a wait this long is "until stopped" in practice. */
-const SLEEP_MAX_MS = 2 ** 31 - 1;
 /**
  * `!history` page caps: at most this many entries, and entries are added (newest first) only while the page stays
  * within `HISTORY_PAGE_CHARS` (one entry always fits). Below `CHUNK_MAX`, so a page is usually one Matrix event, and
@@ -129,37 +131,24 @@ function eventKey(roomId: string, eventId: string): string {
 /** Answers sent from Matrix pass the same schema as REST and the manager tools. */
 const GateAnswer = InterventionAnswer.refine(interventionMessageValid, INTERVENTION_MESSAGE_ISSUE);
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 /** Failures worth another try: rate limits, server errors, network failures and timeouts (status 0). */
 function isRetryable(err: unknown): boolean {
   return err instanceof MatrixError && (err.status === 0 || err.status === 429 || err.status >= 500);
 }
 
-/**
- * How long the sync loop waits after `err`: the backoff, or a 429's `retryAfterMs` when that is longer, so a
- * rate-limited bot never retries before the homeserver allows it.
- */
-export function reconnectDelayMs(err: unknown, backoffMs: number): number {
-  if (err instanceof MatrixError && err.status === 429 && err.retryAfterMs !== undefined) return Math.max(err.retryAfterMs, backoffMs);
-  return backoffMs;
-}
-
 /** Resolves after `ms`, or as soon as `signal` aborts (`Bun.sleep` cannot be cancelled, so `stop()` would wait). */
-export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal, clock: Clock = SYSTEM_CLOCK): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   if (signal?.aborted) {
     resolve();
     return promise;
   }
   const done = (): void => {
-    clearTimeout(timer);
+    cancel();
     signal?.removeEventListener("abort", done);
     resolve();
   };
-  const timer = setTimeout(done, Math.min(ms, SLEEP_MAX_MS));
+  const cancel = clock.after(ms, done);
   signal?.addEventListener("abort", done, { once: true });
   return promise;
 }
@@ -177,12 +166,6 @@ function openQuestion(messages: TaskMessage[]): TaskMessage | undefined {
   const q = messages.findLast((m) => m.role === "manager" && m.answerTo === undefined && m.choices !== undefined);
   if (!q || messages.some((m) => m.role === "user" && m.seq > q.seq)) return undefined;
   return q;
-}
-
-/** `YYYY-MM-DD HH:MMZ` in UTC, so history reads the same whatever the server's time zone. */
-function historyTime(ts: number): string {
-  const iso = new Date(ts).toISOString();
-  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z`;
 }
 
 /**
@@ -217,7 +200,7 @@ function historyEntry(m: TaskMessage): string {
   // Balanced with the header on: a message starting with a fence line loses it to the header's line. The marker and
   // the choices line follow the closing fence, and each is one line (`clip`) not starting with "```", so it is never a
   // fence line itself.
-  const lines = [balanceFences(`[#${m.seq} ${m.role} ${historyTime(m.ts)}] ${text}`)];
+  const lines = [balanceFences(`[#${m.seq} ${m.role} ${utcTime(m.ts)}] ${text}`)];
   if (cut) lines.push(HISTORY_CUT_MARKER);
   if (m.choices?.length) lines.push(clip(`choices: ${m.choices.map((c, i) => `${i + 1}. ${safe(c.label)} (${c.id})`).join(" · ")}`, HISTORY_ENTRY_MAX));
   return lines.join("\n");
@@ -279,9 +262,6 @@ function matchChoice<C extends Choice>(choices: C[], arg: string): C | undefined
   );
 }
 
-/** One block of one line. */
-const line = (...spans: Span[]): RichText => [[spans]];
-const code = (text: string): Span => ({ code: text });
 const taskName = (task: { title: string }): Span => ({ bold: safe(task.title, TASK_TITLE_MAX) });
 const usage = (command: string): RichText => line("Usage: ", code(command));
 const NOT_BOUND: RichText = [
@@ -322,12 +302,17 @@ export class MatrixService {
   /** Per inbound event (`eventKey`) whose handling threw: failed tries so far. */
   private readonly eventFailures = new Map<string, number>();
   private readonly retryMs: number;
+  private readonly clock: Clock;
   private readonly drafts: MatrixDrafts;
+  private readonly dashboard: MatrixDashboard | null;
 
-  /** No I/O here: `start()` begins syncing. `retryMs`: first retry delay of a failed send or join (tests shorten it). */
+  /**
+   * No I/O here: `start()` begins syncing. `retryMs`: first retry delay of a failed send or join (tests shorten it);
+   * `clock`: times the dashboard's edits and the retries of sends.
+   */
   constructor(
     private readonly deps: AppDeps,
-    opts: { fetch?: typeof fetch; retryMs?: number } = {},
+    opts: { fetch?: typeof fetch; retryMs?: number; clock?: Clock } = {},
   ) {
     this.cfg = deps.config.matrix;
     this.client = this.cfg
@@ -341,7 +326,19 @@ export class MatrixService {
     this.allowed = new Set(this.cfg?.allowedUsers ?? []);
     this.botUserId = this.cfg?.userId;
     this.retryMs = opts.retryMs ?? BACKOFF_MIN_MS;
+    this.clock = opts.clock ?? SYSTEM_CLOCK;
     this.drafts = new MatrixDrafts(deps);
+    const client = this.client;
+    this.dashboard = client
+      ? new MatrixDashboard(
+          deps,
+          {
+            post: (roomId, message, txnId) => client.sendText(roomId, { ...message, notice: true }, { txnId, signal: this.abort?.signal }),
+            edit: ({ roomId, eventId }, message) => client.sendText(roomId, { ...message, notice: true, replaces: eventId }, { signal: this.abort?.signal }),
+          },
+          this.clock,
+        )
+      : null;
   }
 
   /** Runs the sync loop until `stop()`; resolves at once without a `matrix` config (or when already started). */
@@ -358,12 +355,13 @@ export class MatrixService {
   stop(): void {
     this.abort?.abort();
     this.abort = null;
+    this.dashboard?.stop();
     for (const unsubscribe of this.subs.values()) unsubscribe();
     this.subs.clear();
     this.lastStatus.clear();
   }
 
-  /** Waits until every queued send (including those queued meanwhile) has finished. */
+  /** Waits until every queued send (including those queued meanwhile) has finished; edits of the dashboard are not queued. */
   async flush(): Promise<void> {
     while (this.sendChains.size > 0) await Promise.all(this.sendChains.values());
   }
@@ -390,6 +388,7 @@ export class MatrixService {
     backoff = BACKOFF_MIN_MS;
     this.restoreBindings();
     this.loadPendingJoins();
+    this.dashboard?.start();
     let since = this.getState(SYNC_SINCE);
     while (!signal.aborted) {
       try {
@@ -400,6 +399,7 @@ export class MatrixService {
         if (!res) return;
         // A join failing for a retryable reason is saved as pending here, before `sync_since` moves past its invite.
         for (const invite of res.invites) await this.handleInvite(invite);
+        for (const { roomId, eventId } of res.redacted) this.dashboard?.redacted(roomId, eventId);
         if (!initial) {
           for (const roomId of res.truncated) {
             this.reply(roomId, "I was offline for a long time and missed the oldest messages here; resend anything still needed.");
@@ -570,6 +570,8 @@ export class MatrixService {
       case "tasks":
       case "managers":
         return this.listTasks(roomId);
+      case "dashboard":
+        return this.openDashboard(roomId, eventId);
       case "use": {
         if (arg === "") return this.reply(roomId, usage("!use <n|id>"));
         return this.withTask(roomId, arg, (task) => {
@@ -700,13 +702,13 @@ export class MatrixService {
   /** The shortcut without a draft: `text`'s first line is the title, the whole text the first message. */
   private createTask(roomId: string, eventId: string, text: string): void {
     const settings = this.cfg?.taskSettings;
-    if (!settings) return this.reply(roomId, NO_TASK_SETTINGS);
+    if (!settings) return this.reply(roomId, line(NO_TASK_SETTINGS));
     const body = CreateTaskBody.safeParse({ title: firstLine(text).slice(0, TASK_TITLE_MAX), message: text, settings });
     if (!body.success) {
       return this.reply(roomId, `Task rejected: ${body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
     }
     try {
-      this.storeTask(roomId, eventId, body.data, [...createdWith(settings), "To choose these for a task first, send !new [title]."]);
+      this.storeTask(roomId, eventId, body.data, [...createdWith(settings), ["To choose these for a task first, send ", code("!new [title]"), "."]]);
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       this.reply(roomId, `Task rejected: ${err.message}`);
@@ -714,14 +716,11 @@ export class MatrixService {
   }
 
   /** Creates the task, binds the room to it and confirms with `details`; `inTx` commits with the task. */
-  private storeTask(roomId: string, eventId: string, body: CreateTaskBody, details: string[], inTx?: (tx: Tx) => void): void {
+  private storeTask(roomId: string, eventId: string, body: CreateTaskBody, details: Block, inTx?: (tx: Tx) => void): void {
     let prev: string | undefined;
     // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
     // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
-    // Runners take only their owner's runs. Password login has a single user, so the task is theirs and runs on the
-    // same runners as their web tasks; otherwise a Matrix user maps to no account and the task has no owner.
-    const createdBy = this.deps.config.auth.mode === "password" ? PASSWORD_USER_ID : null;
-    const { id } = this.deps.tasks.create(body, createdBy, {
+    const { id } = this.deps.tasks.create(body, matrixTaskOwner(this.deps.config), {
       inTx: (tx, taskId) => {
         this.markProcessed(tx, roomId, eventId);
         prev = this.writeBinding(tx, roomId, taskId);
@@ -985,23 +984,10 @@ export class MatrixService {
     return { task, run, ref: this.runPrefix(roomId, task) + shortRunId(run.id) };
   }
 
-  /**
-   * Prefix that names `task` in a `[task/]run` reference: none in its own rooms, else the shortest start of its id
-   * (at least `shortTaskId`'s 8 characters) that `resolveTask` maps to it alone. ULID starts are timestamps, so tasks
-   * created close together share their first characters. An all-digit start would read as a `!tasks` number.
-   */
+  /** Prefix that names `task` in a `[task/]run` reference: none in its own rooms, else its `taskSelector`. */
   private runPrefix(roomId: string, task: TaskRecord): string {
     if (this.boundTask(roomId)?.id === task.id) return "";
-    const others = this.deps.tasks
-      .list(true)
-      .filter((t) => t.id !== task.id)
-      .map((t) => t.id.toLowerCase());
-    const id = task.id.toLowerCase();
-    for (let len = shortTaskId(id).length; len < id.length; len++) {
-      const start = id.slice(0, len);
-      if (!/^\d+$/.test(start) && !others.some((o) => o.startsWith(start))) return `${task.id.slice(0, len)}/`;
-    }
-    return `${task.id}/`;
+    return `${taskSelector(task.id, this.deps.tasks.list(true).map((t) => t.id))}/`;
   }
 
   /** The task as commands from this room name it (empty: the room's own). */
@@ -1024,6 +1010,19 @@ export class MatrixService {
     const canCreate = this.cfg?.taskSettings !== undefined;
     const view = tasksView(list, this.boundTask(roomId)?.id, canCreate);
     this.reply(roomId, list.length === 0 && !canCreate ? [...view, [[NO_TASK_SETTINGS]]] : view);
+  }
+
+  private openDashboard(roomId: string, eventId: string): void {
+    const { client, dashboard } = this;
+    if (!client || !dashboard) return;
+    this.enqueue(
+      roomId,
+      dashboard.open(
+        roomId,
+        (message, txnId) => this.sendWithRetry(client, roomId, () => ({ ...message(), notice: true }), txnId),
+        (tx) => this.markProcessed(tx, roomId, eventId),
+      ),
+    );
   }
 
   private statusText(roomId: string, task: TaskRecord): RichText {
@@ -1111,7 +1110,7 @@ export class MatrixService {
   }
 
   /** After a stored binding: moves the subscriptions over and confirms in the room; `created`: lines about a new task. */
-  private bound(roomId: string, taskId: string, prev: string | undefined, created?: string[]): void {
+  private bound(roomId: string, taskId: string, prev: string | undefined, created?: Block): void {
     if (prev !== undefined && prev !== taskId) this.release(prev);
     this.subscribe(taskId);
     const task = this.deps.tasks.get(taskId);
@@ -1125,7 +1124,7 @@ export class MatrixService {
     const head: Span[] = created
       ? [`Created task "${safe(title, TASK_TITLE_MAX)}" · id `, id, ". This room follows it now."]
       : ["This room now follows ", taskName({ title }), " · id ", id];
-    this.reply(roomId, [[head, ...next], ...(created ? [created.map((detail) => [detail])] : [])]);
+    this.reply(roomId, [[head, ...next], ...(created ? [created] : [])]);
   }
 
   unbind(roomId: string): void {
@@ -1236,7 +1235,7 @@ export class MatrixService {
     for (const chunk of chunks) {
       // One transaction id per chunk, kept across its retries.
       const txnId = ulid();
-      this.enqueue(roomId, () => this.sendWithRetry(client, roomId, { ...chunk, notice }, txnId));
+      this.enqueue(roomId, () => this.sendWithRetry(client, roomId, () => ({ ...chunk, notice }), txnId));
     }
   }
 
@@ -1244,28 +1243,31 @@ export class MatrixService {
    * Retries 429s (waiting at least their `retryAfterMs`), 5xx and network failures/timeouts with backoff, up to
    * `SEND_ATTEMPTS` tries. The room's later sends wait meanwhile, so chunks never arrive out of order. The same
    * `txnId` lets the homeserver dedupe a try that landed although it failed locally (e.g. timed out on the reply).
+   * `msg` is asked for the message at every try. Returns the id of the sent event. A 429 also holds back the
+   * dashboard's edits: the limit is the bot's.
    */
   private async sendWithRetry(
     client: MatrixClient,
     roomId: string,
-    msg: { body: string; html: string; notice: boolean },
+    msg: () => { body: string; html: string; notice: boolean },
     txnId: string,
-  ): Promise<void> {
+  ): Promise<string> {
     const signal = this.abort?.signal;
     let backoff = this.retryMs;
     for (let attempt = 1; ; attempt++) {
       try {
-        await client.sendText(roomId, msg, { txnId, signal });
-        return;
+        return await client.sendText(roomId, msg(), { txnId, signal });
       } catch (err) {
+        const wait = reconnectDelayMs(err, backoff);
+        if (err instanceof MatrixError && err.status === 429) this.dashboard?.limited(wait);
         if (!isRetryable(err) || attempt >= SEND_ATTEMPTS || signal?.aborted) throw err;
-        await sleep(reconnectDelayMs(err, backoff), signal);
+        await sleep(wait, signal, this.clock);
         backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
       }
     }
   }
 
-  private enqueue(roomId: string, fn: () => Promise<void>): void {
+  private enqueue(roomId: string, fn: () => Promise<unknown>): void {
     const tail: Promise<void> = (this.sendChains.get(roomId) ?? Promise.resolve())
       .then(fn)
       .catch((err: unknown) => console.warn(`[matrix] send to ${roomId} failed: ${errorText(err)}`))

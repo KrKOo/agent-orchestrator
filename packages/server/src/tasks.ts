@@ -491,6 +491,8 @@ export interface TaskServiceDeps {
 /** Chat log + manager-run bookkeeping; also the in-memory task stream fan-out. */
 export class TaskService {
   private readonly subscribers = new Map<string, Set<TaskSubscriber>>();
+  /** Server-side observers of every task's stream. */
+  private readonly listeners = new Set<TaskSubscriber>();
   private cancelRun: (runId: string) => void = () => {};
   /** Per task: the tail of the child-run start chain (`serializeChildStart`). */
   private readonly childStarts = new Map<string, Promise<unknown>>();
@@ -586,8 +588,14 @@ export class TaskService {
     };
   }
 
+  /** Registers an observer of every task's stream items; returns the unregister function. */
+  onItem(fn: TaskSubscriber): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
   publish(taskId: string, item: TaskStreamItem): void {
-    for (const fn of this.subscribers.get(taskId) ?? []) {
+    for (const fn of [...this.listeners, ...(this.subscribers.get(taskId) ?? [])]) {
       try {
         fn(item);
       } catch (err) {

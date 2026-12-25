@@ -115,6 +115,7 @@ export class RunService {
     const final: RunStatus = isTerminal(status) ? status : "failed";
     const err = error ?? (final === status ? undefined : `runner finished with non-terminal status ${status}`);
     this.db.transaction((tx) => this.markTerminal(tx, run, final, Date.now(), err));
+    this.hub.publishRunChange(runId);
   }
 
   /**

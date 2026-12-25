@@ -30,8 +30,9 @@ export type OpenRequest = Extract<RunEvent, { type: "intervention.request" | "ac
 export type FormRequest = Extract<RunEvent, { type: "acp.elicitation_request" }>;
 export type UnansweredRequest = OpenRequest | FormRequest;
 
-const REQUEST_TYPES = ["intervention.request", "acp.permission_request", "acp.elicitation_request"] as const;
-const RESOLVED_TYPES = ["intervention.resolved", "acp.permission_resolved", "acp.elicitation_resolved"] as const;
+/** Events that open and answer a request. */
+export const REQUEST_TYPES = ["intervention.request", "acp.permission_request", "acp.elicitation_request"] as const;
+export const RESOLVED_TYPES = ["intervention.resolved", "acp.permission_resolved", "acp.elicitation_resolved"] as const;
 const isOneOf = <T extends RunEvent["type"]>(ev: RunEvent, types: readonly T[]): ev is Extract<RunEvent, { type: T }> =>
   types.some((t) => t === ev.type);
 

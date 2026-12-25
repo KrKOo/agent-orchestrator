@@ -4,7 +4,7 @@
 import { type InterventionChoice, RETRYABLE_STATUSES, type RunStatus, type TaskIntegration, type TaskStatus } from "@orch/protocol";
 import { safeSlice } from "./github/sanitize";
 import { type OpenRequest, summarizeToolCall, type UnansweredRequest } from "./manager";
-import type { Block, Line, RichText, Span } from "./matrix-format";
+import { type Block, CONTENT_MAX_BYTES, type Line, type MessageChunk, type RichText, richChunks, type Span } from "./matrix-format";
 import { isTerminal } from "./runs";
 import { OPEN_TASK_STATUSES } from "./tasks";
 
@@ -106,9 +106,24 @@ export function safe(text: string, max = LABEL_MAX): string {
 }
 
 const bold = (text: string, max = TITLE_MAX): Span => ({ bold: safe(text, max) });
-const code = (text: string): Span => ({ code: text });
+export const code = (text: string): Span => ({ code: text });
+/** One block of one line. */
+export const line = (...spans: Span[]): RichText => [[spans]];
 
 export const shortTaskId = (id: string): string => id.slice(0, 8);
+/**
+ * The shortest start of task `id` (at least `shortTaskId`'s 8 characters) that names it alone among `ids`, for commands.
+ * ULID starts are timestamps, so tasks created close together share their first characters. An all-digit start would
+ * read as a `!tasks` number.
+ */
+export function taskSelector(id: string, ids: readonly string[]): string {
+  const others = ids.filter((other) => other !== id).map((other) => other.toLowerCase());
+  for (let len = shortTaskId(id).length; len < id.length; len++) {
+    const start = id.slice(0, len).toLowerCase();
+    if (!/^\d+$/.test(start) && !others.some((other) => other.startsWith(start))) return id.slice(0, len);
+  }
+  return id;
+}
 // ULID prefixes are timestamps, so run ids (started in bursts) are shortened to their random tail, as in the web UI.
 export const shortRunId = (id: string): string => id.slice(-8);
 /** `ref#request`: how commands and replies name one request of a run (request ids are runner ULIDs: their tail). */
@@ -125,12 +140,18 @@ export function duration(ms: number): string {
   return h < 24 ? two(`${h} h`, min % 60, "min") : two(`${Math.floor(h / 24)} d`, h % 24, "h");
 }
 
+/** `YYYY-MM-DD HH:MMZ` in UTC, so it reads the same whatever the server's time zone. */
+export function utcTime(ts: number): string {
+  const iso = new Date(ts).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z`;
+}
+
 const ago = (ts: number, now: number): string => (now - ts < 5_000 ? "just now" : `${duration(now - ts)} ago`);
 
-const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** A link for an `http(s)` URL without credentials, labelled `owner/repo#n` for a pull request; else null. */
-export function link(raw: string): Span | null {
+export function link(raw: string): Extract<Span, { href: string }> | null {
   const url = URL.parse(raw.trim());
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:") || url.username !== "" || url.password !== "") return null;
   const pr = /\/([\w.-]+\/[\w.-]+)\/pulls?\/(\d+)\/?$/.exec(url.pathname);
@@ -184,6 +205,8 @@ function runTiming(run: RunOverview, now: number): string {
   return run.status === "running" && run.waitsFor === null ? ` for ${duration(now - run.startedAt)}` : ` · started ${ago(run.startedAt, now)}`;
 }
 
+const stepText = (step: NonNullable<RunOverview["step"]>, max?: number): string => `Step ${step.position} of ${step.total}: ${safe(step.name, max)}`;
+
 /**
  * One run: name and id, status and time, step, and what it left behind. `ref` names the run in commands; `requests` is
  * the command listing the task's open requests, shown when the user must answer one.
@@ -192,8 +215,8 @@ export function runBlock(run: RunOverview, ref: string, opts: { now?: number; re
   const now = opts.now ?? Date.now();
   const block: Block = [[bold(run.name), " · ", code(ref)], [`${labelText(runLabel(run))}${runTiming(run, now)}`]];
   if (run.step) {
-    const { id, name, position, total } = run.step;
-    const line: Line = [`Step ${position} of ${total}: ${safe(name)}`];
+    const { id, name } = run.step;
+    const line: Line = [stepText(run.step)];
     // `!retry` takes the step's id.
     if (RETRYABLE_STATUSES.includes(run.status) && id !== name) line.push(" (", code(id), ")");
     block.push(line);
@@ -315,7 +338,7 @@ export function taskBlock(t: TaskOverview, n: number, own: boolean): Block {
  * the server config lets `!new` create tasks.
  */
 export function tasksView(tasks: readonly TaskOverview[], ownId: string | undefined, canCreate: boolean): RichText {
-  if (tasks.length === 0) return [[["There are no tasks. Create one ", ...(canCreate ? ["with ", code("!new <title>"), "."] : ["in the web UI."])]]];
+  if (tasks.length === 0) return line("There are no tasks. ", ...(canCreate ? [code("!new [title]"), " opens a draft of a new one."] : ["Create one in the web UI."]));
   return tasks.map((t, i) => taskBlock(t, i + 1, t.id === ownId));
 }
 
@@ -372,6 +395,96 @@ export function statusNotice(title: string, status: TaskStatus, openQuestion: bo
       return null;
   }
 }
+
+// ---- Dashboard -----------------------------------------------------------------------------------
+
+/** Tasks the dashboard shows, and active runs of each. */
+export const DASHBOARD_TASKS_MAX = 10;
+export const DASHBOARD_RUNS_MAX = 5;
+/** Caps of a title, and of a run's or step's name: shorter than in the listings, so that a line stays readable. */
+const DASHBOARD_TITLE_MAX = 80;
+const DASHBOARD_NAME_MAX = 60;
+/** A longer pull request URL is left out: it comes from a step's output, and the message has to fit into one event. */
+const DASHBOARD_URL_MAX = 200;
+/** An edit carries the text twice (`m.new_content` and the fallback), so half of what one message may have. */
+export const DASHBOARD_MAX_BYTES = CONTENT_MAX_BYTES / 2;
+/** `9999 d 23 h`: no real age takes more characters. */
+const DASHBOARD_AGE_MAX_MS = (9_999 * 24 + 23) * 3_600_000;
+
+/** What the dashboard shows of a task besides its overview. */
+export interface DashboardDetail {
+  /** The task in commands, which work the same in every room. */
+  selector: string;
+  /** The first of its `activeRuns`. */
+  runs: RunOverview[];
+}
+
+/** The runs that have not ended, in the order of the listings. */
+export function activeRuns(t: TaskOverview): RunState[] {
+  return orderRuns(t.runs.filter((r) => !isTerminal(r.status)));
+}
+
+function dashboardRun(run: RunOverview, now: number): Line {
+  const line: Line = [`• ${safe(run.name, DASHBOARD_NAME_MAX)}: ${labelText(runLabel(run))}${runTiming(run, now)}`];
+  if (run.step) line.push(` · ${stepText(run.step, DASHBOARD_NAME_MAX)}`);
+  const [first, ...more] = run.pullRequests.flatMap((url) => link(url) ?? []).filter((l) => l.href.length <= DASHBOARD_URL_MAX);
+  if (first) line.push(" · Pull request: ", first, more.length > 0 ? ` and ${more.length} more` : "");
+  return line;
+}
+
+function dashboardTask(t: TaskOverview, { selector, runs }: DashboardDetail, now: number): Block {
+  const block: Block = [[bold(t.title, DASHBOARD_TITLE_MAX), " · id ", code(selector)], [taskHeadline(t)], ...nextSteps(t, selector)];
+  for (const run of runs) block.push(dashboardRun(run, now));
+  const shown = new Set(runs.map((r) => r.id));
+  const rest = activeRuns(t).filter((r) => !shown.has(r.id));
+  if (rest.length > 0) block.push([`… and ${plural(rest.length, "more run")}: ${runCounts(rest)}`]);
+  const ended = t.runs.filter((r) => isTerminal(r.status));
+  if (ended.length > 0) block.push([`Ended runs: ${runCounts(ended)}`]);
+  else if (t.runs.length === 0) block.push(["Runs: none yet"]);
+  return block;
+}
+
+const DASHBOARD_HEAD: Line = [{ bold: "Dashboard" }];
+
+function dashboardText(tasks: readonly TaskOverview[], details: readonly DashboardDetail[], now: number): RichText {
+  const waiting = (list: readonly TaskOverview[]): number => list.filter(needsUser).length;
+  const needs = (n: number): string => `${n} ${n === 1 ? "needs" : "need"} you`;
+  const summary = tasks.length === 0 ? "There are no active tasks." : plural(tasks.length, "active task") + (waiting(tasks) > 0 ? ` · ${needs(waiting(tasks))}` : "");
+  const text: RichText = [[DASHBOARD_HEAD, [summary]], ...details.map((d, i) => dashboardTask(tasks[i]!, d, now))];
+  const rest = tasks.slice(details.length);
+  if (rest.length > 0) {
+    text.push([[`… and ${plural(rest.length, "more task")}${waiting(rest) > 0 ? `, ${needs(waiting(rest))}` : ""}. `, code("!tasks"), " lists all of them."]]);
+  }
+  text.push([[`Last updated: ${utcTime(now)} (UTC). Times above are as of then.`]]);
+  return text;
+}
+
+/**
+ * The open `tasks` (`orderTasks`) as one message; `details[i]` belongs to `tasks[i]`, later tasks are only counted. Shows
+ * fewer tasks when they would not fit into one event as an edit. `key` differs whenever `message` does, except for ages
+ * and the update time.
+ */
+export function dashboardView(
+  tasks: readonly TaskOverview[],
+  details: readonly DashboardDetail[],
+  now: number,
+): { key: string; message: MessageChunk } {
+  // Measured with every run at the widest age: as time passes, tasks neither appear nor vanish, and the message fits.
+  const ageless = details.map((d) => ({
+    ...d,
+    runs: d.runs.map((r) => ({ ...r, createdAt: 0, startedAt: r.startedAt === null ? null : 0 })),
+  }));
+  for (let shown = details.length; ; shown--) {
+    const [measured, ...more] = richChunks(dashboardText(tasks, ageless.slice(0, shown), DASHBOARD_AGE_MAX_MS), DASHBOARD_MAX_BYTES);
+    if (more.length > 0 && shown > 0) continue;
+    return { key: measured!.html, message: richChunks(dashboardText(tasks, details.slice(0, shown), now), DASHBOARD_MAX_BYTES)[0]! };
+  }
+}
+
+/** What a dashboard message becomes once a newer one replaced it. */
+export const DASHBOARD_CLOSED: MessageChunk = richChunks([
+  [DASHBOARD_HEAD, ["This dashboard is no longer updated: a newer one replaced it. ", code("!dashboard"), " posts a new one."]],
+])[0]!;
 
 // ---- Requests ------------------------------------------------------------------------------------
 
@@ -469,6 +582,7 @@ const HELP: readonly { title: string; commands: readonly [string, string][] }[] 
     title: "Tasks",
     commands: [
       ["!tasks", "list tasks, those that need you first; their numbers work as <n>"],
+      ["!dashboard", "post an overview of all active tasks and their runs that stays up to date; only the newest one, over all rooms, does"],
       ["!status [n|id]", "what a task is doing and whether it needs you"],
       ["!new [title]", "open a draft of a new task; further lines are its description, and what you write here goes into it"],
       ["!set [field] [value]", "change the draft, or show the allowed values"],
