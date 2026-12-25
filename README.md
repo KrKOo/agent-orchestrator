@@ -860,8 +860,9 @@ steps:
 Prompt, skill and command steps can declare a structured-output contract: `structured: {fields: [{name, description}, …]}`
 (up to 32 fields; names match `/^[a-z][a-z0-9_]*$/`, every field required, any JSON value per field). The runner appends an
 instruction to the step's prompt telling the agent to call the `submit_output` MCP tool with a JSON object of those
-fields, and the tool's schema (what the model sees) is generated from the declaration (every declared field is required;
-extra keys are allowed and kept). Validation is self-correcting: a
+fields, listed with their descriptions (every declared field is required; extra keys are allowed and kept). The tool's
+schema is the same for every step and accepts any JSON value, because agents may keep the tool list of an earlier step; the
+runner checks the fields. Validation is self-correcting: a
 missing field comes back as a tool error naming what to add. If the agent finishes without calling `submit_output`, the step
 fails with an explicit error (retryable from the run view).
 
