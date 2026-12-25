@@ -11,7 +11,9 @@
  *   text result as an extra chunk; `submit retry <json>` expects the first call to fail, then retries
  *   after a `fixup` chunk.
  * - `probe`: first calls `tools/list` on the orchestrator MCP server and streams the raw JSON result
- *   as an extra chunk (prefixed `probe: `); used to assert the per-step tool schema.
+ *   as an extra chunk (prefixed `probe: `); used to assert the advertised tools.
+ * - `cached-tools`: like omp, checks this prompt's `submit` calls against the tool list fetched by the process's first
+ *   `cached-tools` prompt (kept across sessions); a call that list refuses is never sent (`refused by client: `).
  * - `submit-array <json>` / `submit-null`: call `submit_output` with an array / null and stream the result.
  * - `tool <name> <json>`: calls the orchestrator MCP tool <name> with the JSON arguments and streams
  *   the tool's text result as an extra chunk (prefixed `tool: `); used to exercise manager tools.
@@ -26,6 +28,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 
 const MODELS = ["anthropic/claude-sonnet-4-5", "anthropic/claude-opus-4-1", "anthropic/claude-haiku-4-5"];
 const STATE_DIR = process.env.FAKE_AGENT_STATE_DIR;
@@ -71,7 +74,18 @@ async function callTool(
   return { isError: body.result?.isError === true, text };
 }
 
-const submitOutput = async (mcpUrl: string, secret: string, output: unknown): Promise<string> => {
+/** `submit_output`'s input schema from the first `tools/list`; never fetched again. */
+let cachedSchema: object | undefined;
+
+const submitOutput = async (mcpUrl: string, secret: string, output: unknown, cachedTools = false): Promise<string> => {
+  if (cachedTools) {
+    if (!cachedSchema) {
+      const list = JSON.parse((await callTool(mcpUrl, secret, "tools/list", {})).text) as { tools: { name: string; inputSchema: object }[] };
+      cachedSchema = list.tools.find((t) => t.name === "submit_output")!.inputSchema;
+    }
+    const checked = new AjvJsonSchemaValidator().getValidator(cachedSchema)({ output });
+    if (!checked.valid) return `refused by client: ${checked.errorMessage}`;
+  }
   const r = await callTool(mcpUrl, secret, "tools/call", { name: "submit_output", arguments: { output } });
   return `${r.isError ? "error: " : "ok: "}${r.text}`;
 };
@@ -185,15 +199,16 @@ const app = acp
     const submit = /\bsubmit (retry )?(\{.*\})/s.exec(text);
     if (submit && session.mcpUrl && session.mcpSecret) {
       const payload = JSON.parse(submit[2]!) as Record<string, unknown>;
+      const cached = text.includes("cached-tools");
       if (submit[1]) {
         // First call omits the last declared field (the model forgot); the runner's error text loops it back in.
         const first = { ...payload };
         const lastKey = Object.keys(first).at(-1);
         if (lastKey !== undefined) delete first[lastKey];
-        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, first)}`);
-        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, payload)}`);
+        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, first, cached)}`);
+        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, payload, cached)}`);
       } else {
-        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, payload)}`);
+        await chunk(`\n${await submitOutput(session.mcpUrl, session.mcpSecret, payload, cached)}`);
       }
     }
     if (text.includes("submit-empty") && session.mcpUrl && session.mcpSecret) {

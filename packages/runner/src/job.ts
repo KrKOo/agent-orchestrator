@@ -788,14 +788,13 @@ export async function runJob(
       if (!activeStep) return "No active step";
       const spec = activeStep.spec;
       if (spec) {
+        // The only check of the fields: the tool's schema is the same for every step and accepts any JSON value.
         if (!value || typeof value !== "object" || Array.isArray(value)) {
-          return "submit_output must be called with a JSON object of the step's structured fields";
+          const got = value === null ? "null" : Array.isArray(value) ? "an array" : `a ${typeof value}`;
+          return `submit_output must be called with a JSON object of the step's structured fields, not ${got}. Call submit_output again with \`output\` set to an object containing at least: ${spec.fields.map((f) => `${f.name} (${f.description})`).join(", ")}.`;
         }
-        // `Object.hasOwn` (not `in`) keeps prototype names like `constructor` out. Zod's parsed
-        // object materializes missing keys and its proxy yields the inherited `constructor` class
-        // for that name, so a JSON round-trip first: it strips non-JSON values the wire never had.
-        const obj = JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
-        const missing = spec.fields.filter((f) => !Object.hasOwn(obj, f.name) || obj[f.name] === undefined);
+        // `Object.hasOwn` (not `in`) keeps prototype names like `constructor` out.
+        const missing = spec.fields.filter((f) => !Object.hasOwn(value, f.name));
         if (missing.length) {
           return `Missing structured field${missing.length > 1 ? "s" : ""}: ${missing.map((f) => `${f.name} (${f.description})`).join(", ")}. Call submit_output again with an object containing at least: ${spec.fields.map((f) => f.name).join(", ")}.`;
         }
@@ -1541,7 +1540,7 @@ export async function runJob(
 
       tail = new SubagentTail(sessionsDir, (e) => emit(e, currentStepId), { fromEnd: resume !== undefined });
       tail.start();
-      const mcp = deps.mcp.registerRun(runId, sink, () => activeStep?.spec);
+      const mcp = deps.mcp.registerRun(runId, sink);
       mcpRegistered = true;
       // Slash-only flows never prompt the ACP harness; `omp -p` runs handle them inside the sandbox.
       if (def.steps.some(isAgentStep)) {

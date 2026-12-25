@@ -7,15 +7,14 @@ import {
   MANAGER_TOOL_DESCRIPTIONS,
   MANAGER_TOOL_NAMES,
   ManagerToolCall,
-  type StructuredOutput,
 } from "@orch/protocol";
 import { z } from "zod";
 import type { RunnerConfig } from "./config";
 import { hostUrl } from "./sandbox/files";
 
 export interface McpOutputServer {
-  /** `getSpec` returns the active agent step's structured-output spec; it is evaluated per MCP request so the tool schema follows the step. */
-  registerRun(runId: string, sink: McpRunSink, getSpec?: () => StructuredOutput | undefined): { url: string /* sandbox-side URL */; secret: string };
+  /** The run's tools and their schemas never change while it is registered: clients keep the tool list of an earlier step. */
+  registerRun(runId: string, sink: McpRunSink): { url: string /* sandbox-side URL */; secret: string };
   unregisterRun(runId: string): void;
   stop(): Promise<void>;
 }
@@ -30,12 +29,24 @@ export interface McpRunSink {
 
 const toolText = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError });
 
-function buildServer(sink: McpRunSink, spec?: StructuredOutput): McpServer {
+/**
+ * Any JSON value, the same for every step. omp (seen on 19.8.14) gives a new session the tool list it cached during an
+ * earlier step and checks calls against it, and this stateless endpoint cannot announce a changed list. So the
+ * step's fields are only in its prompt, and `McpRunSink.submitOutput` checks them. The types are spelled out because
+ * models tend to send an object as a string of JSON when the schema names no type.
+ */
+const OUTPUT_SCHEMA = z
+  .union([z.looseObject({}), z.array(z.unknown()), z.string(), z.number(), z.boolean(), z.null()])
+  .describe(
+    "The step's result. If the step's prompt lists fields for submit_output: a JSON object with every one of them (the object itself, not a string of JSON). Otherwise any JSON value.",
+  );
+
+function buildServer(sink: McpRunSink): McpServer {
   const server = new McpServer({ name: "orchestrator", version: "0.1.0" });
   // Manager runs (`sink.managerTool` present) have no step output: they get only the scoped manager
   // tools, each forwarded to the server as one validated `manager.tool` RPC. Step runs get
-  // submit_output/report_finding only (their schemas follow the step); the mutual exclusion is how
-  // the agent learns which kind of run it is in.
+  // submit_output/report_finding only (with the same schemas in every step, see `OUTPUT_SCHEMA`); the
+  // mutual exclusion is how the agent learns which kind of run it is in.
   const managerTool = sink.managerTool?.bind(sink);
   if (managerTool) {
     for (const name of MANAGER_TOOL_NAMES) {
@@ -58,22 +69,12 @@ function buildServer(sink: McpRunSink, spec?: StructuredOutput): McpServer {
     }
     return server;
   }
-  const outputField =
-    spec === undefined
-      ? z.any().describe("Any JSON value")
-      : z.looseObject(
-          Object.fromEntries(spec.fields.map((f) => [f.name, z.unknown().describe(`${f.description} (required)`)])),
-        ).describe(
-          `JSON object with the step's structured fields: ${spec.fields.map((f) => f.name).join(", ")}. Every field is required.`,
-        );
   server.registerTool(
     "submit_output",
     {
       description:
-        spec === undefined
-          ? "Submit the structured (JSON) result of the current orchestrator step. Later steps can reference it as steps.<id>.structured."
-          : `Submit the structured (JSON) result of the current orchestrator step: a JSON object with the fields ${spec.fields.map((f) => f.name).join(", ")}. Every field is required. Later steps can reference it as steps.<id>.structured.<field>.`,
-      inputSchema: { output: outputField },
+        "Submit the structured (JSON) result of the current orchestrator step, with the fields listed in the step's prompt, if any. Later steps can reference it as steps.<id>.structured.",
+      inputSchema: { output: OUTPUT_SCHEMA },
     },
     async ({ output }) => {
       const err = sink.submitOutput(output);
@@ -116,13 +117,13 @@ function secretMatches(header: string | null, secret: string): boolean {
  * `sandboxHost` (`SandboxProvider.sandboxHost`).
  */
 export async function startMcpServer(cfg: RunnerConfig, sandboxHost: string): Promise<McpOutputServer> {
-  const runs = new Map<string, { secret: string; sink: McpRunSink; getSpec?: () => StructuredOutput | undefined }>();
+  const runs = new Map<string, { secret: string; sink: McpRunSink }>();
   const fetch = async (req: Request): Promise<Response> => {
     const m = /^\/mcp\/([^/]+)$/.exec(new URL(req.url).pathname);
     const run = m ? runs.get(m[1]!) : undefined;
     if (!run) return new Response("Not found", { status: 404 });
     if (!secretMatches(req.headers.get("authorization"), run.secret)) return new Response("Unauthorized", { status: 401 });
-    const mcp = buildServer(run.sink, run.getSpec?.());
+    const mcp = buildServer(run.sink);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await mcp.connect(transport);
     try {
@@ -144,10 +145,9 @@ export async function startMcpServer(cfg: RunnerConfig, sandboxHost: string): Pr
   const bunServer = server;
 
   return {
-    /** `getSpec` returns the active agent step's structured spec, so `buildServer` can type the tool schema. */
-    registerRun(runId, sink, getSpec) {
+    registerRun(runId, sink) {
       const secret = randomBytes(32).toString("base64url");
-      runs.set(runId, { secret, sink, ...(getSpec ? { getSpec } : {}) });
+      runs.set(runId, { secret, sink });
       return { url: `${hostUrl(sandboxHost, cfg.ports.mcp)}/mcp/${runId}`, secret };
     },
     unregisterRun(runId) {

@@ -489,7 +489,7 @@ describe("runJob", () => {
 
   describe("structured output (submit_output)", () => {
     let mcpPort = 7810;
-    /** Real per-run MCP endpoint; `getSpec` wired like `runJob` does. */
+    /** Real per-run MCP endpoint. */
     const withRealMcp = async (deps: JobDeps): Promise<McpOutputServer> => {
       deps.config = { ...config, ports: { ...config.ports, mcp: mcpPort++ } };
       return await startMcpServer(deps.config, "host.docker.internal");
@@ -576,8 +576,7 @@ describe("runJob", () => {
             return typeof c === "object" && c !== null && "text" in c && typeof c.text === "string" ? c.text : "";
           });
         const all = texts.join("");
-        // With a spec the MCP schema also rejects the call before the sink; the retry then succeeds.
-        expect(all).toContain("error: MCP error -32602: Input validation error: Invalid arguments for tool submit_output: Invalid input: expected nonoptional, received undefined at output.body");
+        expect(all).toContain("error: Missing structured field: body (PR body). Call submit_output again");
         expect(all).toContain("ok: ok");
       } finally {
         await deps.mcp.stop();
@@ -714,7 +713,66 @@ describe("runJob", () => {
       expect(ofType(events, "step.finished")[0]!.payload.output).toContain("n=1");
     });
 
-    test("tools/list during a spec'd step carries the field schema (per-request getSpec)", async () => {
+    test.each([false, true])("steps submit their own fields against the first step's tool list (freshSession: %p)", async (freshSession) => {
+      const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
+      deps.mcp = await withRealMcp(deps);
+      const step = (id: string, submit: string, fields: string[]) => ({
+        kind: "prompt" as const,
+        id,
+        name: id,
+        prompt: `echo cached-tools ${submit}`,
+        freshSession,
+        structured: { fields: fields.map((name) => ({ name, description: `The ${name}` })) },
+      });
+      const run = assigned({
+        steps: [
+          step("implement", `submit {"summary":"S","commit_message":"C"}`, ["summary", "commit_message"]),
+          step("review", `submit {"approved":true,"issues":[]}`, ["approved", "issues"]),
+          // Leaves out `pr_body` first: refused by the runner, not by the client's list.
+          step("describe", `submit retry {"pr_title":"T","pr_body":"B"}`, ["pr_title", "pr_body"]),
+        ],
+      });
+      try {
+        await runJob(run, deps, new AbortController().signal);
+
+        expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+        const finished = ofType(events, "step.finished").map((e) => e.payload);
+        expect(finished.map((p) => p.structured)).toEqual([
+          { summary: "S", commit_message: "C" },
+          { approved: true, issues: [] },
+          { pr_title: "T", pr_body: "B" },
+        ]);
+        // The echoed prompt of every step lists its own fields.
+        expect(finished[1]!.output).toContain("- approved: The approved\n- issues: The issues");
+        expect(finished[2]!.output).toContain("- pr_title: The pr_title\n- pr_body: The pr_body");
+        expect(finished[2]!.output).toContain("error: Missing structured field: pr_body (The pr_body)");
+      } finally {
+        await deps.mcp.stop();
+      }
+    });
+
+    test("submit_output passes every kind of JSON value on to the run", async () => {
+      const { deps } = harnessDeps(new FakeSandboxProvider());
+      const mcp = await withRealMcp(deps);
+      const got: unknown[] = [];
+      const { url, secret } = mcp.registerRun("RUN1", { submitOutput: (v) => (got.push(v), null), reportFinding: () => null });
+      const values = [{ a: { b: 1 } }, [1, "x"], "text", 1.5, false, null];
+      try {
+        for (const output of values) {
+          const res = await fetch(url.replace("host.docker.internal", "127.0.0.1"), {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${secret}`, accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_output", arguments: { output } } }),
+          });
+          expect(await res.json()).toMatchObject({ result: { isError: false } });
+        }
+        expect(got).toEqual(values);
+      } finally {
+        await mcp.stop();
+      }
+    });
+
+    test("tools/list is the same in steps with and without structured fields", async () => {
       const { deps, events, sent } = harnessDeps(new FakeSandboxProvider());
       deps.mcp = await withRealMcp(deps);
       const run = assigned({
@@ -724,7 +782,7 @@ describe("runJob", () => {
             kind: "prompt",
             id: "gen",
             name: "Gen",
-            // `probe` makes the fake agent call tools/list before submitting (see fake-agent.ts).
+            // `probe` makes the fake agent call tools/list (see fake-agent.ts).
             prompt: `probe submit {"title":"T"}`,
             structured: { fields: [{ name: "title", description: "PR title" }] },
           },
@@ -734,21 +792,10 @@ describe("runJob", () => {
         await runJob(run, deps, new AbortController().signal);
 
         expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
-        // The fake agent streamed the tools/list result as a chunk while the step was active.
-        const genText = ofType(events, "acp.update")
-          .filter((e) => e.stepId === "gen")
-          .map((e) => e.payload.update)
-          .filter((u) => u.sessionUpdate === "agent_message_chunk")
-          .map((u) => {
-            const c: unknown = u.content;
-            return typeof c === "object" && c !== null && "text" in c && typeof c.text === "string" ? c.text : "";
-          })
-          .join("");
-        const probe = genText.split("\nprobe: ")[1] ?? "";
-        // The schema was built from the spec: field name, required, and the structured description.
-        expect(probe).toContain('"title"');
-        expect(probe).toContain('"required":["title"]');
-        expect(probe).toContain("submit_output");
+        // The fake agent streamed each tools/list result as one line while its step was active.
+        const [plain, gen] = ofType(events, "step.finished").map((e) => /\nprobe: (.*)/.exec(e.payload.output ?? "")?.[1]);
+        expect(plain).toContain('"submit_output"');
+        expect(gen).toBe(plain!);
       } finally {
         await deps.mcp.stop();
       }
@@ -783,9 +830,8 @@ describe("runJob", () => {
             return typeof c === "object" && c !== null && "text" in c && typeof c.text === "string" ? c.text : "";
           })
           .join("");
-        // Non-objects are rejected by the tool schema before the sink even sees them.
-        expect(chunks).toContain("error: MCP error -32602: Input validation error: Invalid arguments for tool submit_output: Invalid input: expected object, received array at output");
-        expect(chunks).toContain("error: MCP error -32602: Input validation error: Invalid arguments for tool submit_output: Invalid input: expected object, received null at output");
+        expect(chunks).toContain("structured fields, not an array. Call submit_output again with `output` set to an object containing at least: title (PR title).");
+        expect(chunks).toContain("structured fields, not null. Call submit_output again");
         // The extra key survives into the step result.
         const finished = ofType(events, "step.finished")[0]!;
         expect(finished.payload.structured).toEqual({ title: "T", extra: 1 });
