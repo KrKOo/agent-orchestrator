@@ -225,6 +225,18 @@ describe.skipIf(!helm)("helm chart", () => {
     }
   });
 
+  test("the slots of a runner reach its config", async () => {
+    const slots = { maxConcurrentJobs: 5, maxManagers: 3, maxAssistants: 0 };
+    const objs = render(
+      ...Object.entries({ name: "a", id: "R0", token: "t", ...slots }).flatMap(([key, value]) => ["--set", `runners.list[0].${key}=${value}`]),
+    );
+    const json = JSON.parse(one(objs, "ConfigMap", (o) => o.metadata.name.endsWith("-runner-a")).data!["runner.json"]!);
+    const path = join(root, "slots.json");
+    writeFileSync(path, JSON.stringify({ ...json, dataDir: join(root, "slots") }));
+    const config = await loadConfig(path, { env: { POD_IP: "10.0.0.5", ORCH_RUNNER_TOKEN: "t", NODE_NAME: "n" }, readNamespace: () => "ns" });
+    expect(config).toMatchObject(slots);
+  });
+
   test("sandbox resources reach the runner config, overridable down to one field per runner, and roll its pod", async () => {
     const runners = ["a", "b"].flatMap((name, i) => [
       "--set", `runners.list[${i}].name=${name}`, "--set", `runners.list[${i}].id=R${i}`, "--set", `runners.list[${i}].token=t`,

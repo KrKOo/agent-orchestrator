@@ -62,14 +62,24 @@ export function runRoutes(deps: AppDeps): { flowRuns: Hono; runs: Hono } {
     return c.json(listRuns(deps, parsed.data));
   });
 
+  // An assistant's run is its user's private chat: unknown to everyone else, and read-only here for its owner.
+  app.use("/:id/*", async (c, next) => {
+    const run = deps.runs.get(c.req.param("id"));
+    if (run?.role !== "assistant") return next();
+    if (!deps.assistant.ownsRun(run, c.get("user")?.id ?? null)) return c.json({ error: "Run not found" }, 404);
+    // Hono answers HEAD with the GET handlers, but shows the real method here.
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") return c.json({ error: "This run belongs to your assistant chat; use the chat to control it" }, 409);
+    return next();
+  });
+
   app.get("/:id", (c) => {
-    const out = runDetail(deps, c.req.param("id"));
+    const out = runDetail(deps, c.req.param("id"), { assistant: true });
     return out.ok ? c.json(out.detail) : opError(c, out);
   });
 
   app.get("/:id/events", (c) => {
     const afterSeq = Math.max(0, Number(c.req.query("afterSeq") ?? 0) || 0);
-    const out = runEventsAfter(deps, c.req.param("id"), afterSeq);
+    const out = runEventsAfter(deps, c.req.param("id"), afterSeq, undefined, { assistant: true });
     return out.ok ? c.json(out.events) : opError(c, out);
   });
 

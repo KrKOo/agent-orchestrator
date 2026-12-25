@@ -3,7 +3,16 @@ import { join } from "node:path";
 import type { RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
 import { HOME_HINT, isSandboxReady, waitFor, writeConfigFiles } from "./files";
-import { type CreateSandbox, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
+import {
+  type CreateSandbox,
+  type Sandbox,
+  type SandboxFile,
+  SandboxLeftError,
+  type SandboxProcess,
+  type SandboxProvider,
+  sinkToWritable,
+  sortMountsByDepth,
+} from "./types";
 
 export const EGRESS_IMAGE = "orch/egress:latest";
 const READY_TIMEOUT_MS = 20_000;
@@ -19,7 +28,7 @@ async function docker(args: string[], env?: Record<string, string>): Promise<Doc
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: env ? { ...process.env, ...env } : undefined,
+    env: { ...process.env, ...env },
   });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, stdout, stderr };
@@ -29,6 +38,14 @@ async function dockerOk(args: string[], env?: Record<string, string>): Promise<s
   const res = await docker(args, env);
   if (res.code !== 0) throw new Error(`docker ${args[0]} failed (${res.code}): ${res.stderr.trim() || res.stdout.trim()}`);
   return res.stdout.trim();
+}
+
+/** `docker rm -f`; the error, or null when none of the containers is left. It prints one line per container it failed on. */
+async function removeContainers(names: string[]): Promise<string | null> {
+  const { code, stderr } = await docker(["rm", "-f", ...names]);
+  const lines = stderr.split("\n").filter((l) => l.trim() !== "");
+  if (code === 0 || (lines.length > 0 && lines.every((l) => /No such container/i.test(l)))) return null;
+  return stderr.trim() || `exit code ${code}`;
 }
 
 function assertMountPath(p: string): void {
@@ -44,18 +61,23 @@ export class DockerSandboxProvider implements SandboxProvider {
   constructor(private readonly config: RunnerConfig) {}
 
   /** Removes containers, networks and home volumes left behind by a previous runner process. */
-  async reap(): Promise<void> {
+  async reap(): Promise<boolean> {
     const label = `label=orch.runner=${this.config.runnerId}`;
+    let gone = false;
     try {
       const containers = await docker(["ps", "-aq", "--filter", label]);
       if (containers.code !== 0) {
         console.warn(`[main] docker unavailable, skipping cleanup: ${containers.stderr.trim()}`);
-        return;
+        return false;
       }
       const ids = containers.stdout.split("\n").filter(Boolean);
       if (ids.length) {
         console.log(`[main] removing ${ids.length} leftover container(s)`);
-        await docker(["rm", "-f", ...ids]);
+        const error = await removeContainers(ids);
+        if (error !== null) console.warn(`[main] docker rm failed: ${error}`);
+        gone = error === null;
+      } else {
+        gone = true;
       }
       const networks = await docker(["network", "ls", "-q", "--filter", label]);
       const netIds = networks.stdout.split("\n").filter(Boolean);
@@ -73,6 +95,7 @@ export class DockerSandboxProvider implements SandboxProvider {
     } catch (err) {
       console.warn(`[main] docker unavailable, skipping cleanup: ${(err as Error).message}`);
     }
+    return gone;
   }
 
   async create(spec: CreateSandbox): Promise<Sandbox> {
@@ -181,14 +204,13 @@ export class DockerSandboxProvider implements SandboxProvider {
       );
       return sandbox;
     } catch (err) {
-      await sandbox.destroy();
-      throw err;
+      throw (await sandbox.destroy()) ? err : new SandboxLeftError(err);
     }
   }
 }
 
 class DockerSandbox implements Sandbox {
-  private destroyed: Promise<void> | null = null;
+  private destroyed: Promise<boolean> | null = null;
 
   constructor(
     private readonly names: { net: string; egress: string; run: string; home: string },
@@ -214,21 +236,36 @@ class DockerSandbox implements Sandbox {
     return writeConfigFiles(this.configDir, files);
   }
 
-  destroy(): Promise<void> {
+  destroy(): Promise<boolean> {
     this.destroyed ??= (async () => {
-      const rm = await docker(["rm", "-f", this.names.run, this.names.egress]);
-      if (rm.code !== 0 && !/No such container/i.test(rm.stderr)) {
-        console.error(`[sandbox] docker rm failed: ${rm.stderr.trim()}`);
+      let gone = false;
+      // `docker` throws when the CLI cannot be started (EMFILE, ENOMEM). Each step fails on its own: only the first one
+      // tells whether something still runs, and a rejection would hide that from the callers.
+      try {
+        const error = await removeContainers([this.names.run, this.names.egress]);
+        if (error !== null) console.error(`[sandbox] docker rm failed: ${error}`);
+        gone = error === null;
+      } catch (err) {
+        console.error(`[sandbox] docker rm failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      const net = await docker(["network", "rm", this.names.net]);
-      if (net.code !== 0 && !/No such network|not found/i.test(net.stderr)) {
-        console.error(`[sandbox] docker network rm failed: ${net.stderr.trim()}`);
+      try {
+        const net = await docker(["network", "rm", this.names.net]);
+        if (net.code !== 0 && !/No such network|not found/i.test(net.stderr)) {
+          console.error(`[sandbox] docker network rm failed: ${net.stderr.trim()}`);
+        }
+      } catch (err) {
+        console.error(`[sandbox] docker network rm failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       // After `rm -f`: a volume still attached to a container cannot be removed.
-      const vol = await docker(["volume", "rm", this.names.home]);
-      if (vol.code !== 0 && !/no such volume/i.test(vol.stderr)) {
-        console.error(`[sandbox] docker volume rm failed: ${vol.stderr.trim()}`);
+      try {
+        const vol = await docker(["volume", "rm", this.names.home]);
+        if (vol.code !== 0 && !/no such volume/i.test(vol.stderr)) {
+          console.error(`[sandbox] docker volume rm failed: ${vol.stderr.trim()}`);
+        }
+      } catch (err) {
+        console.error(`[sandbox] docker volume rm failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return gone;
     })();
     return this.destroyed;
   }

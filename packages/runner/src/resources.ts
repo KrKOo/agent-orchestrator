@@ -10,9 +10,9 @@ export interface Resources {
 export interface SandboxResources {
   /** The squid pod of a kubernetes run; the docker egress container has no limits. */
   egress: Resources;
-  /** Every run but managers, for the fields its flow leaves unset. */
+  /** Every run but managers and assistants, for the fields its flow leaves unset. */
   sandbox: Resources;
-  /** Manager runs, for the fields their flow leaves unset. */
+  /** Manager and assistant runs, for the fields their flow leaves unset. */
   manager: Resources;
 }
 

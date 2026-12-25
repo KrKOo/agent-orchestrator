@@ -61,6 +61,7 @@ export function caps(over: Partial<RunnerCapabilities> = {}): RunnerCapabilities
     labels: [],
     maxConcurrentJobs: 2,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: ["/Users/me/Documents"],
     harnesses: [{ id: "omp", version: "18.10.3" }],
     models: [],

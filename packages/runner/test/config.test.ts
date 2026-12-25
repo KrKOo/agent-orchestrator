@@ -58,6 +58,12 @@ describe("loadConfig token", () => {
   });
 });
 
+test("maxAssistants defaults to 2 and may be 0", async () => {
+  expect((await load({})).maxAssistants).toBe(2);
+  expect((await load({ maxAssistants: 0 })).maxAssistants).toBe(0);
+  await expect(load({ maxAssistants: -1 })).rejects.toThrow("maxAssistants");
+});
+
 describe("loadConfig sandbox.resources", () => {
   const egress = { cpus: 0.25, memoryMb: 512 };
   const sandbox = { cpus: 1, memoryMb: 2048 };

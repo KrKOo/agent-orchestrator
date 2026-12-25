@@ -1,4 +1,5 @@
 import type { Webhooks } from "@octokit/webhooks";
+import type { AssistantService } from "./assistant/service";
 import type { ServerConfig } from "./config";
 import type { CopyService } from "./copies";
 import type { Db } from "./db";
@@ -39,6 +40,8 @@ export interface AppDeps {
   copies: CopyService;
   /** Task projections and inbox delivery; attached to the hub by `createDeps`. */
   manager: ManagerService;
+  /** The users' assistant chats; attached to the hub by `createDeps`, started and stopped by `main.ts`. */
+  assistant: AssistantService;
   /** Matrix room bridge (issue #66); null without a `matrix` config. `main.ts` starts and stops it. */
   matrix: MatrixService | null;
 }

@@ -5,6 +5,7 @@
   "labels": ["pr-checker"],
   "maxConcurrentJobs": 2,
   "maxManagers": 1,
+  "maxAssistants": 2,
   "acceptUntrusted": true,
   "allowedRoots": [],
   "dataDir": "/var/lib/orch/runner",

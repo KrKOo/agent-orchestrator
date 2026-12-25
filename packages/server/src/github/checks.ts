@@ -14,7 +14,7 @@ export const ANNOTATIONS_PER_PATCH = 50;
 export const AWAITING_APPROVAL_SUMMARY = "Awaiting approval in orchestrator";
 const FINISHED_STEP = new Set(["succeeded", "skipped", "failed", "cancelled"]);
 
-export function checkNameOf(def: FlowDefinition): string {
+export function checkNameOf(def: Pick<FlowDefinition, "name" | "trigger">): string {
   return def.trigger.kind === "github_pull_request" ? (def.trigger.checkName ?? def.name) : def.name;
 }
 

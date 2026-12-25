@@ -1,4 +1,4 @@
-import type { FlowDefinition, Step, StepStatus } from "@orch/protocol";
+import type { RunDefinition, Step, StepStatus } from "@orch/protocol";
 import { type RefObject, useState } from "react";
 import type { StepView } from "../runState";
 import { type InputText, passLabels, type PickedPass, pickPass, shownPass, stepInputModel, templateParts, templateReason } from "../stepInput";
@@ -94,7 +94,7 @@ export function StepInput({
   /** Whether the run's event history, which holds the reported inputs, has arrived. */
   loaded: boolean;
   status: StepStatus;
-  definition: FlowDefinition;
+  definition: RunDefinition;
   inputs: Record<string, unknown>;
   manager: boolean;
   headingRef: RefObject<HTMLHeadingElement | null>;

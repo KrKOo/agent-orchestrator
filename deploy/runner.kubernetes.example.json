@@ -5,6 +5,7 @@
   "labels": ["k8s"],
   "maxConcurrentJobs": 4,
   "maxManagers": 1,
+  "maxAssistants": 2,
   "acceptUntrusted": true,
   "dataDir": "/data",
   "allowedRoots": ["/data/projects"],

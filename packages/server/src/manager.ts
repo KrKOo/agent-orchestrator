@@ -8,12 +8,13 @@ import {
   type RunStatus,
   type TaskEventKind,
 } from "@orch/protocol";
-import { and, asc, eq, gt, inArray, isNotNull, lt, max, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { schema, type Db } from "./db";
 import { safeSlice } from "./github/sanitize";
+import { consumedUpTo, firstTerminal, INBOX_RUN_STATUSES } from "./run-inbox";
 import { isTerminal } from "./runs";
 import { eventRow, runRow } from "./rows";
-import { childPrUrls, MANAGER_ACTIVE_STATUSES, MANAGER_STOPPED_TEXT, managerFailedText, OUTPUT_MAX, type TaskService } from "./tasks";
+import { childPrUrls, MANAGER_STOPPED_TEXT, managerFailedText, OUTPUT_MAX, type TaskService } from "./tasks";
 
 const { runs, runSteps, runEvents, taskMessages } = schema;
 
@@ -128,7 +129,7 @@ export class ManagerService {
     const held = this.db
       .select()
       .from(runs)
-      .where(and(eq(runs.runnerId, runnerId), eq(runs.role, "manager"), inArray(runs.status, [...MANAGER_ACTIVE_STATUSES])))
+      .where(and(eq(runs.runnerId, runnerId), eq(runs.role, "manager"), inArray(runs.status, [...INBOX_RUN_STATUSES])))
       .all();
     for (const run of held) {
       const task = run.taskId ? this.tasks.get(run.taskId) : undefined;
@@ -156,8 +157,7 @@ export class ManagerService {
    * cursor never moves back), so the projection in `onManagerEvent` repeating a stored one is harmless.
    */
   ackConsumed(runId: string, events: RunEvent[]): void {
-    let upToSeq = 0;
-    for (const ev of events) if (ev.type === "manager.consumed") upToSeq = Math.max(upToSeq, ev.payload.upToSeq);
+    const upToSeq = consumedUpTo(events);
     if (upToSeq === 0) return;
     const run = this.tasks.run(runId);
     if (run?.role === "manager" && run.taskId) this.tasks.ackInbox(run.taskId, upToSeq);
@@ -227,39 +227,6 @@ export class ManagerService {
     return open;
   }
 
-  /** Seq of the run's last server `run.status queued` event (a retry starts a new attempt there), else 0. */
-  private attemptStart(runId: string): number {
-    return (
-      this.db
-        .select({ seq: max(runEvents.seq) })
-        .from(runEvents)
-        .where(and(eq(runEvents.runId, runId), eq(runEvents.type, "run.status"), sql`json_extract(${runEvents.payload}, '$.status') = 'queued'`))
-        .get()?.seq ?? 0
-    );
-  }
-
-  /**
-   * True when the stored terminal `run.status` at `seq` is the first of the run's current attempt. A run the server
-   * ended itself (`runner_lost`, cancel grace timeout, `job.rejected`) can still get the runner's own terminal event
-   * later; acting on it again would repeat the outcome's notice and status change, maybe after a new manager started.
-   */
-  private firstTerminal(runId: string, seq: number): boolean {
-    const earlier = this.db
-      .select({ n: sql<number>`count(*)` })
-      .from(runEvents)
-      .where(
-        and(
-          eq(runEvents.runId, runId),
-          eq(runEvents.type, "run.status"),
-          gt(runEvents.seq, this.attemptStart(runId)),
-          lt(runEvents.seq, seq),
-          sql`json_extract(${runEvents.payload}, '$.status') IN ('succeeded', 'failed', 'cancelled')`,
-        ),
-      )
-      .get()!.n;
-    return earlier === 0;
-  }
-
   private onEvent(ev: RunEvent): void {
     try {
       this.handle(ev);
@@ -300,7 +267,7 @@ export class ManagerService {
         // batch's `manager.consumed` acks the items the finished one already handled.
         if (ev.payload.status === "running" && !isTerminal(run.status)) this.deliver(task, run);
         const status = ev.payload.status;
-        if ((status === "succeeded" || status === "failed" || status === "cancelled") && this.firstTerminal(run.id, ev.seq))
+        if ((status === "succeeded" || status === "failed" || status === "cancelled") && firstTerminal(this.db, run.id, ev.seq))
           this.onManagerTerminal(task, run, status, ev.payload.error);
         return;
       }

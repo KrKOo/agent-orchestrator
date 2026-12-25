@@ -18,8 +18,10 @@ import {
   parseInputValue,
   type PullRequestInput,
   RUN_NAME_MAX,
+  type RunDefinition,
   type RunOverrides,
   type RunRow,
+  type RunStatus,
 } from "@orch/protocol";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -32,8 +34,9 @@ import { GitHubError, parsePullUrl } from "./github/api";
 import { RpcError } from "./hub";
 import { type Op, type OpError, opFailure } from "./ops";
 import { parseIssueRef, repoApi } from "./repo-api";
+import { publicRun } from "./run-queries";
 import { runRow } from "./rows";
-import { isTerminal } from "./runs";
+import { isTerminal, type RetryRefusal } from "./runs";
 
 const { runs, runSteps } = schema;
 
@@ -182,6 +185,17 @@ async function fetchGitHubInput(
 }
 
 /**
+ * The definition a run of `def` with these inputs gets, or why this server cannot run it. Changes nothing. The Gitea check
+ * is on the materialized copy: an input can set the workspace repository.
+ */
+export function materializeRun(deps: Pick<AppDeps, "config">, def: FlowDefinition, inputs: Record<string, unknown>): Op<{ definition: FlowDefinition }> {
+  const materialized = materializeFlow(def, inputs);
+  if (!materialized.ok) return { ok: false, status: 400, body: { errors: materialized.errors } };
+  const giteaError = giteaWorkspaceError(deps.config.gitea, materialized.flow.workspace);
+  return giteaError === null ? { ok: true, definition: materialized.flow } : opFailure(400, giteaError);
+}
+
+/**
  * Creates a run of `flow` with resolved inputs, applying the flow's `forkPolicy` for PR runs. The run keeps its
  * own materialized copy (`materializeFlow`: bound fields filled in from the inputs), so scheduler, runner and retry
  * read final values. Task runs pass `opts.task` (role, handler and overrides) straight into `insertRun`. A dedupe
@@ -194,11 +208,8 @@ export async function startRun(
 ): Promise<Op<{ runId: string }>> {
   const resolved = await resolveInputs(deps, flow.definition.inputs, opts.inputs);
   if (!resolved.ok) return resolved;
-  const materialized = materializeFlow(flow.definition, resolved.inputs);
-  if (!materialized.ok) return { ok: false, status: 400, body: { errors: materialized.errors } };
-  // On the materialized copy: an input can set the workspace repository.
-  const giteaError = giteaWorkspaceError(deps.config.gitea, materialized.flow.workspace);
-  if (giteaError !== null) return { ok: false, status: 400, body: { error: giteaError } };
+  const materialized = materializeRun(deps, flow.definition, resolved.inputs);
+  if (!materialized.ok) return materialized;
   const status = initialPullRunStatus(flow.definition.trigger, resolved.untrustedPullSource);
   if (status === null) {
     return { ok: false, status: 403, body: { error: 'Flow forkPolicy is "skip": fork and first-time-contributor pull requests never run' } };
@@ -206,7 +217,7 @@ export async function startRun(
   opts.task?.authorize?.();
   const id = insertRun(
     deps,
-    { ...flow, definition: materialized.flow },
+    { ...flow, definition: materialized.definition },
     resolved.inputs,
     {
       triggerKind: "manual",
@@ -248,6 +259,7 @@ export async function startUserRun(
 }
 
 export function cancelRun(deps: Pick<AppDeps, "runs">, runId: string): Op {
+  if (!publicRun(deps, runId)) return opFailure(404, "Run not found");
   switch (deps.runs.cancel(runId)) {
     case "not_found":
       return { ok: false, status: 404, body: { error: "Run not found" } };
@@ -260,6 +272,7 @@ export function cancelRun(deps: Pick<AppDeps, "runs">, runId: string): Op {
 
 /** Moves a run waiting for approval (`awaiting_approval`) to the queue; `by` names the approver for the log. */
 export function approveRun(deps: Pick<AppDeps, "db" | "runs" | "scheduler">, runId: string, by: string): Op {
+  if (!publicRun(deps, runId)) return opFailure(404, "Run not found");
   const approved = deps.db
     .update(runs)
     .set({ status: "queued" })
@@ -267,8 +280,7 @@ export function approveRun(deps: Pick<AppDeps, "db" | "runs" | "scheduler">, run
     .returning({ id: runs.id })
     .all();
   if (approved.length === 0) {
-    const run = deps.runs.get(runId);
-    if (!run) return { ok: false, status: 404, body: { error: "Run not found" } };
+    const run = deps.runs.get(runId)!;
     return { ok: false, status: 409, body: { error: `Run is ${run.status}, not awaiting approval` } };
   }
   console.log(`[runs] run ${runId} approved by ${by}`);
@@ -277,8 +289,28 @@ export function approveRun(deps: Pick<AppDeps, "db" | "runs" | "scheduler">, run
   return { ok: true };
 }
 
-export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op {
-  const run = deps.runs.get(runId);
+function retryRefused(run: { status: RunStatus }, error: "not_found" | RetryRefusal): OpError {
+  switch (error) {
+    case "not_found":
+      return opFailure(404, "Run not found");
+    case "not_retryable":
+      return opFailure(409, `Run is ${run.status}; only failed or cancelled runs can be retried`);
+    case "unfinished_steps":
+      return opFailure(409, "Cannot skip unfinished steps");
+    case "mid_skipped_branch":
+      return opFailure(409, "This step is in a branch the run did not take; run from the first step of that branch");
+    case "bad_step":
+      return opFailure(400, "Invalid step index");
+  }
+}
+
+/** Every check of `retryRun`, and the step it would start from now. Changes nothing. */
+export function checkRetry(
+  deps: Pick<AppDeps, "db" | "runs" | "config">,
+  runId: string,
+  fromStepId?: string,
+): Op<{ run: typeof runs.$inferSelect; fromStepIdx: number }> {
+  const run = publicRun(deps, runId);
   if (!run) return { ok: false, status: 404, body: { error: "Run not found" } };
   // A manager restarts only through its task (`TaskService.ensureManager`): retrying an old one could bring it
   // back next to the live replacement, and two managers would act on the same inbox.
@@ -307,21 +339,16 @@ export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op 
   // The server config may have changed since the run was created.
   const giteaError = giteaWorkspaceError(deps.config.gitea, run.definition.workspace);
   if (giteaError !== null) return { ok: false, status: 400, body: { error: giteaError } };
+  const refusal = deps.runs.retryRefusal(run, fromStepIdx);
+  return refusal === null ? { ok: true, run, fromStepIdx } : retryRefused(run, refusal);
+}
+
+export function retryRun(deps: AppDeps, runId: string, fromStepId?: string): Op {
+  const checked = checkRetry(deps, runId, fromStepId);
+  if (!checked.ok) return checked;
+  const { run, fromStepIdx } = checked;
   const outcome = deps.runs.retry(runId, fromStepIdx);
-  if (!outcome.ok) {
-    switch (outcome.error) {
-      case "not_found":
-        return { ok: false, status: 404, body: { error: "Run not found" } };
-      case "not_retryable":
-        return { ok: false, status: 409, body: { error: `Run is ${run.status}; only failed or cancelled runs can be retried` } };
-      case "unfinished_steps":
-        return { ok: false, status: 409, body: { error: "Cannot skip unfinished steps" } };
-      case "mid_skipped_branch":
-        return { ok: false, status: 409, body: { error: "This step is in a branch the run did not take; run from the first step of that branch" } };
-      case "bad_step":
-        return { ok: false, status: 400, body: { error: "Invalid step index" } };
-    }
-  }
+  if (!outcome.ok) return retryRefused(run, outcome.error);
   console.log(`[runs] run ${runId} retry from step ${run.definition.steps[fromStepIdx]?.id ?? fromStepIdx}`);
   // Any PR run (webhook or manual) needs a fresh check run for the retried execution.
   if (run.github) deps.checks.createCheckRun(runId, false);
@@ -338,7 +365,7 @@ export function setRunHandler(
   runId: string,
   handler: "user" | "manager",
 ): Op<{ run: RunRow }> {
-  const run = deps.runs.get(runId);
+  const run = publicRun(deps, runId);
   if (!run) return opFailure(404, "Run not found");
   if (run.taskId === null || run.role !== "worker") return opFailure(400, "Only a task's worker runs have an intervention handler");
   const previous = run.interventionHandler ?? deps.tasks.get(run.taskId)?.settings.interventions;
@@ -358,16 +385,24 @@ export async function setRunModels(
   runId: string,
   models: HarnessModels,
 ): Promise<Op<{ run: RunRow }>> {
+  const run = publicRun(deps, runId);
   const errors = harnessModelErrors(models, "");
   if (errors.length) return { ok: false, status: 400, body: { errors } };
-  const run = deps.runs.get(runId);
-  if (!run) return opFailure(404, "Run not found");
+  return run ? switchRunModels(deps, run, models) : opFailure(404, "Run not found");
+}
+
+/** `setRunModels` for a run the caller may change: also a conversation's assistant run (`AssistantService.setModel`). */
+export async function switchRunModels(
+  deps: Pick<AppDeps, "db" | "runs" | "hub">,
+  run: { id: string; status: RunStatus; runnerId: string | null },
+  models: HarnessModels,
+): Promise<Op<{ run: RunRow }>> {
+  const runId = run.id;
   if (run.status === "succeeded") return opFailure(409, "Run already finished");
   if (run.status === "assigned" || run.status === "running" || run.status === "awaiting_input") {
-    const h = holder(deps, runId);
-    if (!h.ok) return h;
+    if (!run.runnerId || !deps.hub.isConnected(run.runnerId)) return opFailure(409, "Runner offline");
     try {
-      await deps.hub.rpc(h.runnerId, "job.setModels", { runId, models }, SET_MODELS_TIMEOUT_MS);
+      await deps.hub.rpc(run.runnerId, "job.setModels", { runId, models }, SET_MODELS_TIMEOUT_MS);
     } catch (err) {
       if (!(err instanceof RpcError)) throw err;
       if (err.kind === "offline") return opFailure(409, "Runner offline");
@@ -387,7 +422,7 @@ export async function setRunModels(
 
 /** Resolves the live runner holding a non-terminal run, or an op error. */
 function holder(deps: Pick<AppDeps, "runs" | "hub">, runId: string): { ok: true; runnerId: string } | OpError {
-  const run = deps.runs.get(runId);
+  const run = publicRun(deps, runId);
   if (!run) return { ok: false, status: 404, body: { error: "Run not found" } };
   if (isTerminal(run.status)) return { ok: false, status: 409, body: { error: "Run already finished" } };
   if (!run.runnerId || !deps.hub.isConnected(run.runnerId)) return { ok: false, status: 409, body: { error: "Runner offline" } };
@@ -420,6 +455,21 @@ export function respondElicitation(
   return { ok: true };
 }
 
+/** Why the step an answer names cannot take its action or choice, or null. */
+export function interventionAnswerError(definition: Pick<RunDefinition, "steps">, { stepId, action, choice }: InterventionAnswer): string | null {
+  const step = definition.steps.find((s) => s.id === stepId);
+  const isAskLoop = step?.kind === "loop" && step.stop.when === "ask";
+  if (step?.kind !== "intervention" && !isAskLoop) return `Step "${stepId}" is not an intervention step`;
+  if (action === "repeat" && !isAskLoop) return `Step "${stepId}" cannot be repeated`;
+  const choices = step.kind === "intervention" ? step.choices : undefined;
+  if (choice !== undefined && !choices) return `Step "${stepId}" has no choices`;
+  if (choice !== undefined && action !== "continue") return `A choice goes with "continue", not "${action}"`;
+  if (choices && action === "continue" && !choices.some((ch) => ch.id === choice)) {
+    return `Step "${stepId}" requires a choice (${choices.map((ch) => ch.id).join(", ")})`;
+  }
+  return null;
+}
+
 /** Answers an intervention gate: chat with a session, continue (with the pick on gates with choices), repeat (ask loop), or cancel. */
 export function respondIntervention(
   deps: AppDeps,
@@ -429,25 +479,9 @@ export function respondIntervention(
 ): Op {
   const h = holder(deps, runId);
   if (!h.ok) return h;
-  const run = deps.runs.get(runId)!;
-  const step = run.definition.steps.find((s) => s.id === answer.stepId);
-  const isAskLoop = step?.kind === "loop" && step.stop.when === "ask";
-  if (step?.kind !== "intervention" && !isAskLoop)
-    return { ok: false, status: 400, body: { error: `Step "${answer.stepId}" is not an intervention step` } };
-  if (answer.action === "repeat" && !isAskLoop)
-    return { ok: false, status: 400, body: { error: `Step "${answer.stepId}" cannot be repeated` } };
+  const error = interventionAnswerError(deps.runs.get(runId)!.definition, answer);
+  if (error !== null) return opFailure(400, error);
   const { action, session, text, choice } = answer;
-  const choices = step?.kind === "intervention" ? step.choices : undefined;
-  if (choice !== undefined && !choices) return { ok: false, status: 400, body: { error: `Step "${answer.stepId}" has no choices` } };
-  if (choice !== undefined && action !== "continue")
-    return { ok: false, status: 400, body: { error: `A choice goes with "continue", not "${action}"` } };
-  if (choices && action === "continue" && !choices.some((ch) => ch.id === choice)) {
-    return {
-      ok: false,
-      status: 400,
-      body: { error: `Step "${answer.stepId}" requires a choice (${choices.map((ch) => ch.id).join(", ")})` },
-    };
-  }
   deps.hub.sendToRunner(h.runnerId, {
     t: "intervention.respond",
     runId,

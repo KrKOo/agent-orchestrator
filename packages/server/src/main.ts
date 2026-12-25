@@ -25,6 +25,9 @@ function serve(config: ServerConfig): void {
   const app = createApp(deps);
   // Bun.serve throws a descriptive error when the port is taken.
   const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, websocket });
+  // Only with the port: a second server on the same data must not take the running actions of the first for interrupted.
+  // And in the same synchronous block, so before any request: nothing may confirm or answer around the recovery.
+  deps.assistant.start();
   deps.scheduler.start();
   deps.scheduler.kick();
   deps.copies.resume();
@@ -34,6 +37,7 @@ function serve(config: ServerConfig): void {
   );
   const shutdown = async (): Promise<void> => {
     deps.scheduler.stop();
+    deps.assistant.stopTimer();
     deps.matrix?.stop();
     void server.stop(true);
     // What is left after that (a large clone) goes at the next start.

@@ -25,6 +25,7 @@ import {
   type InputDef,
   type ManagerToolCall,
   type ManagerToolCallOf,
+  type RunDefinition,
   type RunOverrides,
   type Step,
   type TaskRepo,
@@ -195,8 +196,9 @@ function runText(run: RunRecord, text: string): string {
  * worktree: `direct` + `rw` would let the child change the user's live clone with no branch and no PR to review,
  * outside the integration-branch workflow. Read-only direct mounts (analysis) stay allowed.
  */
-function checkWorkspace(task: TaskRecord, def: FlowDefinition): TaskRepo | null {
+function checkWorkspace(task: TaskRecord, def: Pick<RunDefinition, "workspace">): TaskRepo | null {
   const ws = def.workspace;
+  if (ws.kind === "empty") throw new ManagerToolError("the workspace must be a task repository or the task's scratch repository");
   if (ws.kind === "github_checkout" || isTaskScratchWorkspace(task, ws)) return null;
   const repo = repoForWorkspace(task, ws);
   if (repo === null) {
@@ -355,7 +357,7 @@ function checkManagerFlow(task: TaskRecord, def: FlowDefinition): void {
   checkNetworkMode(task, def);
 }
 
-function checkNetworkMode(task: TaskRecord, def: FlowDefinition): void {
+function checkNetworkMode(task: TaskRecord, def: Pick<RunDefinition, "sandbox">): void {
   if (!task.settings.allowNetworkModes.includes(def.sandbox.network.mode)) {
     throw new ManagerToolError(
       `network mode "${def.sandbox.network.mode}" is not allowed for this task (allowed: ${task.settings.allowNetworkModes.join(", ")})`,

@@ -12,6 +12,7 @@ import { Outbox } from "./outbox";
 import { DockerSandboxProvider } from "./sandbox/docker";
 import { KubectlClient, KubernetesSandboxProvider } from "./sandbox/kubernetes";
 import type { SandboxProvider } from "./sandbox/types";
+import { sweepEmptyWorkspaces } from "./workspace";
 
 const LIBRARY_RESCAN_MS = 60_000;
 
@@ -35,7 +36,9 @@ async function main(): Promise<void> {
     console.error(`[main] ${(err as Error).message}`);
     process.exit(1);
   }
-  await sandboxes.reap();
+  // An agent that is still alive could redirect the deletion with symlinks. Only the listing is awaited, not the deletion.
+  if (await sandboxes.reap()) await sweepEmptyWorkspaces(config);
+  else console.warn("[main] sandboxes of a previous process may be left; keeping the workspaces of its assistant runs");
 
   let gateway: Gateway;
   try {
@@ -65,9 +68,9 @@ async function main(): Promise<void> {
     flushEvents: () => outbox.flush(),
     seedOutbox: (runId, seqFrom) => outbox.seed(runId, seqFrom),
     send,
-    rpc: <T>(method: RunnerRpcMethod, params: unknown) => {
+    rpc: <T>(method: RunnerRpcMethod, params: unknown, timeoutMs?: number) => {
       if (!conn) return Promise.reject(new Error("Not connected"));
-      return conn.rpc<T>(method, params);
+      return conn.rpc<T>(method, params, timeoutMs);
     },
   });
 
@@ -86,6 +89,7 @@ async function main(): Promise<void> {
         labels: config.labels,
         maxConcurrentJobs: config.maxConcurrentJobs,
         maxManagers: config.maxManagers,
+        maxAssistants: config.maxAssistants,
         allowedRoots: config.allowedRoots,
         harnesses: [{ id: "omp", version: harnessVersion }],
         models,
@@ -128,6 +132,12 @@ async function main(): Promise<void> {
         return;
       case "manager.inbox":
         jobs.deliverInbox(msg.runId, msg.items);
+        return;
+      case "assistant.inbox":
+        jobs.deliverAssistantInbox(msg.runId, msg.items);
+        return;
+      case "assistant.stop":
+        jobs.stopReply(msg.runId, msg);
         return;
       case "rpc.call": {
         const result: Promise<unknown> =

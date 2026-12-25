@@ -2,7 +2,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { AppDeps } from "../deps";
-import { clearSessionCookie, loginAllowed, setSessionCookie, upsertUser, type SessionUser } from "./session";
+import { clearSessionCookie, setSessionCookie, upsertUser } from "./session";
+import { loginAllowed, type SessionUser } from "./users";
 
 export const STATE_COOKIE = "orch_oauth_state";
 const STATE_TTL_S = 600;

@@ -22,9 +22,10 @@ export type CancelOutcome = "not_found" | "already_terminal" | "cancelled" | "re
 /** How long a runner gets to report a requested cancel before the server marks the run cancelled itself. */
 export const CANCEL_GRACE_MS = 30_000;
 
-export type RetryOutcome =
-  | { ok: true; error?: undefined }
-  | { ok: false; error: "not_found" | "not_retryable" | "bad_step" | "unfinished_steps" | "mid_skipped_branch" };
+/** Why a run cannot be retried from a step. */
+export type RetryRefusal = "not_retryable" | "bad_step" | "unfinished_steps" | "mid_skipped_branch";
+
+export type RetryOutcome = { ok: true; error?: undefined } | { ok: false; error: "not_found" | RetryRefusal };
 
 /** Persistence + projection of run events, and server-side run state changes. */
 export class RunService {
@@ -118,6 +119,26 @@ export class RunService {
     this.hub.publishRunChange(runId);
   }
 
+  /** Why `retry` would refuse the run as it is now, or null. Changes nothing. */
+  retryRefusal(run: Pick<RunRecord, "id" | "status" | "definition">, fromStepIdx: number): RetryRefusal | null {
+    if (!RETRYABLE_STATUSES.includes(run.status)) return "not_retryable";
+    if (fromStepIdx < 0 || fromStepIdx >= run.definition.steps.length) return "bad_step";
+    const prior = this.db
+      .select({ idx: runSteps.idx, status: runSteps.status, structured: runSteps.structured })
+      .from(runSteps)
+      .where(eq(runSteps.runId, run.id))
+      .all();
+    if (prior.some((s) => s.idx < fromStepIdx && s.status !== "succeeded" && s.status !== "skipped")) return "unfinished_steps";
+    // A branch the previous attempt did not take never ran: starting past its first step would run the rest
+    // of it without the earlier branch steps' outputs (templates would silently read empty values).
+    const midSkipped = branchBlocks(conditionBranches(run.definition)).some((b) => {
+      if (fromStepIdx <= b.start || fromStepIdx > b.end) return false;
+      const taken = (prior.find((s) => s.idx === b.cond)?.structured as { branch?: unknown } | null | undefined)?.branch;
+      return taken !== b.branch;
+    });
+    return midSkipped ? "mid_skipped_branch" : null;
+  }
+
   /**
    * Moves a `failed` or `cancelled` run back to `queued` so the scheduler re-dispatches it: steps `idx >= fromStepIdx`
    * reset to pending, earlier steps keep their outputs, and the step cursor travels with the run.
@@ -128,23 +149,8 @@ export class RunService {
   retry(runId: string, fromStepIdx: number): RetryOutcome {
     const run = this.get(runId);
     if (!run) return { ok: false, error: "not_found" };
-    if (!RETRYABLE_STATUSES.includes(run.status)) return { ok: false, error: "not_retryable" };
-    if (fromStepIdx < 0 || fromStepIdx >= run.definition.steps.length) return { ok: false, error: "bad_step" };
-    const prior = this.db
-      .select({ idx: runSteps.idx, status: runSteps.status, structured: runSteps.structured })
-      .from(runSteps)
-      .where(eq(runSteps.runId, runId))
-      .all();
-    if (prior.some((s) => s.idx < fromStepIdx && s.status !== "succeeded" && s.status !== "skipped"))
-      return { ok: false, error: "unfinished_steps" };
-    // A branch the previous attempt did not take never ran: starting past its first step would run the rest
-    // of it without the earlier branch steps' outputs (templates would silently read empty values).
-    const midSkipped = branchBlocks(conditionBranches(run.definition)).some((b) => {
-      if (fromStepIdx <= b.start || fromStepIdx > b.end) return false;
-      const taken = (prior.find((s) => s.idx === b.cond)?.structured as { branch?: unknown } | null | undefined)?.branch;
-      return taken !== b.branch;
-    });
-    if (midSkipped) return { ok: false, error: "mid_skipped_branch" };
+    const error = this.retryRefusal(run, fromStepIdx);
+    if (error !== null) return { ok: false, error };
     const ev: RunEvent = {
       runId,
       seq: this.maxSeq(runId) + 1,

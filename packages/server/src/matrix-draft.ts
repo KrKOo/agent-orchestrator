@@ -18,7 +18,7 @@ import {
 } from "@orch/protocol";
 import { eq, like } from "drizzle-orm";
 import { z } from "zod";
-import { PASSWORD_USER_ID } from "./auth/session";
+import { PASSWORD_USER_ID } from "./auth/users";
 import type { ServerConfig } from "./config";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";

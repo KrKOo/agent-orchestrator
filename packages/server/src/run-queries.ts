@@ -1,6 +1,6 @@
 // Reads of runs shared by the REST handlers, the run stream (`ws/browser.ts`) and the user tools.
 import { type RunDetail, type RunEvent, type RunRow, RUNS_PAGE_SIZE, type RunsQuery } from "@orch/protocol";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
 import { type Op, opFailure } from "./ops";
@@ -8,7 +8,22 @@ import { eventRow, findingRow, runRow, stepRow } from "./rows";
 
 const { runs, runSteps, runEvents, findings } = schema;
 
-/** Newest first, at most `limit` rows; `before` pages on the same `(createdAt, id)` order. */
+/**
+ * The run unless it is an assistant's: that is a user's private chat, which nothing but its own service and its owner's
+ * reads (`{ assistant: true }`) may touch. Every operation on a run named by id looks it up here.
+ */
+export function publicRun(deps: Pick<AppDeps, "runs">, id: string): ReturnType<AppDeps["runs"]["get"]> {
+  const run = deps.runs.get(id);
+  return run?.role === "assistant" ? undefined : run;
+}
+
+/** Reads of a run by id: `assistant` lets in an assistant's run, for its owner only (the caller checks that). */
+interface RunReadOptions {
+  assistant?: boolean;
+}
+const readableRun = (deps: Pick<AppDeps, "runs">, id: string, opts: RunReadOptions) => (opts.assistant ? deps.runs.get(id) : publicRun(deps, id));
+
+/** Newest first, without assistant runs, at most `limit` rows; `before` pages on the same `(createdAt, id)` order. */
 export function listRuns(deps: Pick<AppDeps, "db">, query: RunsQuery, limit = RUNS_PAGE_SIZE): RunRow[] {
   const { flowId, status, before, q, taskId, handler } = query;
   // instr() rather than LIKE: the search text is matched literally, with no `%`/`_` escaping to get wrong.
@@ -20,6 +35,7 @@ export function listRuns(deps: Pick<AppDeps, "db">, query: RunsQuery, limit = RU
     .from(runs)
     .where(
       and(
+        or(isNull(runs.role), ne(runs.role, "assistant")),
         flowId ? eq(runs.flowId, flowId) : undefined,
         status ? inArray(runs.status, status) : undefined,
         before
@@ -53,8 +69,8 @@ export function listRuns(deps: Pick<AppDeps, "db">, query: RunsQuery, limit = RU
     .map(runRow);
 }
 
-export function runDetail(deps: Pick<AppDeps, "db" | "runs">, id: string): Op<{ detail: RunDetail }> {
-  const run = deps.runs.get(id);
+export function runDetail(deps: Pick<AppDeps, "db" | "runs">, id: string, opts: RunReadOptions = {}): Op<{ detail: RunDetail }> {
+  const run = readableRun(deps, id, opts);
   if (!run) return opFailure(404, "Run not found");
   return {
     ok: true,
@@ -82,7 +98,8 @@ export function runEventsAfter(
   runId: string,
   afterSeq: number,
   limit?: number,
+  opts: RunReadOptions = {},
 ): Op<{ events: RunEvent[] }> {
-  if (!deps.runs.get(runId)) return opFailure(404, "Run not found");
+  if (!readableRun(deps, runId, opts)) return opFailure(404, "Run not found");
   return { ok: true, events: eventsAfter(deps, runId, afterSeq, limit) };
 }

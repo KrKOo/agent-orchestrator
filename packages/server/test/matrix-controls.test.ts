@@ -386,6 +386,15 @@ describe("Matrix run controls", () => {
     expect(await say(`!cancel ${queued.slice(-8)}`)).toEqual([`Run ${queued.slice(-8)} already ended: 🚫 cancelled.`]);
   });
 
+  test("a command with the id of an assistant run answers as for an unknown one", async () => {
+    const { deps, say } = world();
+    const chat = addRun(deps, { role: "assistant", conversationId: "c1", status: "running" });
+    for (const command of ["!cancel", "!retry"]) {
+      expect(await say(`${command} ${chat}`)).toEqual([`No run of Login matches "${chat}". !runs lists the runs.`]);
+    }
+    expect(deps.runs.get(chat)!.status).toBe("running");
+  });
+
   test("!approve queues a run awaiting approval and refuses others", async () => {
     const { deps, say } = world();
     const waiting = addRun(deps, { taskId: TASK, role: "worker", status: "awaiting_approval", definition });

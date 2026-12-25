@@ -187,8 +187,8 @@ Flows pick the runner through `runnerLabels` (here `k8s`). Every `runners.list` 
 |Key|Pod|`cpu`|`memory`|
 |---|---|---|---|
 |`egress`|squid egress proxy of every run|`250m`|`512Mi`|
-|`sandbox`|sandbox of every run except managers|`1`|`2Gi`|
-|`manager`|sandbox of task manager runs|`500m`|`1Gi`|
+|`sandbox`|sandbox of every run except managers and assistants|`1`|`2Gi`|
+|`manager`|sandbox of task manager and assistant runs|`500m`|`1Gi`|
 
 A runner overrides single fields; the others keep their default:
 
@@ -213,8 +213,8 @@ runners:
   and these win over `sandbox` and `manager`. An older runner image ignores this block and applies its own default of
   2 CPUs and 4096 MB.
 - For a ResourceQuota on the runners' namespace: a run reserves sandbox plus egress, by default 1.25 CPU and 2.5Gi, a
-  manager 750m and 1.5Gi. A runner with the default `maxConcurrentJobs: 2` and `maxManagers: 1` so needs up to 3.25 CPU
-  and 6.5Gi, plus the runner pod itself and whatever flows set above the default. A quota on CPU or memory also
+  manager or an assistant 750m and 1.5Gi. A runner with the default `maxConcurrentJobs: 2`, `maxManagers: 1` and
+  `maxAssistants: 2` so needs up to 4.75 CPU and 9.5Gi, plus the runner pod itself and whatever flows set above the default. A quota on CPU or memory also
   requires `resources` on the runner pod, which has none by default.
 
 ## Model credentials

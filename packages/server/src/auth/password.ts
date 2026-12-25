@@ -3,7 +3,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { issueMessages, readJson } from "../api/util";
 import type { AppDeps } from "../deps";
-import { clearSessionCookie, PASSWORD_USER_ID, setSessionCookie, type SessionUser, upsertUser } from "./session";
+import { clearSessionCookie, setSessionCookie, upsertUser } from "./session";
+import { PASSWORD_USER_ID, type SessionUser } from "./users";
 
 const sha256 = (value: string): Buffer => createHash("sha256").update(value, "utf8").digest();
 

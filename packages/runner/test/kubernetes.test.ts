@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { KubernetesSandboxConfig, RunnerConfig } from "../src/config";
+import { RunDefinition } from "@orch/protocol";
+import { type KubernetesSandboxConfig, type RunnerConfig, runnerTag } from "../src/config";
 import { DEFAULT_SANDBOX_RESOURCES } from "../src/resources";
 import {
   EGRESS_GID,
@@ -24,7 +25,8 @@ import {
   type Spawn,
   type VolumeMount,
 } from "../src/sandbox/kubernetes";
-import type { CreateSandbox, Mount, SandboxProcess } from "../src/sandbox/types";
+import { type CreateSandbox, type Mount, SandboxLeftError, type SandboxProcess } from "../src/sandbox/types";
+import { prepareWorkspace } from "../src/workspace";
 
 const RUN_ID = "01J0000000000000000000ABCD";
 const R = RUN_ID.toLowerCase();
@@ -87,6 +89,7 @@ function runnerConfig(over: Partial<KubernetesSandboxConfig> = {}): RunnerConfig
     labels: [],
     maxConcurrentJobs: 1,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [dataDir],
     acceptUntrusted: false,
     dataDir,
@@ -137,6 +140,7 @@ class FakeKube implements KubeClient {
   calls: string[] = [];
   created: KubeObject[] = [];
   deletes: { kinds: readonly string[]; selector: string }[] = [];
+  deleteError: Error | null = null;
   execs: { pod: string; container: string; argv: string[] }[] = [];
   logText = "";
   /** `/proc/1/cmdline` per readiness poll; the last one repeats. */
@@ -162,6 +166,7 @@ class FakeKube implements KubeClient {
   async deleteByLabel(kinds: readonly string[], selector: string): Promise<void> {
     this.calls.push(`delete ${selector}`);
     this.deletes.push({ kinds, selector });
+    if (this.deleteError) throw this.deleteError;
   }
   exec(pod: string, container: string, argv: string[]): SandboxProcess {
     this.execs.push({ pod, container, argv });
@@ -451,6 +456,23 @@ describe("kubernetes mounts", () => {
     expect(await mountToSubPath(m, env(), () => {})).toEqual({ name: "data", mountPath: workspace, subPath: "worktrees/w1", readOnly: true });
   });
 
+  test("the empty workspace of an assistant run is a writable subPath of its run dir", async () => {
+    const definition = RunDefinition.parse({
+      name: "Assistant",
+      workspace: { kind: "empty" },
+      harness: { id: "omp", model: "m" },
+      steps: [{ kind: "prompt", id: "assistant", name: "Assistant", prompt: "p" }],
+    });
+    const { hostPath, mounts } = await prepareWorkspace(
+      { runId: "a1", trust: "owner", definition, inputs: {}, assistant: { conversationId: "c", brief: "", tools: [] } },
+      runnerConfig(),
+      { runDir: join(dataDir, "runs", "a1"), rpc: () => Promise.reject(new Error("no rpc")), gitUrl: "", log: () => {} },
+    );
+    const subPath = `runs/a1/workspace-${runnerTag("runner-1")}`;
+    expect(hostPath).toBe(join(dataDir, subPath));
+    expect(await Promise.all(mounts.map((m) => mountToSubPath(m, env(), () => {})))).toEqual([{ name: "data", mountPath: hostPath, subPath }]);
+  });
+
   test("a source whose name starts with dots stays under dataDir", async () => {
     const dotdot = join(dataDir, "..repos");
     mkdirSync(dotdot, { recursive: true });
@@ -623,6 +645,22 @@ describe("KubernetesSandboxProvider", () => {
     expect(kube.deletes).toEqual([{ kinds: RUN_OBJECT_KINDS, selector: `orch.runner=runner-1,orch.run=${RUN_ID}` }]);
     await provider(kube).reap();
     expect(kube.deletes[1]).toEqual({ kinds: RUN_OBJECT_KINDS, selector: "orch.runner=runner-1" });
+  });
+
+  test("destroy, reap and a failed create tell whether pods may be left", async () => {
+    const kube = new FakeKube();
+    expect(await (await provider(kube).create(spec())).destroy()).toBe(true);
+    expect(await provider(kube).reap()).toBe(true);
+    const unready = { lookup: async () => [] };
+    await expect(provider(kube, { sandboxHost: "runner.invalid" }, unready).create(spec())).rejects.not.toBeInstanceOf(SandboxLeftError);
+
+    const sandbox = await provider(kube).create(spec());
+    kube.deleteError = new Error("api server down");
+    expect(await sandbox.destroy()).toBe(false);
+    expect(await provider(kube).reap()).toBe(false);
+    const failed = provider(kube, { sandboxHost: "runner.invalid" }, unready).create(spec());
+    await expect(failed).rejects.toBeInstanceOf(SandboxLeftError);
+    await expect(failed).rejects.toThrow("resolved to no address");
   });
 
   test("exec runs argv through the cd wrapper in the sandbox container", async () => {

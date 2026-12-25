@@ -25,11 +25,11 @@ bun packages/server/src/main.ts runner-token create --name laptop   # prints run
 { "runnerId": "<from CLI>", "token": "<from CLI>", "allowedRoots": ["/Users/me/Documents"] }
 ```
 
-Other runner fields (defaults): `serverUrl` (`ws://127.0.0.1:7800/runner/ws`), `labels`, `maxConcurrentJobs` (2), `acceptUntrusted` (false), `dataDir` (`~/.agent-orchestrator/runner`), `skillDirs`, `commandDirs` (`~/.omp/agent/*`, `~/.claude/*`), `ports` (`mcp` 7802, `broker` 7803, `gateway` 7804), `hostBind` (`127.0.0.1`; docker bridge IP on Linux), `dockerRuntime` (e.g. `runsc`), `git.authorName/authorEmail`, `sandbox` (`{provider: "docker"}`; `{provider: "kubernetes", kubernetes: {…}}` for a runner inside a cluster, see [`deploy/kubernetes.md`](deploy/kubernetes.md)).
+Other runner fields (defaults): `serverUrl` (`ws://127.0.0.1:7800/runner/ws`), `labels`, `maxConcurrentJobs` (2), `maxManagers` (1; task managers at once), `maxAssistants` (2; [assistant](#assistant-api) chats at once), `acceptUntrusted` (false), `dataDir` (`~/.agent-orchestrator/runner`), `skillDirs`, `commandDirs` (`~/.omp/agent/*`, `~/.claude/*`), `ports` (`mcp` 7802, `broker` 7803, `gateway` 7804), `hostBind` (`127.0.0.1`; docker bridge IP on Linux), `dockerRuntime` (e.g. `runsc`), `git.authorName/authorEmail`, `sandbox` (`{provider: "docker"}`; `{provider: "kubernetes", kubernetes: {…}}` for a runner inside a cluster, see [`deploy/kubernetes.md`](deploy/kubernetes.md)).
 
 `sandbox.resources` sets the CPU and memory of sandboxes whose flow leaves them unset, for both providers: `sandbox`
-(default `{cpu: "1", memory: "2Gi"}`) for all runs but managers, `manager` (`{cpu: "500m", memory: "1Gi"}`) for a task's
-manager. Every field falls back on its own. `egress` (`{cpu: "250m", memory: "512Mi"}`) sizes the squid pod of Kubernetes
+(default `{cpu: "1", memory: "2Gi"}`) for all runs but managers and assistants, `manager` (`{cpu: "500m", memory: "1Gi"}`) for
+both of these. Every field falls back on its own. `egress` (`{cpu: "250m", memory: "512Mi"}`) sizes the squid pod of Kubernetes
 runners only; the Docker egress container has no limits. In a flow, `sandbox.cpus` and `sandbox.memoryMb` win over the
 runner's defaults, each on its own. Flows saved with values (2 CPUs and 4096 MB were stored by default) keep them until
 the fields are cleared in the flow editor. Quantities and quota sizing: [`deploy/kubernetes.md`](deploy/kubernetes.md#sandboxresources).
@@ -160,7 +160,7 @@ See `deploy/`: `server.Dockerfile`, `compose.yml` (server + Caddy TLS, `ORCH_DOM
 
 **Upgrading.** Upgrade the server and **all** runners together whenever `WIRE_PROTOCOL`
 (`packages/protocol/src/wire.ts`, which lists what each version changed) differs between the old and the new version, as
-for the change to 16 (`step.input` events). The server drops the `hello` of an older or newer runner and logs
+for the change to 17 (assistant runs). The server drops the `hello` of an older or newer runner and logs
 `[runner <id>] dropped invalid hello message`. The runner logs no error and stays connected, but shows as offline on the
 Runners page (with a current "last seen") and gets no jobs, so runs only it can take stay queued. Runs it already held
 are not failed as `runner_lost` while it stays connected. The order does not matter: the runner sends `hello` again on
@@ -434,6 +434,41 @@ the task repositories. Child runs on it push their own branch `orch/<run id>`, a
 restarted on the next one with a summary of the task, its child runs and the chat so far. If it fails, the task shows
 "needs input" and your next message restarts it. Manager runs count against the runner's `maxManagers` (default 1), not
 `maxConcurrentJobs`, so a one-slot runner can still run the manager's children.
+
+## Assistant (API)
+
+The assistant is one chat per user that operates the whole orchestrator: it looks things up, explains failed runs, starts
+flows and tasks, and proposes changes. This is its backend; the web UI has no chat window for it yet.
+
+- It runs on one of your own connected runners as a run of its own, in an empty directory with network access to the
+  model gateway only. These runs take slots of their own (`maxAssistants` in the runner config, default 2) and the
+  sandbox resources of managers (`sandbox.resources.manager`). They appear in no list; only you can open yours.
+- Its tools are those of [MCP access](#mcp-access-your-own-agent), run by the server as you.
+- **Confirmations.** Reading, starting runs and creating tasks happens at once. Everything that deletes, overwrites, stops,
+  approves or answers something waits until you confirm it, and so do a task with `autoMergeFinal` or open network access
+  and a run with open network access. The server enforces this: a message such as "yes" confirms nothing. An action can be
+  confirmed for 24 hours and runs once. If the server stops while it runs, it is marked `interrupted`: its outcome is
+  unknown, and it is not run again. The card shows everything you confirm; what is too long to show in full is refused,
+  and you do it in the web UI instead. If the flow or the task settings it is about changed since, a run to cancel or retry
+  was retried, a runner to delete got further runs, or the request it answers was closed, nothing runs, and the assistant
+  has to propose it again.
+- **Limit of the confirmations.** They cover what the assistant does itself, not what a task's manager does. The
+  assistant creates tasks, writes to them and hands runs to their manager without asking. A manager may start your stored
+  flows, also those with open network access (`allowNetworkModes` covers only built-in flows and those it creates), and
+  answers permission requests of the runs it handles. Text that misleads the assistant could reach these without a click.
+- It cannot register runners, because the token would end up in the chat.
+- Server and runners must be upgraded together (wire protocol 17): an older runner cannot connect to this server.
+
+|Route under `/api/assistant`|Does|
+|---|---|
+|`GET /conversation`|Your open conversation with messages, actions and state; created on the first call|
+|`POST /conversations`|"New chat": ends the open one with its run and its waiting actions|
+|`GET /conversations/:id`|One of your conversations|
+|`POST /conversations/:id/messages`|`{ text, page? }`; `page` is the path you are on, so "cancel this run" works. 503 when none of your connected runners can answer|
+|`POST /conversations/:id/stop`|Ends the current reply. Messages the assistant has not read yet come with your next one, as context only; results of actions still reach it|
+|`PUT /conversations/:id/model`|`{ model }`, also for later conversations|
+|`POST /conversations/:id/actions/:actionId/confirm`, `…/reject`|Decides on an action|
+|`WS /conversations/:id/stream?afterSeq=N`|Messages, actions, state (`starting`, `working`, `idle`, `unavailable`) and live text|
 
 ## Matrix control (Element)
 

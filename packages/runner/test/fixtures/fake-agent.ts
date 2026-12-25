@@ -3,6 +3,7 @@
  * ("Hello", ", ", "world") and one `tool_call`, then ends with `end_turn`. Prompt keywords:
  * - `write <file>`: first creates <file> (content "hi\n") in the session cwd.
  * - `slow`: waits for `session/cancel` and ends with `cancelled`.
+ * - `slow stubborn`: ignores `session/cancel` too.
  * - `ask`: requests permission first and streams the chosen optionId (or "denied") as a fourth chunk.
  * - `read <file>`: streams the content of <file> (relative to the session cwd) as an extra chunk.
  * - `echo`: streams the full prompt text as the last chunk.
@@ -169,7 +170,7 @@ const app = acp
     if (text.includes("slow")) {
       process.stderr.write("fake-agent: waiting for cancel\n");
       await chunk("Counting");
-      await session.cancel.promise;
+      await (text.includes("stubborn") ? new Promise(() => {}) : session.cancel.promise);
       return { stopReason: "cancelled" };
     }
 

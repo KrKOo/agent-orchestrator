@@ -2,7 +2,7 @@
 // Timestamps are epoch milliseconds.
 import { z } from "zod";
 import { RunEvent, type Finding, type PushedHead, RunStatus, type StepStatus } from "./events";
-import { type FlowDefinition, HarnessModels } from "./flow";
+import { type FlowDefinition, HarnessModels, type RunDefinition } from "./flow";
 import { type TaskCopies, TaskIntegration, TaskMessage, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
@@ -67,7 +67,7 @@ export interface RunRow {
   flowId: string;
   flowName: string;
   flowVersion: number;
-  definition: FlowDefinition;
+  definition: RunDefinition;
   inputs: Record<string, unknown>;
   status: RunStatus;
   trust: "owner" | "untrusted";
@@ -87,7 +87,8 @@ export interface RunRow {
   workspace: WorkspaceInfo | null;
   /** The task the run belongs to: its manager run, or a child run the manager started. */
   taskId: string | null;
-  role: "manager" | "worker" | null;
+  /** `assistant`: the run behind a user's assistant chat; no list shows it. */
+  role: "manager" | "worker" | "assistant" | null;
   /** Task child runs: who answers the run's interventions and permission requests. */
   interventionHandler: "user" | "manager" | null;
   /** Last commit the run pushed to its own branch, if any. */

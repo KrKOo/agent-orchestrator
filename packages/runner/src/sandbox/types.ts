@@ -44,17 +44,29 @@ export interface Sandbox {
    * written beside its target and renamed over it, so a process starting meanwhile reads the old or the new file.
    */
   writeFiles(files: SandboxFile[]): Promise<void>;
-  /** Idempotent; removes every resource the sandbox created. */
-  destroy(): Promise<void>;
+  /**
+   * Idempotent; removes every resource the sandbox created. True once nothing runs in it anymore; false when that is not
+   * certain (failures are logged, never thrown): then its processes may still change what is mounted writable.
+   */
+  destroy(): Promise<boolean>;
+}
+
+/** `create` failed with `cause`, and what it had started could not be removed: a `destroy()` that returned false. */
+export class SandboxLeftError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "SandboxLeftError";
+  }
 }
 
 export interface SandboxProvider {
   id: SandboxProviderId;
   /** Host name or IP the sandbox (through its egress proxy) reaches the runner's MCP and gateway ports on. */
   readonly sandboxHost: string;
+  /** Removes what it started when it fails; throws a `SandboxLeftError` when that failed too. */
   create(spec: CreateSandbox): Promise<Sandbox>;
-  /** Removes sandboxes a previous runner process left behind; failures warn and never throw. */
-  reap(): Promise<void>;
+  /** Removes sandboxes a previous runner process left behind; failures warn and never throw. True once none is left. */
+  reap(): Promise<boolean>;
 }
 
 /** Wraps a Bun `FileSink` (spawn stdin) as a web `WritableStream`. */

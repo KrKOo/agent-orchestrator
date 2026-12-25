@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { PushedHead, RunEvent, RunStatus } from "./events";
-import { FlowDefinition, HarnessModels, InterventionAction } from "./flow";
+import { AssistantContext, AssistantInboxItem } from "./assistant";
+import { HarnessModels, InterventionAction, RunDefinition } from "./flow";
 import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./task";
 
 /**
@@ -23,8 +24,10 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 15: manager tool `update_flow`, and `repo`/`host` of `start_run` (an older runner offers neither: it registers the
  *     tools and drops unknown arguments by its own schemas, so the manager's prompt would name a tool it lacks).
  * 16: `step.input` events (an older server drops the whole `job.events` batch carrying one).
+ * 17: assistant runs: `AssignedRun.assistant`, the workspace `empty`, `assistant.inbox` and `assistant.stop`, the
+ *     `assistant.tool` RPC and the `maxAssistants` capability (an older runner knows none of them).
  */
-export const WIRE_PROTOCOL = 16;
+export const WIRE_PROTOCOL = 17;
 
 export const CatalogEntry = z.object({ name: z.string(), description: z.string() });
 export type CatalogEntry = z.infer<typeof CatalogEntry>;
@@ -42,13 +45,18 @@ export type SandboxProviderId = z.infer<typeof SandboxProviderId>;
 
 export const RunnerCapabilities = z.object({
   labels: z.array(z.string()),
-  /** Non-manager runs at once; manager runs (tasks) do not count against it (see `maxManagers`). */
+  /** Runs at once, not counting manager runs (`maxManagers`) and assistant runs (`maxAssistants`). */
   maxConcurrentJobs: z.number().int().min(1),
   /**
    * Manager runs at once. Separate from `maxConcurrentJobs`: a manager waits on child runs for its whole
    * life, so on a one-slot runner sharing the cap would deadlock it against its own children.
    */
   maxManagers: z.number().int().min(0).default(1),
+  /**
+   * Assistant runs at once, with slots of their own so that no task or job blocks a user's chat. A runner that does not
+   * say it can take them gets none: capabilities stored before protocol 17 lack the field.
+   */
+  maxAssistants: z.number().int().min(0).default(0),
   allowedRoots: z.array(z.string()),
   harnesses: z.array(z.object({ id: z.string(), version: z.string() })),
   /** Optional on the wire (defaults empty) so pre-model runners still parse; runners advertise it in hello. */
@@ -63,7 +71,7 @@ export type RunnerCapabilities = z.infer<typeof RunnerCapabilities>;
 export const AssignedRun = z.object({
   runId: z.string(),
   trust: z.enum(["owner", "untrusted"]),
-  definition: FlowDefinition,
+  definition: RunDefinition,
   /** Resolved inputs: `github_issue` inputs are `GitHubIssueInput`, `github_pull_request` inputs `PullRequestInput` objects. */
   inputs: z.record(z.string(), z.unknown()),
   /** The run's pull request (flows with a `github_pull_request` input); the runner checks out `headSha` on the host. */
@@ -91,6 +99,8 @@ export const AssignedRun = z.object({
   namePrompt: z.string().min(1).optional(),
   /** Present on manager runs: the runner runs the manager loop (see `ManagerContext`) instead of the steps. */
   manager: z.object({ taskId: z.string(), context: ManagerContext }).optional(),
+  /** Present on assistant runs: the runner runs the same loop on `assistant.inbox` items, with these tools. */
+  assistant: AssistantContext.optional(),
   /** Workspace and push overrides of task child runs (see `RunOverrides`). */
   overrides: RunOverrides.optional(),
   /**
@@ -186,6 +196,16 @@ export type RpcResult = z.infer<typeof RpcResult>;
 export const ManagerToolParams = z.object({ runId: z.string(), call: ManagerToolCall });
 export type ManagerToolParams = z.infer<typeof ManagerToolParams>;
 
+/**
+ * An assistant's tool call, forwarded by the runner holding assistant run `runId`. The server takes the user from the
+ * stored conversation and validates `args` itself; a failed call is an `rpc.result` error for the agent to read.
+ */
+export const AssistantToolParams = z.object({ runId: z.string(), name: z.string(), args: z.unknown() });
+export type AssistantToolParams = z.infer<typeof AssistantToolParams>;
+export interface AssistantToolResult {
+  text: string;
+}
+
 // ---- Runner → server -----------------------------------------------------------
 
 export const RunnerRpcCall = z.discriminatedUnion("method", [
@@ -201,6 +221,7 @@ export const RunnerRpcCall = z.discriminatedUnion("method", [
   /** `base: null`: the repository's default branch. */
   z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("gitea.createPullRequest"), params: CreatePullRequestParams }),
   z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("manager.tool"), params: ManagerToolParams }),
+  z.object({ t: z.literal("rpc.call"), rpcId: z.string(), method: z.literal("assistant.tool"), params: AssistantToolParams }),
 ]);
 export type RunnerRpcCall = z.infer<typeof RunnerRpcCall>;
 
@@ -285,6 +306,22 @@ export const ServerMessage = z.union([
    * reconnect and on manager start until the runner reports `manager.consumed`; the runner dedupes by `seq`.
    */
   z.object({ t: z.literal("manager.inbox"), runId: z.string(), items: z.array(TaskMessage) }),
+  /** The same for assistant run `runId` and its conversation. */
+  z.object({ t: z.literal("assistant.inbox"), runId: z.string(), items: z.array(AssistantInboxItem) }),
+  /**
+   * Ends the current reply of assistant run `runId`; the agent session goes on. `user` items up to `upToSeq` that are still
+   * queued, or arrive later, start no turn anymore: they go into the next one as context, marked as stopped. `event` items
+   * are not affected: the agent must learn how an action ended. Sent again on `replayed`, before the inbox, since a dying
+   * connection may have lost it; the runner applies each `stopId` once. `ackedSeq` is only in a repeat: the inbox position
+   * when the user stopped. A runner past it has ended the stopped turn by itself, so a later one must go on.
+   */
+  z.object({
+    t: z.literal("assistant.stop"),
+    runId: z.string(),
+    stopId: z.string(),
+    upToSeq: z.number().int().min(0),
+    ackedSeq: z.number().int().min(0).optional(),
+  }),
   z.object({ t: z.literal("pong") }),
 ]);
 export type ServerMessage = z.infer<typeof ServerMessage>;

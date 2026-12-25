@@ -74,6 +74,7 @@ function giteaAccess(deps: AppDeps, run: typeof runs.$inferSelect, repo: string,
  *   one of its task's repositories or the task's scratch repository (`giteaAccess`).
  * - `github.createComment`: a `github_comment` step of the run; the target issue/PR comes from the run's stored inputs.
  *   An issue on Gitea takes an owner run.
+ * - `assistant.tool`: a user tool call of an assistant run, as the user of its stored conversation (`AssistantService`).
  * - `manager.tool`: a manager run's tool call, authorized and dispatched by `manager-tools.ts`.
  * Everything else gets `forbidden`.
  */
@@ -82,6 +83,8 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
   const forbidden: RpcResult = { t: "rpc.result", rpcId, ok: false, error: "forbidden" };
   const run = deps.runs.get(call.params.runId);
   if (!run || run.runnerId !== runnerId || isTerminal(run.status)) return forbidden;
+  // An assistant works on no repository: whatever it does goes through the user tools, their policy and confirmations.
+  if (run.role === "assistant" && call.method !== "assistant.tool") return forbidden;
   const gh = run.github;
   // Null for runs outside any task; a task that is gone leaves no repo allowed.
   const taskRepos = run.taskId === null ? null : (deps.tasks.get(run.taskId)?.settings.repos ?? []);
@@ -103,6 +106,11 @@ export async function handleRunnerRpc(deps: AppDeps, runnerId: string, call: Run
           if (!(err instanceof ManagerToolError)) throw err;
           return { t: "rpc.result", rpcId, ok: false, error: err.message };
         }
+      }
+      case "assistant.tool": {
+        const out = await deps.assistant.callTool(run.id, call.params.name, call.params.args);
+        if (!out) return forbidden;
+        return out.ok ? { t: "rpc.result", rpcId, ok: true, result: { text: out.text } } : { t: "rpc.result", rpcId, ok: false, error: out.error };
       }
       case "github.token": {
         const { repo, access } = call.params;
@@ -250,8 +258,9 @@ export class RunnerSession {
       case "replayed":
         if (!this.attached) return;
         deps.hub.setReplayed(this.link, true);
-        // Re-send the unacked inbox of every manager run this runner holds (at-least-once delivery).
+        // Re-send the unacked inbox of every manager and assistant run this runner holds (at-least-once delivery).
         deps.manager.onRunnerReplayed(this.runnerId);
+        deps.assistant.onRunnerReplayed(this.runnerId);
         deps.scheduler.kick();
         return;
       case "ping":
@@ -292,6 +301,7 @@ export class RunnerSession {
           return;
         }
         deps.manager.ackConsumed(msg.runId, events);
+        deps.assistant.ackConsumed(msg.runId, events);
         this.send({ t: "job.ack", runId: msg.runId, seq: deps.runs.ingest(msg.runId, events) });
         return;
       }

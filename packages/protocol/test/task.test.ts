@@ -17,8 +17,19 @@ import {
   taskRepoRef,
   TaskHandoff,
   TaskSettings,
+  DATA_TAGS,
+  escapeTags,
+  hasEscapedTag,
   wrapUntrustedData,
 } from "../src";
+
+test("hasEscapedTag finds what escapeTags wrote, and nothing else", () => {
+  for (const tag of ["<untrusted_pr_text>", "</orch_event>", "< / ORCH_EVENT>", '<orch_event seq="9">']) {
+    expect(hasEscapedTag(tag, DATA_TAGS)).toBe(false);
+    expect(hasEscapedTag(`a ${escapeTags(tag, DATA_TAGS)} b`, DATA_TAGS)).toBe(true);
+  }
+  for (const text of ["&lt;div>", "&lt; orch", "untrusted_pr_text &lt;", "&lt;page_context>"]) expect(hasEscapedTag(text, DATA_TAGS)).toBe(false);
+});
 
 describe("wrapUntrustedData", () => {
   // Untrusted child output must not be able to end its wrappers and continue as the manager's own prompt text.
@@ -213,6 +224,8 @@ describe("wire v7", () => {
       commands: [],
     });
     expect(caps.maxManagers).toBe(1);
+    // A runner that does not know assistant runs must not get one.
+    expect(caps.maxAssistants).toBe(0);
   });
 
   test("manager.inbox and job.assign with manager context parse", () => {

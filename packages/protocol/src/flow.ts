@@ -215,13 +215,21 @@ export type GitHubRepoWorkspace = z.infer<typeof GitHubRepoWorkspace>;
 export const WorkspaceSpec = z.discriminatedUnion("kind", [LocalPathWorkspace, GitHubCheckoutWorkspace, GitHubRepoWorkspace]);
 export type WorkspaceSpec = z.infer<typeof WorkspaceSpec>;
 
+/** An empty directory the runner makes for the run and deletes after it. Assistant runs only; no flow can name it. */
+export const EmptyWorkspace = z.object({ kind: z.literal("empty") });
+export type EmptyWorkspace = z.infer<typeof EmptyWorkspace>;
+
+/** Workspaces a run can have: those of flows, plus the one only the server's assistant runs use. */
+export const RunWorkspace = z.discriminatedUnion("kind", [LocalPathWorkspace, GitHubCheckoutWorkspace, GitHubRepoWorkspace, EmptyWorkspace]);
+export type RunWorkspace = z.infer<typeof RunWorkspace>;
+
 /** Workspaces whose files live on one runner across attempts: a continuing retry must go back to that runner. */
-export function workspaceHeldByRunner(ws: WorkspaceSpec): boolean {
+export function workspaceHeldByRunner(ws: RunWorkspace): boolean {
   return ws.kind === "local_path" || ws.kind === "github_repo";
 }
 
 /** Workspaces the runner can commit in and push from: their own branch, writable. */
-export function isWritableWorktree(ws: WorkspaceSpec): boolean {
+export function isWritableWorktree(ws: RunWorkspace): boolean {
   if (ws.kind === "local_path") return ws.isolation === "worktree" && ws.access === "rw";
   return ws.kind === "github_repo" && ws.access === "rw";
 }
@@ -299,6 +307,9 @@ export const HarnessSpec = z.object({
     .describe("Model ids of further roles, such as slow, plan or task; an unset role uses model. Not default or smol, which have their own fields"),
 });
 export type HarnessSpec = z.infer<typeof HarnessSpec>;
+
+/** Model of a new flow in the editor, and of the assistant until its user picks one. */
+export const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
 
 /** The run-time switchable part of a `HarnessSpec`: every model role (`PUT /api/runs/:id/models` replaces it whole). */
 export const HarnessModels = HarnessSpec.omit({ id: true });
@@ -877,6 +888,10 @@ export const FlowDefinition = z.object({
 export type FlowDefinition = z.infer<typeof FlowDefinition>;
 export type FlowDefinitionInput = z.input<typeof FlowDefinition>;
 
+/** The definition a run executes. Every flow is one; the reverse fails for the workspace `empty`. */
+export const RunDefinition = FlowDefinition.extend({ workspace: RunWorkspace });
+export type RunDefinition = z.infer<typeof RunDefinition>;
+
 export type ValidateResult = { ok: true; flow: FlowDefinition } | { ok: false; errors: string[] };
 
 /** Template-bearing fields of a step, as `[fieldName, template]` pairs. */
@@ -1043,8 +1058,18 @@ export function validateFlow(input: unknown): ValidateResult {
   return errors.length ? { ok: false, errors } : { ok: true, flow };
 }
 
+/** `validateFlow` for the definition of a run, which may have the workspace `empty` (then without bindings). */
+export function validateRunDefinition(input: unknown): { ok: true; flow: RunDefinition } | { ok: false; errors: string[] } {
+  const parsed = RunDefinition.safeParse(input);
+  if (!parsed.success || parsed.data.workspace.kind !== "empty") return validateFlow(input);
+  const flow = parsed.data;
+  const errors = checkFlow(flow, flow.steps);
+  if (flow.bindings !== undefined) errors.push("bindings: not allowed with an empty workspace");
+  return errors.length ? { ok: false, errors } : { ok: true, flow };
+}
+
 /** Rules zod cannot express, on a parsed flow (bindings not applied); `rawSteps` are the steps before parsing. */
-function checkFlow(flow: FlowDefinition, rawSteps: unknown): string[] {
+function checkFlow(flow: RunDefinition, rawSteps: unknown): string[] {
   const errors: string[] = [];
 
   const inputs = new Map<string, InputDef>();
@@ -1537,7 +1562,7 @@ function bindingErrors(flow: FlowDefinition, baseline: Set<string>): string[] {
  * Validates a `value` stop's ref, directly in body `[start, end)`: `<stepId>.output` of a text step,
  * `<stepId>.structured.<field>` of an agent step, or `<stepId>.structured.changed` of a `git_snapshot` step.
  */
-function checkStopRef(flow: FlowDefinition, ranges: Map<number, number>, ref: string, start: number, end: number): string | null {
+function checkStopRef(flow: RunDefinition, ranges: Map<number, number>, ref: string, start: number, end: number): string | null {
   const [id, ...rest] = ref.split(".");
   const at = flow.steps.findIndex((s, i) => i >= start && i < end && s.id === id);
   if (at === -1) return `"${ref}" must reference a step inside this loop's body`;

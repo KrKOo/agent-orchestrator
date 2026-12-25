@@ -102,7 +102,7 @@ const hostSandbox: Sandbox = {
     return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
   },
   writeFiles: async () => {},
-  destroy: async () => {},
+  destroy: async () => true,
 };
 
 /** `git_push` of a run's own branch as the job does it: export in the "sandbox", then push from the quarantine. */
@@ -145,6 +145,7 @@ beforeAll(() => {
     labels: [],
     maxConcurrentJobs: 1,
     maxManagers: 1,
+    maxAssistants: 2,
     allowedRoots: [],
     acceptUntrusted: true,
     dataDir: join(root, "data"),

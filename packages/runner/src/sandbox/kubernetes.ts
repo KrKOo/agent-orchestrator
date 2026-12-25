@@ -22,18 +22,27 @@
  * None of this isolates anything without a CNI that enforces NetworkPolicy: the API server accepts the policies
  * either way, and the runner cannot tell.
  */
-import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { DEFAULT_SANDBOX_IMAGE } from "@orch/protocol";
 import { z } from "zod";
-import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
+import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig, runnerTag } from "../config";
 import type { Resources } from "../resources";
 import { renderSquidConf } from "./egress";
 import { HOME_HINT, hostUrl, isSandboxReady, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
-import { type CreateSandbox, type Mount, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
+import {
+  type CreateSandbox,
+  type Mount,
+  type Sandbox,
+  type SandboxFile,
+  SandboxLeftError,
+  type SandboxProcess,
+  type SandboxProvider,
+  sinkToWritable,
+  sortMountsByDepth,
+} from "./types";
 /** squid's uid/gid in `orch/egress` (pinned in docker/egress/Dockerfile). */
 export const EGRESS_UID = 31;
 export const EGRESS_GID = 31;
@@ -185,9 +194,6 @@ export interface KubeEnv {
 }
 
 type Role = "sandbox" | "egress";
-
-/** Stable DNS-safe name suffix for a runner (runner ids are label values, which allow uppercase and `_`). */
-const runnerTag = (runnerId: string) => createHash("sha256").update(runnerId).digest("hex").slice(0, 8);
 
 const objectName = (env: Pick<KubeEnv, "runnerId">, runId: string, role: Role) =>
   `${role === "sandbox" ? "orch-run" : "orch-egress"}-${runId.toLowerCase()}-${runnerTag(env.runnerId)}`;
@@ -488,9 +494,11 @@ export class KubernetesSandboxProvider implements SandboxProvider {
   }
 
   /** Removes every object and runner-owned home a previous runner process (same runner id) left behind. */
-  async reap(): Promise<void> {
+  async reap(): Promise<boolean> {
+    let gone = false;
     try {
       await this.client.deleteByLabel(RUN_OBJECT_KINDS, `orch.runner=${this.env.runnerId}`);
+      gone = true;
       const runsDir = join(this.env.dataDir, "runs");
       const entries = await readdir(runsDir, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
         if (err.code === "ENOENT") return [];
@@ -503,6 +511,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
     } catch (err) {
       console.warn(`[main] kubernetes cleanup failed, continuing: ${(err as Error).message}`);
     }
+    return gone;
   }
 
   async create(spec: CreateSandbox): Promise<Sandbox> {
@@ -567,8 +576,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
       );
       return sandbox;
     } catch (err) {
-      await sandbox.destroy().catch(() => {});
-      throw err;
+      throw (await sandbox.destroy()) ? err : new SandboxLeftError(err);
     }
   }
 
@@ -619,7 +627,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
 }
 
 class KubernetesSandbox implements Sandbox {
-  private destroyed: Promise<void> | null = null;
+  private destroyed: Promise<boolean> | null = null;
 
   constructor(
     private readonly client: KubeClient,
@@ -638,11 +646,13 @@ class KubernetesSandbox implements Sandbox {
     return writeConfigFiles(this.configDir, files);
   }
 
-  destroy(): Promise<void> {
+  destroy(): Promise<boolean> {
     this.destroyed ??= (async () => {
+      let gone = false;
       // `--wait` (in deleteByLabel): a retry reusing the run id must not hit AlreadyExists.
       try {
         await this.client.deleteByLabel(RUN_OBJECT_KINDS, this.selector);
+        gone = true;
       } catch (err) {
         console.error(`[sandbox] kubectl delete failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -651,6 +661,7 @@ class KubernetesSandbox implements Sandbox {
       } catch (err) {
         console.error(`[sandbox] removing home failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      return gone;
     })();
     return this.destroyed;
   }

@@ -1,4 +1,4 @@
-import { copyKey, sameRepo, type TaskScratchRepo, type WorkspaceSpec } from "@orch/protocol";
+import { copyKey, type RunWorkspace, sameRepo, type TaskScratchRepo } from "@orch/protocol";
 import { createHash } from "node:crypto";
 import type { GiteaConfig } from "../config";
 
@@ -9,7 +9,7 @@ export const GITEA_NOT_CONFIGURED = 'Gitea is not configured on this server (ser
  * be the materialized workspace, since an input can set its repository. Flows are saved without this check: only
  * runs need the instance.
  */
-export function giteaWorkspaceError(config: GiteaConfig | null, ws: WorkspaceSpec): string | null {
+export function giteaWorkspaceError(config: GiteaConfig | null, ws: RunWorkspace): string | null {
   if (ws.kind !== "github_repo" || ws.host !== "gitea") return null;
   if (!config) return GITEA_NOT_CONFIGURED;
   const error = giteaRepoError(config, ws.repo);
@@ -45,7 +45,7 @@ export function isCopyRepoName(repo: string): boolean {
  * a task run may use. `ws` must be the materialized workspace when a run is judged, since an input can set its
  * repository.
  */
-export function isTaskScratchWorkspace(task: { scratchRepo: TaskScratchRepo | null }, ws: WorkspaceSpec): boolean {
+export function isTaskScratchWorkspace(task: { scratchRepo: TaskScratchRepo | null }, ws: RunWorkspace): boolean {
   if (task.scratchRepo === null || ws.kind !== "github_repo") return false;
   return sameRepo(ws, { host: "gitea", repo: task.scratchRepo.repo });
 }

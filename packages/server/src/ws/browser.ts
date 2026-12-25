@@ -18,7 +18,8 @@ export function registerBrowserWs(app: Hono, deps: AppDeps): void {
       const runId = c.req.param("id")!;
       const afterSeq = Math.max(0, Number(c.req.query("afterSeq") ?? 0) || 0);
       const allowed = originAllowed(deps, c.req.header("origin"));
-      const authorized = deps.config.auth.mode === "none" || sessionUser(deps, c) !== null;
+      const user = sessionUser(deps, c);
+      const authorized = deps.config.auth.mode === "none" || user !== null;
       let unsubscribe: (() => void) | null = null;
       return {
         onOpen(_evt, ws) {
@@ -30,7 +31,9 @@ export function registerBrowserWs(app: Hono, deps: AppDeps): void {
             ws.close(4401, "unauthorized");
             return;
           }
-          if (!deps.runs.get(runId)) {
+          const run = deps.runs.get(runId);
+          // An assistant's run is a private chat: for anyone but its owner it does not exist.
+          if (!run || (run.role === "assistant" && !deps.assistant.ownsRun(run, user?.id ?? null))) {
             ws.close(4404, "run not found");
             return;
           }

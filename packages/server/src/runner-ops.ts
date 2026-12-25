@@ -1,6 +1,6 @@
 // Runner operations shared by the REST handlers (`api/runners.ts`), the CLI (`main.ts`) and the user tools.
 import type { Catalog, CatalogItem, CreateRunnerTokenResponse, FsListResult, ModelEntry, RunnerRow } from "@orch/protocol";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import { ulid } from "ulid";
 import { z } from "zod";
@@ -44,7 +44,8 @@ export function listRunners(deps: Pick<AppDeps, "db" | "scheduler">): RunnerRow[
     capabilities: s.capabilities,
     lastSeenAt: s.lastSeenAt,
     online: isOnline(s, now),
-    runningJobs: s.running,
+    // Assistant runs are private chats; no list shows them.
+    runningJobs: s.running - s.assistants,
   }));
 }
 
@@ -80,6 +81,39 @@ export function currentCatalog(deps: Pick<AppDeps, "db" | "scheduler">): Catalog
   return buildCatalog(listRunners(deps));
 }
 
+/** Runs the runner holds, assistant runs included. */
+function heldRuns(db: Db, id: string) {
+  return db
+    .select({ id: runs.id, role: runs.role, createdBy: runs.createdBy })
+    .from(runs)
+    .where(and(eq(runs.runnerId, id), inArray(runs.status, [...ACTIVE_STATUSES])))
+    .orderBy(asc(runs.id))
+    .all();
+}
+
+/** Queued runs nothing but this runner can resume. */
+function pinnedRuns(db: Db, id: string): { id: string }[] {
+  return db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(and(eq(runs.resumeRunnerId, id), eq(runs.status, "queued")))
+    .orderBy(asc(runs.id))
+    .all();
+}
+
+/**
+ * What `deleteRunner` ends: ids of the runs the runner holds and of the queued runs pinned to it, and whether the
+ * assistant of `userId` runs there. Other users' chats stay private: nothing here tells of them.
+ */
+export function runnerDependents(deps: Pick<AppDeps, "db">, id: string, userId: string | null): { held: string[]; queued: string[]; ownChat: boolean } {
+  const held = heldRuns(deps.db, id);
+  return {
+    held: held.filter((r) => r.role !== "assistant").map((r) => r.id),
+    queued: pinnedRuns(deps.db, id).map((r) => r.id),
+    ownChat: held.some((r) => r.role === "assistant" && r.createdBy === userId),
+  };
+}
+
 /**
  * Deletes a runner permanently: removing the row revokes its token. Runs it holds are cancelled on the runner and
  * failed here; queued runs pinned to it fail too, since nothing else can resume them.
@@ -89,21 +123,11 @@ export function currentCatalog(deps: Pick<AppDeps, "db" | "scheduler">): Catalog
 export function deleteRunner(deps: Pick<AppDeps, "db" | "hub" | "runs" | "scheduler">, id: string): Op {
   const { db, hub } = deps;
   if (!db.select({ id: runners.id }).from(runners).where(eq(runners.id, id)).get()) return opFailure(404, "Runner not found");
-  const held = db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(and(eq(runs.runnerId, id), inArray(runs.status, [...ACTIVE_STATUSES])))
-    .all();
-  for (const run of held) {
+  for (const run of heldRuns(db, id)) {
     hub.sendToRunner(id, { t: "job.cancel", runId: run.id });
     deps.runs.terminate(run.id, "failed", "runner_deleted");
   }
-  const pinned = db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(and(eq(runs.resumeRunnerId, id), eq(runs.status, "queued")))
-    .all();
-  for (const run of pinned) deps.runs.terminate(run.id, "failed", "resume_runner_deleted");
+  for (const run of pinnedRuns(db, id)) deps.runs.terminate(run.id, "failed", "resume_runner_deleted");
   db.delete(runners).where(eq(runners.id, id)).run();
   // Frames are ordered on the socket, so the runner sees every `job.cancel` before this close.
   hub.disconnectRunner(id, 4401, "runner deleted");

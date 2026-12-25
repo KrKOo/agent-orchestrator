@@ -21,18 +21,46 @@ export interface UserTool {
   destructive: boolean;
   /** Methods of the web `api` object (`packages/web/src/api.ts`) this tool stands for. */
   webMethods: readonly string[];
+  /**
+   * What the assistant (`../assistant`) may do with it: `auto` runs it, `confirm` stores the call until the user confirms
+   * it, `excluded` hides it. Destructive tools are never `auto`. `/mcp` ignores this: external agents ask for themselves.
+   */
+  assistant: AssistantPolicy;
+  /** `auto` tools: why this call needs a confirmation all the same, or null. It can only make the policy stricter. */
+  confirmWhen?(ctx: UserToolContext, args: never): string | null;
+  /**
+   * Plain-text lines for the user who has to confirm the call: what it does to which target. Needed by every tool that
+   * can ask for one. A call that cannot work (no such target) throws a `UserToolError` instead of being proposed.
+   */
+  summary?(ctx: UserToolContext, args: never): string[];
+  /**
+   * The current state `summary` describes and the call replaces or relies on. The action is not run when it changed since
+   * the user got the card; leave out what may change without making the card wrong. Null when the target is gone.
+   */
+  basis?(ctx: UserToolContext, args: never): unknown;
+  /**
+   * For a `basis` that may change without making the card wrong: whether a card that shows `shown` still says all the call
+   * would do `now`. Without it, any change outdates the card. Never asked once the target is gone.
+   */
+  covers?(shown: never, now: never): boolean;
   /** Arguments that are stored as configuration or prompts, so a cut marker in them is refused. */
   complete: readonly string[];
   run(ctx: UserToolContext, args: never): unknown;
 }
 
+export type AssistantPolicy = "auto" | "confirm" | "excluded";
+
 /** A failure the caller is told about; the message of any other error stays in the server log. */
 export class UserToolError extends Error {}
 
-export function defineTool<S extends z.ZodObject>(
-  tool: Pick<UserTool, "name" | "description"> &
+export function defineTool<S extends z.ZodObject, B>(
+  tool: Pick<UserTool, "name" | "description" | "assistant"> &
     Partial<Pick<UserTool, "readOnly" | "destructive" | "webMethods" | "complete">> & {
       args: S;
+      confirmWhen?(ctx: UserToolContext, args: z.output<S>): string | null;
+      summary?(ctx: UserToolContext, args: z.output<S>): string[];
+      basis?(ctx: UserToolContext, args: z.output<S>): B;
+      covers?(shown: NonNullable<NoInfer<B>>, now: NonNullable<NoInfer<B>>): boolean;
       /** Its result is shown as JSON and must stay below `RESULT_MAX`. */
       run(ctx: UserToolContext, args: z.output<S>): unknown;
     },

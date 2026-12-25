@@ -345,15 +345,28 @@ export const ORCH_EVENT_TAG = "orch_event";
  * as trusted prompt text.
  */
 export function escapeTags(text: string, tags: readonly string[]): string {
-  return text.replace(new RegExp(`<(\\s*/?\\s*)(${tags.join("|")})`, "gi"), "&lt;$1$2");
+  return text.replace(new RegExp(`<${tagRest(tags)}`, "gi"), "&lt;$1$2");
 }
+
+/** Whether `text` holds one of `tags` as `escapeTags` writes it: it may be copied from escaped text. */
+export function hasEscapedTag(text: string, tags: readonly string[]): boolean {
+  return new RegExp(`&lt;${tagRest(tags)}`, "i").test(text);
+}
+
+/** What follows the `<` of an opening or closing tag, for both of the above. */
+function tagRest(tags: readonly string[]): string {
+  return `(\\s*/?\\s*)(${tags.join("|")})`;
+}
+
+/** Tags `wrapUntrustedData` escapes. */
+export const DATA_TAGS = ["untrusted_pr_text", ORCH_EVENT_TAG] as const;
 
 /**
  * Wraps untrusted data quoted to the manager (child run output, issue text): `wrapUntrustedText` after
  * neutralising both wrappers it sits in, `<untrusted_pr_text>` and the inbox's `<orch_event>`.
  */
 export function wrapUntrustedData(text: string): string {
-  return wrapUntrustedText(escapeTags(text, ["untrusted_pr_text", ORCH_EVENT_TAG]));
+  return wrapUntrustedText(escapeTags(text, DATA_TAGS));
 }
 
 // ---- Manager tools ------------------------------------------------------------------------------

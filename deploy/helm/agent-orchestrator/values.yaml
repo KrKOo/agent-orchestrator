@@ -95,6 +95,8 @@ runners:
     labels: []
     maxConcurrentJobs: 2
     maxManagers: 1
+    # Assistant chats at once, one per user; they take neither job nor manager slots.
+    maxAssistants: 2
     acceptUntrusted: false
     # Extra runner.json content: allowedRoots, skillDirs, commandDirs, git, ports. Paths must be under /data;
     # allowedRoots inside the runner-owned /data/{repos,worktrees,runs,checkouts} are dropped (use e.g. /data/projects).
@@ -124,9 +126,9 @@ runners:
       resources:
         # Squid egress proxy of every run.
         egress: { cpu: 250m, memory: 512Mi }
-        # Sandbox of every run except managers, unless the flow sets its own CPUs or memory.
+        # Sandbox of every run except managers and assistants, unless the flow sets its own CPUs or memory.
         sandbox: { cpu: "1", memory: 2Gi }
-        # Sandbox of task manager runs.
+        # Sandbox of task manager and assistant runs.
         manager: { cpu: 500m, memory: 1Gi }
     extraEnv: []
     extraEnvFrom: []

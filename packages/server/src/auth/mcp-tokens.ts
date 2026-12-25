@@ -5,7 +5,7 @@ import { ulid } from "ulid";
 import { schema } from "../db";
 import type { AppDeps } from "../deps";
 import { hashToken } from "../ws/runner";
-import { type SessionUser, userFitsAuth } from "./session";
+import { type SessionUser, userFitsAuth } from "./users";
 
 const { mcpTokens, users } = schema;
 
