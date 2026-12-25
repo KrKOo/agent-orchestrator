@@ -141,6 +141,24 @@ export const users = sqliteTable("users", {
   createdAt: integer("created_at").notNull(),
 });
 
+/** Personal access tokens for the `/mcp` endpoint (`auth/mcp-tokens.ts`); deleting the row revokes the token. */
+export const mcpTokens = sqliteTable(
+  "mcp_tokens",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    /** Owner; null for tokens created with `auth.mode === "none"`, which no other mode accepts. */
+    userId: text("user_id"),
+    /** sha256 of the token; the plaintext is never stored. */
+    tokenHash: text("token_hash").notNull().unique(),
+    createdAt: integer("created_at").notNull(),
+    lastUsedAt: integer("last_used_at"),
+    /** Null: never expires. */
+    expiresAt: integer("expires_at"),
+  },
+  (t) => [index("mcp_tokens_user_idx").on(t.userId)],
+);
+
 export const webhookDeliveries = sqliteTable("webhook_deliveries", {
   /** `X-GitHub-Delivery`. */
   id: text("id").primaryKey(),

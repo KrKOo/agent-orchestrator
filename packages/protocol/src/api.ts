@@ -208,6 +208,32 @@ export interface MeResponse {
   user: { id: string; login: string } | null;
 }
 
+export const MCP_TOKEN_NAME_MAX = 100;
+export const MCP_TOKEN_EXPIRY_DAYS_MAX = 3650;
+
+/** `GET /api/mcp-tokens`: the caller's MCP access tokens, newest first; never the token or its hash. */
+export const McpTokenRow = z.object({
+  id: z.string(),
+  name: z.string(),
+  createdAt: z.number(),
+  /** Written at most once a minute; null until the first use. */
+  lastUsedAt: z.number().nullable(),
+  /** Null: never expires. */
+  expiresAt: z.number().nullable(),
+});
+export type McpTokenRow = z.infer<typeof McpTokenRow>;
+
+/** `POST /api/mcp-tokens`; without `expiresInDays` the token never expires. */
+export const CreateMcpTokenBody = z.object({
+  name: z.string().trim().min(1).max(MCP_TOKEN_NAME_MAX),
+  expiresInDays: z.number().int().min(1).max(MCP_TOKEN_EXPIRY_DAYS_MAX).optional(),
+});
+export type CreateMcpTokenBody = z.infer<typeof CreateMcpTokenBody>;
+
+/** Answer to `POST /api/mcp-tokens`: the only time the server returns the plaintext `token`. */
+export const CreateMcpTokenResponse = McpTokenRow.extend({ token: z.string() });
+export type CreateMcpTokenResponse = z.infer<typeof CreateMcpTokenResponse>;
+
 /**
  * `GET /api/gitea`: the server's Gitea, null when none is configured. Only what the UI needs for links and the
  * workspace picker; the access token never leaves the server.
@@ -260,26 +286,26 @@ export interface TaskDetail {
 
 /** `POST /api/tasks`: the task and the user's first message (the manager's first inbox item). */
 export const CreateTaskBody = z.object({
-  title: z.string().trim().min(1).max(TASK_TITLE_MAX),
-  message: z.string().trim().min(1).max(TASK_MESSAGE_MAX),
-  settings: TaskSettings,
+  title: z.string().trim().min(1).max(TASK_TITLE_MAX).describe("Short title"),
+  message: z.string().trim().min(1).max(TASK_MESSAGE_MAX).describe("First chat message: what the manager agent is to do"),
+  settings: TaskSettings.describe("Repositories, models and rules of the task"),
 });
 export type CreateTaskBody = z.infer<typeof CreateTaskBody>;
 
 /** `PATCH /api/tasks/:id`: rename, replace settings, or set the status (`done`/`archived` stop the manager). */
 export const UpdateTaskBody = z.object({
-  title: z.string().trim().min(1).max(TASK_TITLE_MAX).optional(),
-  settings: TaskSettings.optional(),
-  status: z.enum(["active", "done", "archived"]).optional(),
+  title: z.string().trim().min(1).max(TASK_TITLE_MAX).optional().describe("New title"),
+  settings: TaskSettings.optional().describe("Complete new settings; they replace the old ones"),
+  status: z.enum(["active", "done", "archived"]).optional().describe("done and archived stop the manager; active reopens the task"),
 });
 export type UpdateTaskBody = z.infer<typeof UpdateTaskBody>;
 
 /** `POST /api/tasks/:id/messages`: a chat message, or the answer to an `ask_user` question (`answerTo` + `choice`). */
 export const PostTaskMessageBody = z
   .object({
-    text: z.string().max(TASK_MESSAGE_MAX).default(""),
-    choice: z.string().min(1).optional(),
-    answerTo: z.number().int().min(1).optional(),
+    text: z.string().max(TASK_MESSAGE_MAX).default("").describe("The message; leave it out when picking a choice"),
+    choice: z.string().min(1).optional().describe("Id of the picked choice of the manager's question; needs answerTo"),
+    answerTo: z.number().int().min(1).optional().describe("seq of the question message that choice answers"),
   })
   .refine((b) => b.text.trim() !== "" || b.choice !== undefined, { message: "write a message or pick a choice", path: ["text"] })
   .refine((b) => (b.choice === undefined) === (b.answerTo === undefined), {

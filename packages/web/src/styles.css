@@ -1290,6 +1290,11 @@
     border-bottom: 1px solid var(--border);
     justify-content: space-between;
   }
+  /* Titles may contain user text (names) without a break opportunity; it must not push the close button out. */
+  .modal-header h3 {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .modal-footer {
     border-top: 1px solid var(--border);
     justify-content: flex-end;
@@ -2633,7 +2638,7 @@
   }
   .runner-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
     gap: var(--space-3);
   }
   .runner-card {
@@ -2755,6 +2760,28 @@
     background: var(--code-bg);
     border-radius: var(--radius-sm);
     overflow: auto;
+  }
+
+  /* Settings page: a readable column; the token cards below may use the whole width. */
+  .settings-intro {
+    max-width: 720px;
+  }
+  .settings-tokens-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: var(--space-4) 0 var(--space-2);
+  }
+  .settings-tokens-head h4 {
+    margin: 0;
+  }
+  /* Not `.runner-name`, which keeps names on one line: token names are free text of up to 100 characters. */
+  .token-name {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   /* Model role rows in the flow editor's harness section. */

@@ -2,7 +2,7 @@ import "./styles.css";
 
 import { isBuiltinFlowId } from "@orch/protocol";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
-import { CircleUserRound, Compass, LogOut, Menu, MessagesSquare, Play, Server, Settings2, Workflow, X } from "lucide-react";
+import { CircleUserRound, Compass, LogOut, Menu, MessagesSquare, Palette, Play, Server, Settings2, Workflow, X } from "lucide-react";
 import { type ReactNode, StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, Link, Navigate, NavLink, Outlet, RouterProvider, useLocation, useNavigate, useParams } from "react-router";
@@ -15,6 +15,7 @@ import { Login } from "./routes/Login";
 import { Runners } from "./routes/Runners";
 import { Runs } from "./routes/Runs";
 import { RunView } from "./routes/RunView";
+import { Settings } from "./routes/Settings";
 import { Tasks } from "./routes/Tasks";
 import { TaskView } from "./routes/TaskView";
 import { ATTENTION_STATUSES, runsFilterSearch } from "./runsFilter";
@@ -117,14 +118,14 @@ function UserMenu({ showThemes }: { showThemes: boolean }) {
   if (!user && !showThemes) return null;
   return (
     <Popover
-      label={user ? `Account: ${user.login}` : "Settings"}
+      label={user ? `Account: ${user.login}` : "Theme"}
       buttonClassName="user-button"
       align="start"
       placement="above"
       button={
         <>
-          {user ? <CircleUserRound size={18} aria-hidden /> : <Settings2 size={18} aria-hidden />}
-          <span className="nav-label">{user ? user.login : "Settings"}</span>
+          {user ? <CircleUserRound size={18} aria-hidden /> : <Palette size={18} aria-hidden />}
+          <span className="nav-label">{user ? user.login : "Theme"}</span>
         </>
       }
     >
@@ -192,6 +193,7 @@ function Layout() {
             <AttentionBadge count={attention} />
           </NavItem>
           <NavItem to="/runners" icon={<Server size={18} aria-hidden />} label="Runners" />
+          <NavItem to="/settings" icon={<Settings2 size={18} aria-hidden />} label="Settings" />
         </nav>
         <div className="sidebar-foot">{ready && <UserMenu showThemes />}</div>
       </aside>
@@ -272,6 +274,7 @@ const router = createBrowserRouter([
       { path: "runs", element: <Runs /> },
       { path: "runs/:id", element: <RunView /> },
       { path: "runners", element: <Runners /> },
+      { path: "settings", element: <Settings /> },
       { path: "*", element: <NotFound /> },
     ],
   },

@@ -16,7 +16,6 @@ import {
 } from "@orch/protocol";
 import { eq, like } from "drizzle-orm";
 import { z } from "zod";
-import { currentCatalog } from "./api/runners";
 import { PASSWORD_USER_ID } from "./auth/session";
 import type { ServerConfig } from "./config";
 import { schema, type Tx } from "./db";
@@ -25,6 +24,7 @@ import { GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/wo
 import { safeSlice } from "./github/sanitize";
 import type { Block, Line, RichText, Span } from "./matrix-format";
 import { clip, code, line, plural, safe } from "./matrix-view";
+import { currentCatalog } from "./runner-ops";
 
 const { matrixState } = schema;
 

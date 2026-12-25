@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, normalize, sep } from "node:path";
-import { THEME_COOKIE, type GiteaInfo, type MeResponse, type ThemesResponse } from "@orch/protocol";
+import { THEME_COOKIE, type ThemesResponse } from "@orch/protocol";
 import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { flowRoutes } from "./api/flows";
+import { mcpTokenRoutes } from "./api/mcp-tokens";
 import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
@@ -23,10 +24,13 @@ import { handleWebhook } from "./github/webhook";
 import { Hub } from "./hub";
 import { ManagerService } from "./manager";
 import { MatrixService } from "./matrix";
+import { registerMcp } from "./mcp";
 import { RunService } from "./runs";
 import { Scheduler } from "./scheduler";
 import { managerContext, startManagerRun, TaskService } from "./tasks";
+import { opErrorMessage } from "./ops";
 import { cancelRun } from "./run-ops";
+import { currentUser, giteaInfo } from "./server-info";
 import { ThemeStore } from "./themes";
 import { registerBrowserWs } from "./ws/browser";
 import { registerRunnerWs } from "./ws/runner";
@@ -107,7 +111,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   tasks.setCancelRun((runId) => {
     const out = cancelRun(deps, runId);
     if (!out.ok) {
-      console.warn(`[tasks] cancel of manager run ${runId} failed: ${"error" in out.body ? out.body.error : out.body.errors.join("; ")}`);
+      console.warn(`[tasks] cancel of manager run ${runId} failed: ${opErrorMessage(out)}`);
     }
   });
   // No I/O in the constructor: `main.ts` starts the sync loop.
@@ -174,10 +178,7 @@ export function createApp(deps: AppDeps): Hono {
   registerRunnerWs(app, deps);
   registerTaskStream(app, deps);
 
-  app.get("/api/me", (c) => {
-    const me: MeResponse = { authMode: deps.config.auth.mode, user: sessionUser(deps, c) };
-    return c.json(me);
-  });
+  app.get("/api/me", (c) => c.json(currentUser(deps, sessionUser(deps, c))));
   app.use("/api/*", requireSession(deps));
   app.get("/api/themes", (c) => {
     const { theme } = deps.config.ui;
@@ -188,12 +189,7 @@ export function createApp(deps: AppDeps): Hono {
     };
     return c.json(res);
   });
-  app.get("/api/gitea", (c) => {
-    const { gitea } = deps.config;
-    // Field by field: the config object also holds the token.
-    const res: GiteaInfo | null = gitea ? { url: gitea.url, org: gitea.org } : null;
-    return c.json(res);
-  });
+  app.get("/api/gitea", (c) => c.json(giteaInfo(deps)));
 
   const runs = runRoutes(deps);
   const runners = runnerRoutes(deps);
@@ -203,6 +199,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/tasks", taskRoutes(deps));
   app.route("/api/runners", runners.runners);
   app.route("/api/catalog", runners.catalog);
+  app.route("/api/mcp-tokens", mcpTokenRoutes(deps));
   app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
   app.all("/runner/*", (c) => c.json({ error: "Not found" }, 404));
 
@@ -221,6 +218,9 @@ export function createApp(deps: AppDeps): Hono {
       return c.json(res.body, res.status);
     });
   }
+
+  // Outside `/api/*`: it takes MCP tokens and never the session cookie.
+  registerMcp(app, deps);
 
   // Public like the rest of the web bundle: index.html loads it before any session exists.
   app.get("/theme.css", (c) => serveTheme(deps, getCookie(c, THEME_COOKIE)));

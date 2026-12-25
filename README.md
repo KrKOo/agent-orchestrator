@@ -198,7 +198,8 @@ A shared Gitea for flow artifacts and for repos without upstream write access ru
   (`runner-token create --owner <username>` after the first login).
 - The config file now holds a plaintext password: keep it owner-readable only and never commit it.
 - Changing `username` or `sessionSecret` ends existing sessions; changing only `password` does not, so rotate
-  `sessionSecret` with it.
+  `sessionSecret` with it. Neither `password` nor `sessionSecret` ends MCP access tokens: revoke those separately on the
+  Settings page (`/settings`). A changed `username` does end them; the first login under the new name deletes them.
 - Works with `github: null`, `pat` or `app`. Switching from GitHub mode with a GitHub login equal to `username`
   replaces that user's row on first password login; their runs keep the old owner id.
 - Failed logins are throttled in the server, globally rather than per client (one account, and client IPs depend on
@@ -650,6 +651,42 @@ batch again rather than losing it. Every handled event is recorded, a task chang
 its record, so a redelivered message never creates a second task or reaches the manager twice. A message whose handling
 fails unexpectedly is not recorded: the batch is retried, and after three failed tries the bot gives up on that message
 and says so in the room.
+
+## MCP access (your own agent)
+
+The server is also an MCP server: connect Claude Code, omp, Cursor or any other client that speaks Streamable HTTP to
+`<publicUrl>/mcp`, and your agent can do what you can do in the web UI: edit flows, start, answer and retry runs, chat
+with task managers, manage runners.
+
+1. On the **Settings** page (`/settings`), create an access token, with an expiry if you like. It is shown only once.
+2. Add the server to your client. The dialog shows both snippets with the token filled in:
+
+```sh
+claude mcp add --transport http orchestrator https://orch.example.com/mcp --header "Authorization: Bearer orch_mcp_…"
+```
+
+```json
+{
+  "mcpServers": {
+    "orchestrator": {
+      "type": "http",
+      "url": "https://orch.example.com/mcp",
+      "headers": { "Authorization": "Bearer orch_mcp_…" }
+    }
+  }
+}
+```
+
+- **A token gives full control.** It may do everything its user can do in the web UI, under that user's name; only
+  managing tokens needs the web UI. Treat it like a password. Revoking it on the Settings page takes effect at once; a
+  user removed from `allowedLogins` loses access with the server restart that applies the change.
+- With auth mode `none` no token is needed: whoever reaches the server controls it, through `/mcp` as through the web UI.
+- The token goes into the `Authorization` header; a session cookie or a token in the URL is not accepted. Requests from
+  web pages of another origin are refused (403), so clients that run inside a browser do not work.
+- Tools that only read, and those that delete, overwrite or stop something, are marked as such (`readOnlyHint`,
+  `destructiveHint`), so your client can ask before it runs one.
+- Behind your own reverse proxy, allow slow answers on `/mcp`: switching the models of a live run takes up to 30 seconds,
+  the patch of a large handoff minutes.
 
 ## Loops
 
