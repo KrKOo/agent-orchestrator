@@ -381,6 +381,7 @@ export async function setRunModels(
     .set({ definition: { ...definition, harness: { id: definition.harness.id, ...models } } })
     .where(eq(runs.id, runId))
     .run();
+  deps.hub.publishRunChange(runId);
   console.log(`[runs] run ${runId} models switched to ${models.model}`);
   return { ok: true, run: runRow(deps.runs.get(runId)!) };
 }

@@ -172,6 +172,29 @@ describe("ManagerService projections", () => {
     expect(deps.tasks.messages(taskId).filter((m) => m.event === "intervention")).toHaveLength(1);
   });
 
+  test("switching a child run's models publishes its row to the task stream", async () => {
+    const deps = testDeps();
+    connectRunner(deps, "r1", { labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 });
+    const call = client(deps);
+    const { taskId } = await createTask(deps, call);
+    // Still queued: no runner holds it, so no event reports the switch.
+    const child = addChild(deps, taskId, "r1", { status: "queued" });
+    const stream: unknown[] = [];
+    deps.tasks.subscribe(taskId, (item) => stream.push(item));
+    const published = (model: string) => ({
+      t: "run",
+      run: expect.objectContaining({ id: child, definition: expect.objectContaining({ harness: { id: "omp", model } }) }),
+    });
+
+    expect((await call("PUT", `/api/runs/${child}/models`, { model: "a/next" })).status).toBe(200);
+    expect(stream).toContainEqual(published("a/next"));
+
+    // A switch a runner applied is published from its event, even if the API call for it failed.
+    deps.db.update(schema.runs).set({ status: "running" }).where(eq(schema.runs.id, child)).run();
+    deps.runs.ingest(child, [ev(child, 1, "run.models", { models: { model: "a/live" }, applied: "live" }, "impl")]);
+    expect(stream).toContainEqual(published("a/live"));
+  });
+
   test("terminal child appends run_finished with the PR URL", async () => {
     const deps = testDeps();
     connectRunner(deps, "r1", { ...{ labels: [], maxConcurrentJobs: 2, allowedRoots: ["/Users/me/Documents"], harnesses: [{ id: "omp", version: "18.10.3" }], models: [], sandboxProviders: ["docker"], acceptUntrusted: false, skills: [], commands: [], maxManagers: 1 } });

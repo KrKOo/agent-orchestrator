@@ -115,9 +115,18 @@ export class ManagerService {
     return this.tasks.hub;
   }
 
-  /** Starts observing every persisted run event. */
+  /** Starts observing every persisted run event, and run rows changed without one. */
   attach(): () => void {
-    return this.hub.onEvent((ev) => this.onEvent(ev));
+    const offEvent = this.hub.onEvent((ev) => this.onEvent(ev));
+    // The task stream's run list shows each run's row (e.g. its models), so it follows those writes too.
+    const offChange = this.hub.onRunChange((runId) => {
+      const taskId = this.tasks.run(runId)?.taskId;
+      if (taskId) this.tasks.publishRun(taskId, runId);
+    });
+    return () => {
+      offEvent();
+      offChange();
+    };
   }
 
   /**
@@ -362,6 +371,8 @@ export class ManagerService {
     const task = run.taskId ? this.tasks.get(run.taskId) : undefined;
     if (!task) return;
     const handler = run.interventionHandler ?? task.settings.interventions;
+    // A switch the runner applied, also when the API call that asked for it failed.
+    if (ev.type === "run.models") this.tasks.publish(task.id, { t: "run", run: runRow(this.tasks.run(run.id) ?? run) });
     if (ev.type === "run.status") {
       this.tasks.publish(task.id, { t: "run", run: runRow(this.tasks.run(run.id) ?? run) });
       if (isTerminal(ev.payload.status)) {

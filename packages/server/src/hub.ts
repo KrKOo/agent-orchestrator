@@ -70,7 +70,10 @@ export class Hub {
     return () => this.changeListeners.delete(fn);
   }
 
-  /** For writes to a run's status that no `RunEvent` reports (assigned, back in the queue, approved, finished). */
+  /**
+   * For writes to a run row that no `RunEvent` reports: its status (assigned, back in the queue, approved, finished)
+   * or its models (switched).
+   */
   publishRunChange(runId: string): void {
     for (const fn of this.changeListeners) {
       try {

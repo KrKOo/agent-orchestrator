@@ -1851,6 +1851,12 @@
     font-size: var(--text-xs);
     min-width: 0;
   }
+  /* Wraps rather than truncates: a /review step's second model must stay readable in the narrow step column. */
+  .step-models {
+    font-size: var(--text-xs);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .step-header {
     position: sticky;
     /* Sticky offsets start inside .run-main's 12px top padding; -12px closes that gap (matches the margin). */
@@ -3043,6 +3049,9 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
+  }
+  .task-run-models {
+    overflow-wrap: anywhere;
   }
   .task-facts {
     margin: 0;
