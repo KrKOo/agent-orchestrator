@@ -5,9 +5,11 @@ import { type ReactNode, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiRequestError, errorMessage } from "../api";
 import { initialInputValue } from "../runInputs";
+import { harnessForInputs, runModels } from "../runModels";
 import { Modal } from "../ui";
 import { ModelSelect } from "./ModelPickers";
 import { PathPicker } from "./PathPicker";
+import { RunModelList } from "./RunModelList";
 import { useToast } from "./Toast";
 
 /**
@@ -175,6 +177,12 @@ export function RunDialog({ flow, onClose }: { flow: FlowRow; onClose: () => voi
             </label>
           );
         })}
+        <div className="field">
+          <span>Models</span>
+          <div className="run-models small">
+            <RunModelList models={runModels(harnessForInputs(flow.definition, values))} />
+          </div>
+        </div>
         <label className="field">
           <span>Run name</span>
           <input

@@ -42,7 +42,7 @@ flowchart LR
   4. The runner streams `job.events`.
   5. `RunService.ingest` (`runs.ts`) persists into `run_events` and projects into `runs`/`run_steps`/`findings`.
   6. `Hub` (`hub.ts`) fans out to browser subscribers.
-  - A write to a run's status that no `RunEvent` reports (assign, requeue, approve, `job.finished`) must call `hub.publishRunChange`, or the live Matrix dashboard (`matrix-dashboard.ts`) misses it.
+  - A write to a run's status that no `RunEvent` reports (assign, requeue, approve, `job.finished`) must call `hub.publishRunChange`, or the live Matrix dashboard (`matrix-dashboard.ts`) and the task stream's run list miss it; `setRunModels` calls it too, since the task page shows each run's models.
   - `runs.definition` is the run's own copy of the flow; `PUT /api/runs/:id/models` rewrites its `harness` models even while the run is live. For a live run the holding runner switches first (`job.setModels`); its `run.models` event is projected into `runs.definition` too, so the stored models follow the runner even when the API call timed out.
   - `runs.pushedHead` is the last commit the run pushed to its own branch (`run.pushed`, projected also on finished runs, kept by retries). `job.assign` carries it, so a step-0 retry on another runner can lease against it.
 - **Wire protocol** (`protocol/src/wire.ts`, `WIRE_PROTOCOL = 16`):
