@@ -34,6 +34,15 @@ jobs:
       # packages/runner/test/helm-chart.test.ts skips itself without helm; fail instead of testing less.
       - name: Require helm
         run: helm version
+      # Likewise packages/runner/test/orch-guard.test.ts without a C compiler, and its toolchain tests without theirs.
+      - name: Require cc, node, python3, git, go, cargo
+        run: |
+          cc --version
+          node --version
+          python3 --version
+          git --version
+          go version
+          cargo --version
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test

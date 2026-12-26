@@ -2,7 +2,7 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunnerConfig } from "../config";
 import { renderSquidConf } from "./egress";
-import { HOME_HINT, isSandboxReady, waitFor, writeConfigFiles } from "./files";
+import { type GuardProbeLimits, HOME_HINT, isSandboxReady, probeGuard, waitFor, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
 
 export const EGRESS_IMAGE = "orch/egress:latest";
@@ -19,7 +19,7 @@ async function docker(args: string[], env?: Record<string, string>): Promise<Doc
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: env ? { ...process.env, ...env } : undefined,
+    env: { ...process.env, ...env },
   });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, stdout, stderr };
@@ -41,7 +41,10 @@ export class DockerSandboxProvider implements SandboxProvider {
   /** Mapped to the docker host (`--add-host host-gateway`) in the egress container. */
   readonly sandboxHost = "host.docker.internal";
 
-  constructor(private readonly config: RunnerConfig) {}
+  constructor(
+    private readonly config: RunnerConfig,
+    private readonly opts: { guardProbe?: Partial<GuardProbeLimits> } = {},
+  ) {}
 
   /** Removes containers, networks and home volumes left behind by a previous runner process. */
   async reap(): Promise<void> {
@@ -179,6 +182,7 @@ export class DockerSandboxProvider implements SandboxProvider {
         },
         READY_TIMEOUT_MS,
       );
+      sandbox.guard = await probeGuard(sandbox, spec.log, this.opts.guardProbe);
       return sandbox;
     } catch (err) {
       await sandbox.destroy();
@@ -188,6 +192,8 @@ export class DockerSandboxProvider implements SandboxProvider {
 }
 
 class DockerSandbox implements Sandbox {
+  /** Argv prefix of every exec (`probeGuard`); set before `create()` hands the sandbox out. */
+  guard: string[] = [];
   private destroyed: Promise<void> | null = null;
 
   constructor(
@@ -196,10 +202,11 @@ class DockerSandbox implements Sandbox {
   ) {}
 
   exec(argv: string[], cwd: string): SandboxProcess {
-    const proc = Bun.spawn(["docker", "exec", "-i", "-w", cwd, this.names.run, ...argv], {
+    const proc = Bun.spawn(["docker", "exec", "-i", "-w", cwd, this.names.run, ...this.guard, ...argv], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      env: process.env,
     });
     return {
       stdin: sinkToWritable(proc.stdin),
