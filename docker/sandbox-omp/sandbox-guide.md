@@ -37,3 +37,12 @@ All traffic goes through a proxy that only allows the domains this flow permits;
 the model gateway. A download that fails with a proxy `403` (or a `CONNECT` tunnel error) means the domain is not
 allowed. Do not try other mirrors or bypasses: report which domain was blocked so the flow's allowlist can be
 changed.
+
+## Forbidden syscalls
+
+Never run anything that needs a syscall blocked by the Kubernetes `RuntimeDefault` seccomp profile, not even to
+test whether it works. This includes  `ptrace`,`unshare`, `nsenter`, `chroot`, `mount`, `bwrap`, rootless containers, and tools that use `bpf`, `perf_event_open`, `keyctl`or`userfaultfd`. Start Chromium only with `--no-sandbox`.
+
+If an executable is missing, check `command -v` and `mise ls`, then install it as described above. If that fails,
+stop and report what is missing. Never look for it or replace it through namespaces, mounts or another root.
+Pass this rule on to every subagent.
