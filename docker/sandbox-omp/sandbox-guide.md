@@ -40,9 +40,22 @@ changed.
 
 ## Forbidden syscalls
 
-Never run anything that needs a syscall blocked by the Kubernetes `RuntimeDefault` seccomp profile, not even to
-test whether it works. This includes  `ptrace`,`unshare`, `nsenter`, `chroot`, `mount`, `bwrap`, rootless containers, and tools that use `bpf`, `perf_event_open`, `keyctl`or`userfaultfd`. Start Chromium only with `--no-sandbox`.
+This sandbox blocks the syscalls that Kubernetes' `RuntimeDefault` seccomp profile forbids, and process tracing. They
+always fail with `EPERM` ("Operation not permitted"): `ptrace`, `process_vm_readv`/`process_vm_writev`, `unshare`,
+`setns`, `clone` with namespace flags, `mount`, `umount`, `pivot_root`, `chroot`, `bpf`, `perf_event_open`, `keyctl`,
+`userfaultfd` and similar. This is final: no flag, tool, language or other binary gets around it. Do not work around it,
+and do not probe whether a call works. `unshare`, `nsenter`, `chroot`, `mount` and the like only print a message saying so.
+A few calls (such as `io_uring`) and all 32-bit programs get `ENOSYS` ("Function not implemented") instead, which is just
+as final.
+
+What therefore does not work here:
+
+- Debuggers and tracers: `strace`, `ltrace`, `gdb`, `lldb`, `perf`. Use logging and tests instead.
+- LeakSanitizer, which AddressSanitizer runs at exit: set `ASAN_OPTIONS=detect_leaks=0`.
+- Rootless containers and namespace sandboxes: `docker`, `podman`, `buildah`, `bwrap`. Start Chromium only with
+  `--no-sandbox`.
+- 32-bit programs (i386, arm): they may end without any output. Use 64-bit builds.
 
 If an executable is missing, check `command -v` and `mise ls`, then install it as described above. If that fails,
 stop and report what is missing. Never look for it or replace it through namespaces, mounts or another root.
-Pass this rule on to every subagent.
+Pass these rules on to every subagent.

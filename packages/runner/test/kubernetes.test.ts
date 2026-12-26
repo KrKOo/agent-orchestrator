@@ -24,6 +24,7 @@ import {
   type Spawn,
   type VolumeMount,
 } from "../src/sandbox/kubernetes";
+import { GUARD, GUARD_PROBE } from "../src/sandbox/files";
 import type { CreateSandbox, Mount, SandboxProcess } from "../src/sandbox/types";
 
 const RUN_ID = "01J0000000000000000000ABCD";
@@ -139,6 +140,8 @@ class FakeKube implements KubeClient {
   deletes: { kinds: readonly string[]; selector: string }[] = [];
   execs: { pod: string; container: string; argv: string[] }[] = [];
   logText = "";
+  /** Answers to `GUARD_PROBE`; the last one repeats. */
+  probes = [{ stdout: "guarded\n", code: 0 }];
   /** `/proc/1/cmdline` per readiness poll; the last one repeats. */
   cmdlines = ["tini\0-s\0--\0sleep\0infinity\0"];
   status: (pod: string) => PodStatusView = (pod) => ({
@@ -165,6 +168,10 @@ class FakeKube implements KubeClient {
   }
   exec(pod: string, container: string, argv: string[]): SandboxProcess {
     this.execs.push({ pod, container, argv });
+    if (argv.at(-1) === GUARD) {
+      const { stdout, code } = this.probes.length > 1 ? this.probes.shift()! : this.probes[0]!;
+      return fakeProcess(stdout, code);
+    }
     return fakeProcess(this.cmdlines[Math.min(this.execs.length, this.cmdlines.length) - 1]!);
   }
 }
@@ -550,7 +557,7 @@ describe("KubernetesSandboxProvider", () => {
     const kube = new FakeKube();
     kube.cmdlines = ["/bin/sh\0/usr/local/bin/orch-entry\0sleep\0infinity\0", cmdline];
     await provider(kube).create(spec());
-    expect(kube.execs).toHaveLength(2);
+    expect(kube.execs.map((e) => e.argv.at(-1))).toEqual(["/proc/1/cmdline", "/proc/1/cmdline", GUARD]);
     expect(kube.deletes).toEqual([]);
   });
 
@@ -625,15 +632,62 @@ describe("KubernetesSandboxProvider", () => {
     expect(kube.deletes[1]).toEqual({ kinds: RUN_OBJECT_KINDS, selector: "orch.runner=runner-1" });
   });
 
-  test("exec runs argv through the cd wrapper in the sandbox container", async () => {
+  test("exec runs argv through the guard and the cd wrapper in the sandbox container", async () => {
     const kube = new FakeKube();
     const sandbox = await provider(kube).create(spec());
     sandbox.exec(["omp", "acp"], "/work dir");
     expect(kube.execs.at(-1)).toEqual({
       pod: RUN_NAME,
       container: "sandbox",
-      argv: ["sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", "/work dir", "omp", "acp"],
+      argv: [GUARD, "sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", "/work dir", "omp", "acp"],
     });
+  });
+
+  test("an image without the guard is probed once, runs unguarded and says so in the run log", async () => {
+    const kube = new FakeKube();
+    kube.probes = [{ stdout: "missing\n", code: 0 }];
+    const s = spec();
+    const sandbox = await provider(kube).create(s);
+    for (const cmd of ["a", "b"]) sandbox.exec([cmd], "/w");
+    expect(kube.execs.map((e) => e.argv.slice(3))).toEqual([
+      ["orch-exec", "/", "cat", "/proc/1/cmdline"],
+      ["orch-exec", "/", ...GUARD_PROBE],
+      ["orch-exec", "/w", "a"],
+      ["orch-exec", "/w", "b"],
+    ]);
+    expect(s.logs).toHaveLength(1);
+    expect(s.logs[0]).toContain("forbidden syscalls are not blocked");
+  });
+
+  test("a guard that cannot install its filter fails the run and cleans up", async () => {
+    const kube = new FakeKube();
+    kube.probes = [{ stdout: "", code: 125 }, { stdout: "guarded\n", code: 0 }];
+    const s = spec();
+    await expect(provider(kube).create(s)).rejects.toThrow("syscall guard does not work (exit code 125");
+    expect(kube.execs.filter((e) => e.argv.at(-1) === GUARD)).toHaveLength(1);
+    expect(s.logs).toEqual([]);
+    expect(kube.deletes).toHaveLength(1);
+  });
+
+  test("a guard probe that fails in between is retried", async () => {
+    const kube = new FakeKube();
+    kube.probes = [{ stdout: "", code: 1 }, { stdout: "guarded\n", code: 0 }];
+    const s = spec();
+    const sandbox = await provider(kube, {}, { guardProbe: { intervalMs: 1 } }).create(s);
+    sandbox.exec(["a"], "/w");
+    expect(kube.execs.at(-1)!.argv[0]).toBe(GUARD);
+    expect(kube.execs.filter((e) => e.argv.at(-1) === GUARD)).toHaveLength(2);
+    expect({ logs: s.logs, deletes: kube.deletes }).toEqual({ logs: [], deletes: [] });
+  });
+
+  test("a guard probe that keeps failing fails the run, never runs unguarded", async () => {
+    const kube = new FakeKube();
+    kube.probes = [{ stdout: "", code: 1 }];
+    const s = spec();
+    await expect(provider(kube, {}, { guardProbe: { totalMs: 1000, intervalMs: 50 } }).create(s)).rejects.toThrow("Could not check the sandbox for its syscall guard (exit code 1");
+    expect(kube.execs.filter((e) => e.argv.at(-1) === GUARD).length).toBeGreaterThan(1);
+    expect(s.logs).toEqual([]);
+    expect(kube.deletes).toHaveLength(1);
   });
 
   test("refuses to run sandboxes as root", () => {
@@ -716,6 +770,7 @@ describe("KubectlClient", () => {
       return Bun.spawn(argv.slice(argv.indexOf("--") + 1), { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     };
     const kube = new FakeKube();
+    kube.probes = [{ stdout: "missing\n", code: 0 }]; // the guard is not installed where this runs
     const sandbox = await provider(kube).create(spec());
     const client = new KubectlClient("orch", spawn);
     kube.exec = (pod, container, argv) => client.exec(pod, container, argv);

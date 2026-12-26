@@ -32,7 +32,7 @@ import { z } from "zod";
 import { isUnusableRunnerIp, type KubernetesSandboxConfig, RUNNER_OWNED_DIRS, type RunnerConfig } from "../config";
 import type { Resources } from "../resources";
 import { renderSquidConf } from "./egress";
-import { HOME_HINT, hostUrl, isSandboxReady, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
+import { capture, type GuardProbeLimits, HOME_HINT, hostUrl, isSandboxReady, probeGuard, waitFor, WaitTimeoutError, writeConfigFiles } from "./files";
 import { type CreateSandbox, type Mount, type Sandbox, type SandboxFile, type SandboxProcess, type SandboxProvider, sinkToWritable, sortMountsByDepth } from "./types";
 /** squid's uid/gid in `orch/egress` (pinned in docker/egress/Dockerfile). */
 export const EGRESS_UID = 31;
@@ -360,7 +360,8 @@ export function renderSandboxObjects(
           {
             name: SANDBOX_CONTAINER,
             image,
-            // `args`, not `command`: the image ENTRYPOINT (`orch-entry`) prepares $HOME, then execs this under tini.
+            // `args`, not `command`: the image ENTRYPOINT is `orch-guard` (syscall filter, also for PID 1) running
+            // `orch-entry`, which prepares $HOME, then execs this under tini.
             args: ["sleep", "infinity"],
             envFrom: [{ secretRef: { name } }],
             env: [
@@ -452,6 +453,7 @@ export interface KubernetesProviderOptions {
   gid?: number;
   readyTimeoutMs?: number;
   pollMs?: number;
+  guardProbe?: Partial<GuardProbeLimits>;
 }
 
 export class KubernetesSandboxProvider implements SandboxProvider {
@@ -461,6 +463,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
   private readonly lookup: (host: string) => Promise<string[]>;
   private readonly readyTimeoutMs: number;
   private readonly pollMs: number;
+  private readonly guardProbe: Partial<GuardProbeLimits> | undefined;
 
   constructor(
     config: RunnerConfig,
@@ -485,6 +488,7 @@ export class KubernetesSandboxProvider implements SandboxProvider {
     this.lookup = opts.lookup ?? (async (host) => (await lookup(host, { all: true })).map((a) => a.address));
     this.readyTimeoutMs = opts.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.pollMs = opts.pollMs ?? POLL_MS;
+    this.guardProbe = opts.guardProbe;
   }
 
   /** Removes every object and runner-owned home a previous runner process (same runner id) left behind. */
@@ -558,13 +562,12 @@ export class KubernetesSandboxProvider implements SandboxProvider {
         `sandbox ${names.run}`,
         async (status) => {
           if (!status.containerStatuses?.find((c) => c.name === SANDBOX_CONTAINER)?.state?.running) return false;
-          const proc = sandbox.exec(["cat", "/proc/1/cmdline"], "/");
-          void proc.stdin.close().catch(() => {});
-          const [stdout, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+          const { stdout, code } = await capture(sandbox.exec(["cat", "/proc/1/cmdline"], "/"));
           return code === 0 && isSandboxReady(stdout);
         },
         HOME_HINT,
       );
+      sandbox.guard = await probeGuard(sandbox, spec.log, this.guardProbe);
       return sandbox;
     } catch (err) {
       await sandbox.destroy().catch(() => {});
@@ -619,6 +622,8 @@ export class KubernetesSandboxProvider implements SandboxProvider {
 }
 
 class KubernetesSandbox implements Sandbox {
+  /** Argv prefix of every exec (`probeGuard`); set before `create()` hands the sandbox out. */
+  guard: string[] = [];
   private destroyed: Promise<void> | null = null;
 
   constructor(
@@ -630,7 +635,7 @@ class KubernetesSandbox implements Sandbox {
   ) {}
 
   exec(argv: string[], cwd: string): SandboxProcess {
-    return this.client.exec(this.pod, SANDBOX_CONTAINER, ["sh", "-c", EXEC_CD, "orch-exec", cwd, ...argv]);
+    return this.client.exec(this.pod, SANDBOX_CONTAINER, [...this.guard, "sh", "-c", EXEC_CD, "orch-exec", cwd, ...argv]);
   }
 
   /** The config dir is a directory subPath, so the temp+rename in `writeConfigFiles` is atomic in the pod too. */
