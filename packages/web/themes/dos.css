@@ -1,0 +1,1184 @@
+/*
+ * Built-in theme: a text-mode DOS program (Turbo Vision, Norton Commander, QBasic, BIOS setup).
+ *
+ * Colors: only the 16 VGA colors, never blended. Base styles that mix colors (opacity, color-mix(), masks, blurred
+ * shadows, xyflow's defaults) are overridden; shades are dithered patterns of two colors. When a base style starts to
+ * blend, it needs a rule here.
+ *
+ * Surfaces: every area is one of the "surfaces" below (blue, grey, cyan, black, red, yellow). A surface sets the README
+ * variables plus the --dos-* ones for everything inside it, so text stays readable wherever a component is placed:
+ * dark red, green and brown are unreadable as text on blue and grey, so errors are white on a red block.
+ *
+ * Type: VT323 is drawn on an 8 x 20 px cell at 20px, so every text has that one size, as in text mode. Bold would be
+ * smeared; bold text gets a bright color instead.
+ *
+ * Font: VT323 (latin subset, unmodified file of the npm package @fontsource/vt323@6.0.0), embedded below under this
+ * license:
+ *
+ * Copyright 2011, The VT323 Project Authors (peter.hull@oikoi.com)
+ *
+ * This Font Software is licensed under the SIL Open Font License, Version 1.1.
+ * This license is copied below, and is also available with a FAQ at:
+ * http://scripts.sil.org/OFL
+ *
+ *
+ * -----------------------------------------------------------
+ * SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+ * -----------------------------------------------------------
+ *
+ * PREAMBLE
+ * The goals of the Open Font License (OFL) are to stimulate worldwide
+ * development of collaborative font projects, to support the font creation
+ * efforts of academic and linguistic communities, and to provide a free and
+ * open framework in which fonts may be shared and improved in partnership
+ * with others.
+ *
+ * The OFL allows the licensed fonts to be used, studied, modified and
+ * redistributed freely as long as they are not sold by themselves. The
+ * fonts, including any derivative works, can be bundled, embedded,
+ * redistributed and/or sold with any software provided that any reserved
+ * names are not used by derivative works. The fonts and derivatives,
+ * however, cannot be released under any other type of license. The
+ * requirement for fonts to remain under this license does not apply
+ * to any document created using the fonts or their derivatives.
+ *
+ * DEFINITIONS
+ * "Font Software" refers to the set of files released by the Copyright
+ * Holder(s) under this license and clearly marked as such. This may
+ * include source files, build scripts and documentation.
+ *
+ * "Reserved Font Name" refers to any names specified as such after the
+ * copyright statement(s).
+ *
+ * "Original Version" refers to the collection of Font Software components as
+ * distributed by the Copyright Holder(s).
+ *
+ * "Modified Version" refers to any derivative made by adding to, deleting,
+ * or substituting -- in part or in whole -- any of the components of the
+ * Original Version, by changing formats or by porting the Font Software to a
+ * new environment.
+ *
+ * "Author" refers to any designer, engineer, programmer, technical
+ * writer or other person who contributed to the Font Software.
+ *
+ * PERMISSION & CONDITIONS
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of the Font Software, to use, study, copy, merge, embed, modify,
+ * redistribute, and sell modified and unmodified copies of the Font
+ * Software, subject to the following conditions:
+ *
+ * 1) Neither the Font Software nor any of its individual components,
+ * in Original or Modified Versions, may be sold by itself.
+ *
+ * 2) Original or Modified Versions of the Font Software may be bundled,
+ * redistributed and/or sold with any software, provided that each copy
+ * contains the above copyright notice and this license. These can be
+ * included either as stand-alone text files, human-readable headers or
+ * in the appropriate machine-readable metadata fields within text or
+ * binary files as long as those fields can be easily viewed by the user.
+ *
+ * 3) No Modified Version of the Font Software may use the Reserved Font
+ * Name(s) unless explicit written permission is granted by the corresponding
+ * Copyright Holder. This restriction only applies to the primary font name as
+ * presented to the users.
+ *
+ * 4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+ * Software shall not be used to promote, endorse or advertise any
+ * Modified Version, except to acknowledge the contribution(s) of the
+ * Copyright Holder(s) and the Author(s) or with their explicit written
+ * permission.
+ *
+ * 5) The Font Software, modified or unmodified, in part or in whole,
+ * must be distributed entirely under this license, and must not be
+ * distributed under any other license. The requirement for fonts to
+ * remain under this license does not apply to any document created
+ * using the Font Software.
+ *
+ * TERMINATION
+ * This license becomes null and void if any of the above conditions are
+ * not met.
+ *
+ * DISCLAIMER
+ * THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+ * OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+ * COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+ * DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+ * OTHER DEALINGS IN THE FONT SOFTWARE.
+ */
+@font-face {
+  font-family: "VT323";
+  font-style: normal;
+  font-weight: 400;
+  src: url("data:font/woff2;base64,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") format("woff2");
+  unicode-range: U+0, U+D, U+20-7E, U+A0-FF, U+131, U+152-153, U+2BC, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304,
+    U+308-309, U+323, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2039-203A, U+2044, U+20AC, U+2122, U+2212,
+    U+2215;
+}
+/* Other characters: a local monospace font, scaled to the same 8px cell. */
+@font-face {
+  font-family: "DOS fallback";
+  src: local("DejaVu Sans Mono"), local("Menlo"), local("Menlo-Regular"), local("Consolas"), local("Courier New");
+  size-adjust: 67%;
+}
+
+/* ---------- Surfaces ---------- */
+
+/*
+ * :where() keeps them at zero specificity: the last matching surface wins, and any class rule below beats all of them.
+ * With :is(), one long selector in a list would raise the specificity of every other one in it.
+ */
+
+/* Blue: the default. */
+:root {
+  color-scheme: dark;
+  --bg: #0000aa;
+  --panel: #0000aa;
+  --panel-2: #000000;
+  --code-bg: #000000;
+  --border: #00aaaa;
+  --text: #ffffff;
+  --muted: #aaaaaa;
+  --accent: #55ffff;
+  --accent-text: #000000;
+  --danger: #ff5555;
+  --on-danger: #ffffff;
+  --ok: #55ff55;
+  --warn: #ffff55;
+  --info: #55ffff;
+  --user-bubble: #00aaaa;
+  /* A dither of black dots: a translucent backdrop would blend. */
+  --overlay: repeating-conic-gradient(#000000 0% 25%, transparent 0% 50%) 0 0 / 4px 4px;
+  --shadow: 8px 8px 0 #000000;
+  --shadow-sm: 6px 6px 0 #000000;
+  /* Two colors, so that one of them stands out on every surface. */
+  --focus-ring: 0 0 0 2px #ffff55, 0 0 0 4px #000000;
+  --transition: none;
+  --font-sans: "VT323", "DOS fallback", ui-monospace, monospace;
+  --font-mono: var(--font-sans);
+  --font-size: 20px;
+  --text-xs: 20px;
+  --text-sm: 20px;
+  --text-md: 20px;
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+
+  /* Titles and bold text. */
+  --dos-title: #ffff55;
+  /* Selection bar: hover and selected items. */
+  --dos-bar: #00aaaa;
+  --dos-bar-text: #000000;
+  --dos-button: #aaaaaa;
+  --dos-field: #000000;
+  --dos-field-border: #aaaaaa;
+  --dos-disabled: #5555ff;
+
+  line-height: 1.1;
+  font-synthesis: none;
+}
+
+/* Grey: menu bar, title bars, menus, dialog boxes. */
+:where(
+  .sidebar,
+  .mobile-bar,
+  .modal,
+  .popover,
+  .editor-header,
+  .side-panel,
+  .run-header,
+  .run-params,
+  .run-pane-toolbar,
+  .run-details,
+  .request-panel,
+  .intervention-composer,
+  .task-header,
+  .task-side,
+  .task-composer,
+  .login-page,
+  .chain-node,
+  .insert-btn,
+  .react-flow__controls
+) {
+  --panel: #aaaaaa;
+  --panel-2: #00aaaa;
+  --code-bg: #00aaaa;
+  --border: #555555;
+  --text: #000000;
+  --muted: #000000;
+  --accent: #0000aa;
+  --danger: #aa0000;
+  --ok: #000000;
+  --warn: #000000;
+  --info: #0000aa;
+  --dos-title: #000000;
+  --dos-bar: #000000;
+  --dos-bar-text: #ffffff;
+  --dos-button: #00aaaa;
+  --dos-field: #0000aa;
+  --dos-field-border: #000000;
+  --dos-disabled: #555555;
+  color: var(--text);
+  background: var(--panel);
+}
+
+/* Cyan: the selection bar of blue areas, notes, the user's own messages. */
+:where(
+  .list-row:hover,
+  .list-row:has(.list-row-link:focus-visible),
+  .step-item.active,
+  button.agent-row:hover,
+  .chain-node.selected,
+  .msg-user,
+  .task-msg-user,
+  .task-banner,
+  .toast,
+  .nav-link:hover
+) {
+  --panel: #00aaaa;
+  --panel-2: #aaaaaa;
+  --code-bg: #aaaaaa;
+  --border: #000000;
+  --text: #000000;
+  --muted: #000000;
+  --accent: #0000aa;
+  --danger: #000000;
+  --ok: #000000;
+  --warn: #000000;
+  --info: #000000;
+  --dos-title: #000000;
+  --dos-bar: #000000;
+  --dos-bar-text: #ffffff;
+  --dos-button: #aaaaaa;
+  --dos-field: #0000aa;
+  --dos-field-border: #000000;
+  --dos-disabled: #555555;
+  color: var(--text);
+  background: var(--panel);
+}
+.toast-success {
+  --panel: #00aa00;
+  background: var(--panel);
+}
+
+/* Black: the selection bar of grey areas, the title bars of panes. */
+:where(
+  .nav-link.active,
+  .user-button:hover,
+  .user-button[aria-expanded="true"],
+  .menu-item:hover:not(:disabled),
+  .kind-card:hover,
+  .kind-card:focus-visible,
+  .template-var:hover,
+  .run-details-head,
+  .step-list-toolbar
+) {
+  --panel: #000000;
+  --panel-2: #0000aa;
+  --code-bg: #0000aa;
+  --border: #aaaaaa;
+  --text: #ffffff;
+  --muted: #aaaaaa;
+  --accent: #55ffff;
+  --danger: #ff5555;
+  --ok: #55ff55;
+  --warn: #ffff55;
+  --info: #55ffff;
+  --dos-title: #ffff55;
+  --dos-bar: #00aaaa;
+  --dos-bar-text: #000000;
+  --dos-button: #aaaaaa;
+  --dos-disabled: #555555;
+  color: var(--text);
+  background: var(--panel);
+}
+
+/* Red: errors. */
+:where(
+  .error,
+  .cell-error,
+  .error-list,
+  .step-error,
+  .error-callout,
+  .issues-item-text,
+  .toast-error,
+  .menu-item.danger:not(:hover, :disabled)
+) {
+  --panel: #aa0000;
+  --panel-2: #000000;
+  --code-bg: #000000;
+  --border: #ffffff;
+  --text: #ffffff;
+  --muted: #ffffff;
+  --accent: #ffff55;
+  --danger: #ffffff;
+  --dos-title: #ffffff;
+  --dos-bar: #ffffff;
+  --dos-bar-text: #aa0000;
+  --dos-button: #aaaaaa;
+  color: var(--text);
+  background: var(--panel);
+}
+
+/* Yellow: warnings. */
+:where(.warn-box, .request-banner) {
+  --code-bg: #aaaaaa;
+  --text: #000000;
+  --muted: #000000;
+  --accent: #0000aa;
+  --dos-title: #000000;
+  color: var(--text);
+  background: #ffff55;
+}
+
+/* ---------- Text ---------- */
+
+*,
+*::before,
+*::after {
+  border-radius: 0;
+  letter-spacing: 0;
+  text-shadow: none;
+}
+body {
+  background: var(--bg);
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+small,
+code,
+.title-input,
+.branch-tag {
+  font-size: 20px;
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+strong,
+b,
+.run-name,
+.list-head,
+.table th {
+  color: var(--dos-title);
+}
+/* Links keep the link color when they are bold. */
+a.run-name,
+a strong {
+  color: var(--accent);
+}
+em,
+i {
+  font-style: normal;
+  color: var(--accent);
+}
+.thought-text {
+  font-style: normal;
+}
+code {
+  color: var(--text);
+}
+/* The base styles set the font on code and .mono only. */
+pre {
+  font-family: var(--font-mono);
+}
+.markdown a {
+  text-decoration: underline;
+}
+.markdown :is(h1, h2) {
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.markdown hr {
+  height: 0;
+  border: 0;
+  border-top: 6px double var(--text);
+}
+::selection {
+  color: #000000;
+  background: #ffff55;
+}
+::placeholder {
+  color: #aaaaaa;
+  opacity: 1;
+}
+/* Icons as pixels instead of smoothed strokes. */
+svg {
+  shape-rendering: crispEdges;
+}
+svg.lucide {
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+/* Turns in eighths; the base styles still stop it under prefers-reduced-motion. */
+.spin {
+  animation-timing-function: steps(8);
+}
+.skeleton-row {
+  animation: none;
+  background: repeating-conic-gradient(#00aaaa 0% 25%, #0000aa 0% 50%) 0 0 / 4px 4px;
+}
+
+/* ---------- Scrollbars ---------- */
+
+::-webkit-scrollbar {
+  width: 16px;
+  height: 16px;
+}
+::-webkit-resizer {
+  background: #00aaaa;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: repeating-conic-gradient(#00aaaa 0% 25%, #0000aa 0% 50%) 0 0 / 4px 4px;
+}
+::-webkit-scrollbar-thumb {
+  background: #aaaaaa;
+  border: 2px solid #000000;
+}
+::-webkit-scrollbar-button:single-button {
+  display: block;
+  width: 16px;
+  height: 16px;
+  background: #00aaaa center / 16px 16px no-repeat;
+}
+::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath d='M7 4h2v2h2v2h2v2H3V8h2V6h2z'/%3E%3C/svg%3E");
+}
+::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath d='M3 6h10v2h-2v2H9v2H7v-2H5V8H3z'/%3E%3C/svg%3E");
+}
+::-webkit-scrollbar-button:single-button:horizontal:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath d='M4 7h2V5h2V3h2v10H8v-2H6V9H4z'/%3E%3C/svg%3E");
+}
+::-webkit-scrollbar-button:single-button:horizontal:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath d='M6 3h2v2h2v2h2v2h-2v2H8v2H6z'/%3E%3C/svg%3E");
+}
+/* Firefox: only the colors can be set. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-color: #aaaaaa #000000;
+  }
+}
+
+/* ---------- Form fields ---------- */
+
+input,
+select,
+textarea {
+  color: #ffffff;
+  background-color: var(--dos-field);
+  border: 1px solid var(--dos-field-border);
+  caret-color: #ffff55;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--dos-field-border);
+  box-shadow: var(--focus-ring);
+}
+:is(input, select, textarea):disabled {
+  opacity: 1;
+  color: #aaaaaa;
+  -webkit-text-fill-color: #aaaaaa;
+  border-style: dashed;
+}
+/* Autofill paints its own pale background otherwise. */
+input:-webkit-autofill {
+  -webkit-text-fill-color: #ffffff;
+  box-shadow: inset 0 0 0 100px var(--dos-field);
+}
+input:-webkit-autofill:focus {
+  box-shadow: inset 0 0 0 100px var(--dos-field), var(--focus-ring);
+}
+/* The browser's own spin buttons are not in VGA colors; the arrow keys still work. */
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+/* The browser's clear button is not in VGA colors either. */
+::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath fill='%23FFFFFF' d='M3 3h2v2h2v2h2V5h2V3h2v2h-2v2H9v2h2v2h2v2h-2v-2H9V9H7v2H5v2H3v-2h2V9h2V7H5V5H3z'/%3E%3C/svg%3E") center / 16px 16px no-repeat;
+  cursor: pointer;
+}
+input::-webkit-inner-spin-button,
+input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 26px;
+  text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' shape-rendering='crispEdges'%3E%3Cpath fill='%2300AAAA' d='M0 0h16v16H0z'/%3E%3Cpath d='M3 6h10v2h-2v2H9v2H7v-2H5V8H3z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 4px center;
+}
+option,
+optgroup {
+  color: #ffffff;
+  background: #0000aa;
+}
+input:is([type="checkbox"], [type="radio"]) {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 24px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--text);
+  background: none;
+  cursor: pointer;
+}
+input:is([type="checkbox"], [type="radio"])::before {
+  display: block;
+  font: 20px / 22px var(--font-mono);
+  white-space: pre;
+}
+input[type="checkbox"]::before {
+  content: "[ ]";
+}
+input[type="checkbox"]:checked::before {
+  content: "[X]";
+}
+input[type="checkbox"]:indeterminate::before {
+  content: "[-]";
+}
+input[type="radio"]::before {
+  content: "( )";
+}
+input[type="radio"]:checked::before {
+  content: "(\2022)";
+}
+input:is([type="checkbox"], [type="radio"]):disabled {
+  color: var(--dos-disabled);
+  -webkit-text-fill-color: currentColor;
+  cursor: default;
+}
+
+/*
+ * Field rows no wider than the form around them: plain 1fr tracks grow with the longest option of a select, which
+ * made the step panel scroll sideways.
+ */
+.grid2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.grid3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.bind-select {
+  max-width: 100%;
+}
+.side-panel {
+  overflow-wrap: anywhere;
+}
+.side-panel .row {
+  flex-wrap: wrap;
+}
+.side-panel .step-id {
+  white-space: normal;
+}
+.model-role-row .field {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.template-var code {
+  max-width: calc(100% - 8px);
+}
+.input-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.3fr) auto auto;
+}
+
+/* ---------- Buttons ---------- */
+
+.btn,
+.jump-latest {
+  color: #000000;
+  background: var(--dos-button);
+  border: 1px solid var(--dos-button);
+  box-shadow: 4px 4px 0 #000000;
+}
+.btn.primary,
+.jump-latest {
+  color: #000000;
+  background: #00aa00;
+  border-color: #00aa00;
+}
+.btn.danger,
+.btn.danger.solid {
+  color: #ffffff;
+  background: #aa0000;
+  border-color: #aa0000;
+}
+.btn.ghost {
+  color: var(--text);
+  background: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+:is(.btn, .btn.primary, .btn.danger, .btn.ghost):hover:not(:disabled),
+.jump-latest:hover {
+  color: #ffffff;
+  background: #000000;
+  border-color: #ffffff;
+}
+:is(.btn, .btn.primary, .btn.danger, .btn.danger.solid):active:not(:disabled),
+.jump-latest:active {
+  color: #ffffff;
+  background: #000000;
+  border-color: #ffffff;
+  box-shadow: none;
+}
+/* Pressed: the button moves onto its shadow. */
+@media (prefers-reduced-motion: no-preference) {
+  .btn:not(.ghost):active:not(:disabled),
+  .jump-latest:active {
+    transform: translate(4px, 4px);
+  }
+}
+:is(.btn, .btn.primary, .btn.danger, .btn.danger.solid, .btn.ghost):disabled {
+  opacity: 1;
+  color: var(--dos-disabled);
+  background: none;
+  border: 1px dashed var(--dos-disabled);
+  box-shadow: none;
+}
+.icon-btn {
+  color: var(--text);
+}
+.icon-btn:hover:not(:disabled),
+.icon-btn[aria-expanded="true"],
+.link-btn:hover {
+  color: var(--dos-bar-text);
+  background: var(--dos-bar);
+}
+.icon-btn:disabled,
+.menu-item:disabled {
+  opacity: 1;
+  color: var(--dos-disabled);
+}
+.tabs button {
+  color: var(--text);
+  background: var(--panel);
+  border-color: var(--border);
+}
+.tabs button:hover:not(:disabled) {
+  background: var(--panel-2);
+}
+.tabs button.active,
+.tabs button[aria-selected="true"],
+.tabs button:is(.active, [aria-selected="true"]):hover {
+  color: var(--dos-bar-text);
+  background: var(--dos-bar);
+}
+.tabs button:disabled:not(.active) {
+  opacity: 1;
+  color: var(--dos-disabled);
+}
+.collapsible-summary:hover {
+  text-decoration: underline;
+}
+
+/* ---------- Windows: double frame, title in the frame, hard shadow ---------- */
+
+.content {
+  background: conic-gradient(#00aaaa 25%, #0000aa 0) 0 0 / 4px 4px;
+}
+.page {
+  position: relative;
+  min-height: calc(100% - 40px);
+  margin: 16px 20px 24px 12px;
+  padding: 20px 16px 16px;
+  color: var(--text);
+  background: var(--panel);
+  border: 6px double var(--text);
+  box-shadow: 8px 8px 0 #000000;
+}
+.page > .page-header h2 {
+  position: absolute;
+  top: -14px;
+  left: 16px;
+  max-width: calc(100% - 32px);
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--panel);
+}
+/* The error or loading text of a page that has no window. */
+.run-view,
+.task-view,
+.editor {
+  background: var(--bg);
+}
+.pad.muted {
+  width: fit-content;
+  background: var(--bg);
+}
+.login-page {
+  min-height: 0;
+  margin: 12vh auto 0;
+}
+.runner-card,
+.task-msg-manager {
+  border: 6px double var(--text);
+}
+.task-msg-manager > .task-msg-head {
+  width: fit-content;
+  max-width: 100%;
+  margin: -22px 0 2px -4px;
+  padding: 0 8px;
+  background: var(--panel);
+}
+/* Room for the titles in the frames. */
+.task-log {
+  gap: 24px;
+  padding-top: 24px;
+}
+
+.modal {
+  border: 6px double #000000;
+}
+.modal-header {
+  align-items: flex-start;
+  padding: 0 8px;
+  border-bottom: 0;
+}
+.modal-header h3,
+.modal-header .icon-btn {
+  padding: 1px 8px;
+  background: var(--panel);
+}
+.modal-header .icon-btn {
+  min-height: 24px;
+}
+.modal-header .icon-btn:hover {
+  background: var(--dos-bar);
+}
+.modal-footer {
+  gap: 12px;
+  padding-bottom: 14px;
+  border-top: 1px solid #000000;
+}
+@media (min-width: 640px) {
+  /* A strip of the dialog's own color outside the frame, then the shadow; the title is lifted into the frame. */
+  .modal,
+  .modal:focus-visible {
+    box-shadow: 0 0 0 8px #aaaaaa, 12px 12px 0 8px #000000;
+  }
+  .modal-header {
+    margin-top: -15px;
+  }
+}
+@media (max-width: 639px) {
+  /* Full screen: the edges are the screen's. */
+  .modal,
+  .modal:focus-visible {
+    border: 0;
+    box-shadow: none;
+  }
+  .modal-header {
+    align-items: center;
+    padding: 6px 8px;
+    border-bottom: 6px double #000000;
+  }
+  .page {
+    min-height: calc(100% - 28px);
+    margin: 14px 8px 14px 4px;
+    padding: 18px 8px 12px;
+    box-shadow: 4px 4px 0 #000000;
+  }
+  .page > .page-header h2 {
+    left: 8px;
+    max-width: calc(100% - 16px);
+  }
+  .login-page {
+    margin: 12vh 12px 0;
+  }
+}
+
+/* ---------- Menus and toasts ---------- */
+
+.popover {
+  border: 1px solid #000000;
+  outline: 4px solid #aaaaaa;
+  box-shadow: 12px 12px 0 #000000;
+}
+.popover-below {
+  top: calc(100% + 8px);
+}
+.popover-above {
+  bottom: calc(100% + 8px);
+}
+.menu-sep {
+  background: #000000;
+}
+.menu-item:hover .issues-item-target {
+  color: var(--text);
+}
+.issues-item-text {
+  padding: 0 8px;
+}
+.toast,
+.toast-success,
+.toast-error {
+  border: 1px solid var(--text);
+}
+.sidebar-foot .popover {
+  min-width: 220px;
+}
+.theme-picker select {
+  width: 100%;
+}
+
+/* ---------- Menu bar ---------- */
+
+.sidebar {
+  padding: 8px;
+  border-right: 1px solid #000000;
+}
+.brand {
+  padding-inline: 4px;
+}
+.brand,
+.nav-link,
+.user-button {
+  color: var(--text);
+}
+.sidebar-foot {
+  border-top: 1px solid #000000;
+}
+.attention-badge,
+.mobile-bar .attention-badge {
+  color: #000000;
+  background: #ffff55;
+  line-height: 20px;
+}
+.attention-badge:hover {
+  filter: none;
+  color: #ffff55;
+  background: #000000;
+}
+@media (min-width: 640px) {
+  .sidebar {
+    /* The account menu is wider than the menu bar (and the icon rail), which would clip it. */
+    overflow: visible;
+  }
+}
+@media (max-width: 639px) {
+  .mobile-bar {
+    border-bottom: 1px solid #000000;
+  }
+}
+
+/* ---------- Chips and tags ---------- */
+
+.chip {
+  color: #ffffff;
+  background: #555555;
+}
+.chip-running,
+.chip-assigned,
+.chip-tool-in_progress,
+.chip-active,
+.sev-info {
+  color: #000000;
+  background: #55ffff;
+}
+.chip-succeeded,
+.chip-tool-completed {
+  color: #000000;
+  background: #55ff55;
+}
+.chip-failed,
+.chip-tool-failed,
+.sev-error {
+  color: #ffffff;
+  background: #aa0000;
+}
+.chip-awaiting_approval,
+.chip-awaiting_input,
+.chip-needs_input,
+.sev-warning,
+.tag.warn {
+  color: #000000;
+  background: #ffff55;
+}
+.tag {
+  color: var(--text);
+}
+.tag.warn {
+  color: #000000;
+  border-color: #000000;
+}
+.tag.error-tag {
+  color: #ffffff;
+  background: #aa0000;
+  border-color: #aa0000;
+}
+.tag.error-tag:hover {
+  background: #000000;
+}
+.step-id,
+.tag.branch-tag {
+  color: var(--accent);
+  background: none;
+}
+.tag.branch-tag {
+  border-color: var(--accent);
+}
+.template-ref {
+  color: #000000;
+  background: #00aaaa;
+}
+.dot {
+  width: 12px;
+  height: 12px;
+  border: 2px solid #000000;
+}
+.dot-on {
+  background: #55ff55;
+}
+.dot-off {
+  background: #555555;
+  border-color: #aaaaaa;
+}
+.badge-error {
+  height: 20px;
+  background: #aa0000;
+}
+
+/* ---------- Errors and warnings ---------- */
+
+.error:not(.pad) {
+  padding: 0 8px;
+}
+.error {
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+p.error {
+  width: fit-content;
+  max-width: 100%;
+}
+p.error:not(.pad) {
+  padding-block: 4px;
+}
+.cell-error {
+  width: fit-content;
+  padding: 0 8px;
+}
+.step-error,
+.error-callout {
+  border-color: var(--border);
+}
+.error-callout .icon-btn {
+  color: var(--text);
+}
+.error-callout .icon-btn:hover {
+  color: var(--dos-bar-text);
+}
+.request-banner {
+  border-bottom-color: #000000;
+}
+.request-banner:hover {
+  color: #ffff55;
+  background: #000000;
+}
+.request-panel-head,
+.step-input-cut {
+  color: var(--dos-title);
+}
+
+/* ---------- Lists ---------- */
+
+/* Inside the row: an outer ring would end up below the neighbours. */
+.list-row-link:focus-visible::after {
+  box-shadow: inset 0 0 0 2px #ffff55, inset 0 0 0 4px #000000;
+}
+.list-row:hover .run-name,
+.list-row:has(.list-row-link:focus-visible) .run-name {
+  color: var(--accent);
+}
+.step-pill .kind-glyph {
+  color: var(--muted);
+}
+.runner-jobs-bar {
+  height: 14px;
+  background: #000000;
+  border: 1px solid #aaaaaa;
+}
+.runner-jobs-fill {
+  background: #ffff55;
+}
+/* Wrapped, not scrolled: a scrollbar would be as tall as the tabs. */
+.runs-toolbar .tabs {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+/* A pull request reference is wider than its column in this font: wrap it below the tag instead of cutting it. */
+.runs-grid .cell-trigger {
+  overflow: visible;
+}
+.runs-grid :is(.cell-trigger, .pr-link) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* The base tracks fit 14px text. */
+@media (min-width: 640px) {
+  .runs-grid {
+    grid-template-columns: 156px minmax(0, 1.3fr) minmax(0, 1fr) 100px 64px;
+  }
+  .flows-grid {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.5fr) 226px;
+    column-gap: 8px;
+  }
+  .flows-grid .cell-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .flows-grid .cell-actions .btn {
+    margin: 0;
+  }
+}
+@media (min-width: 1024px) {
+  .runs-grid {
+    grid-template-columns: 156px minmax(0, 1fr) 200px 104px 92px;
+  }
+}
+
+/* ---------- Flow editor ---------- */
+
+.react-flow {
+  --xy-background-color: #0000aa;
+  --xy-edge-stroke: #aaaaaa;
+  --xy-edge-stroke-width: 2;
+  --xy-edge-stroke-selected: #ffffff;
+  --xy-connectionline-stroke: #ffffff;
+  --xy-attribution-background-color: #aaaaaa;
+  --xy-node-group-background-color: #0000aa;
+  --xy-node-boxshadow-hover: none;
+  --xy-node-boxshadow-selected: none;
+  --xy-selection-background-color: transparent;
+  --xy-selection-border: 1px dotted #ffffff;
+  --xy-controls-button-background-color: #aaaaaa;
+  --xy-controls-button-background-color-hover: #000000;
+  --xy-controls-button-color: #000000;
+  --xy-controls-button-color-hover: #ffffff;
+  --xy-controls-button-border-color: #000000;
+  --xy-controls-box-shadow: 4px 4px 0 #000000;
+  --xy-minimap-background-color: #000000;
+  --xy-minimap-mask-background-color: transparent;
+}
+.react-flow__controls-button:disabled svg {
+  fill: #555555;
+  fill-opacity: 1;
+}
+.chain-node {
+  border-color: #000000;
+  box-shadow: 6px 6px 0 #000000;
+}
+.chain-node.selected {
+  border-color: #000000;
+  outline: 2px solid #ffffff;
+  box-shadow: 8px 8px 0 #000000;
+}
+.chain-node.invalid {
+  border-color: #aa0000;
+  outline: 2px solid #ff5555;
+}
+.insert-btn {
+  color: #000000;
+  border-color: #000000;
+}
+.insert-btn:hover {
+  color: #ffffff;
+  background: #000000;
+  border-color: #ffffff;
+}
+.end-node {
+  color: #ffffff;
+  border-color: #aaaaaa;
+}
+.panel-resize:hover,
+.panel-resize:focus-visible {
+  background: #000000;
+}
+.editor-header,
+.run-header,
+.run-params,
+.run-pane-toolbar,
+.task-header {
+  border-bottom-color: #000000;
+}
+.side-panel,
+.run-details,
+.task-side {
+  border-color: #000000;
+}
+.request-panel,
+.intervention-composer,
+.task-composer {
+  border-top: 6px double #000000;
+}
+.kind-card {
+  border-color: #000000;
+}
+/* Sized in rem by the base styles, for a 14px root. */
+.model-role-row :is(.role-name, .role-name-input) {
+  width: 126px;
+}
+
+/* ---------- Run view and task chat ---------- */
+
+/* A mask would fade the text into the background. */
+.text-block-body.clamped {
+  -webkit-mask-image: none;
+  mask-image: none;
+  border-bottom: 1px dashed var(--border);
+}
+.agent-row {
+  color: var(--text);
+}
+button.agent-row:hover {
+  border-color: var(--border);
+}
+/* Red text is readable on black. */
+.log-err {
+  color: #ff5555;
+}
+
+/* ---------- Focus: last, so it wins over the button shadows above ---------- */
+
+:is(a, button, [role="tab"], [tabindex], summary):not(.list-row-link, .modal):focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+@media (max-width: 1023px) {
+  /*
+   * Stacked task page: a long details pane squeezes the chat to nothing and then covers its Send button. Give the
+   * chat the height of the page instead, less a strip that shows there is more below it.
+   */
+  .task-chat {
+    flex: none;
+    height: calc(100% - 40px);
+    min-height: 320px;
+  }
+}
