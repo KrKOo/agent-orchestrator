@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { RunEvent, type Finding, type PushedHead, RunStatus, type StepStatus } from "./events";
 import { type FlowDefinition, HarnessModels } from "./flow";
-import { type TaskCopies, TaskIntegration, TaskMessage, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
+import { type TaskCopies, TaskIntegration, TaskMessage, TaskModels, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
 /** Origin of a stored flow. `user`: written in the UI; `manager`: created by a task's manager (`taskId` set). */
@@ -296,6 +296,10 @@ export type CreateTaskBody = z.infer<typeof CreateTaskBody>;
 export const UpdateTaskBody = z.object({
   title: z.string().trim().min(1).max(TASK_TITLE_MAX).optional().describe("New title"),
   settings: TaskSettings.optional().describe("Complete new settings; they replace the old ones"),
+  /** Applied to the settings as stored then (or to `settings`), so it never undoes a change made meanwhile (`import_repo`). */
+  models: TaskModels.optional().describe(
+    "Change only managerModels and modelPolicy (left out: no limits) and keep all other settings; applies to runs started or retried from now on",
+  ),
   status: z.enum(["active", "done", "archived"]).optional().describe("done and archived stop the manager; active reopens the task"),
 });
 export type UpdateTaskBody = z.infer<typeof UpdateTaskBody>;

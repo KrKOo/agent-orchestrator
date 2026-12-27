@@ -40,6 +40,7 @@ import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
 import { schema, type Db, type Tx } from "./db";
 import { copyRepoName, GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/workspace";
+import { modelPolicyBrief } from "./model-policy";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
@@ -155,7 +156,7 @@ Rules:
 - Call \`list_flows\` before you create any flow. Prefer a fitting user flow, then a built-in one (\`builtin:implement\` for code changes, \`builtin:investigate\` for questions and analysis), then a flow this task already created. Create one only when none fits.
 - A flow you create is generic: name it after the kind of work, never after a ticket, and make the task text, issue, models and limits inputs. Change it with \`update_flow\` instead of creating a variant, and act on the \`warnings\` both tools return.
 - Nearly every code change goes through implement -> review -> fix until approved, as \`builtin:implement\` does. Skip the review only for trivial mechanical changes, and tell the user when you do. When such a run fails because its review rounds ran out, read the open issues with \`get_run\` (\`structured.issues\` of the step \`triage\`), then retry it from the step \`review\` (its changes are kept and the rounds start over) or ask the user; never open its pull request another way.
-- Pick the models of each run through its model inputs, by the difficulty of the work, from the \`models\` \`list_flows\` returns. Prefer a different model for the review than for the implementation.
+- Pick the models of each run through its model inputs, by the difficulty of the work, from the \`models\` \`list_flows\` returns. Prefer a different model for the review than for the implementation. When your brief or a later event has a model policy, that decides which models are fixed and which you may pick: follow it, pass only allowed models, and never work around it.
 - Leave the CPUs and memory of sandboxes unset, both in the runs you start (inputs \`cpus\`, \`memory_mb\`) and in the flows you create (\`sandbox.cpus\`, \`sandbox.memoryMb\`): the runner's defaults then apply. Set them only when the workload is expected to be demanding (large builds, heavy test suites) or after a run was killed for lack of memory; start a new run then, since a retry keeps the values of the old one.
 - Workers do not see this chat: put the complete requirements into the \`task\` input (goal, constraints, decisions the user made, acceptance criteria).
 - Plan first, then start child runs with \`start_run\`. Watch them with \`list_runs\`/\`get_run\`; answer their questions with \`respond_intervention\`/\`respond_permission\`; cancel or retry with \`cancel_run\`/\`retry_run\`.
@@ -389,6 +390,21 @@ On Gitea repositories, flows open pull requests with the step \`gitea_pr\` (same
 ${own}${repos.length > 1 ? " The other repositories are not mounted: read them through read-only runs." : ""}${gitea}${twins}`;
 }
 
+/** Start of every note about a changed model policy (`isPolicyNote`). */
+const POLICY_NOTE = "The user changed the models of this task.";
+const NO_POLICY = "There is no model policy anymore: limits from earlier notes no longer apply, and you may pick any model `list_flows` returns.";
+
+function isPolicyNote(message: TaskMessage): boolean {
+  return message.role === "event" && message.event === "note" && message.text.startsWith(POLICY_NOTE);
+}
+
+/** Tells the manager that the task's model policy is now `text` (`modelPolicyBrief`; empty: there is none anymore). */
+function policyChangedText(text: string): string {
+  return `${POLICY_NOTE} That applies to runs you start or retry from now on; runs already started keep their models. No answer is needed unless it changes your plan.\n${
+    text || NO_POLICY
+  }`;
+}
+
 /**
  * Renders the manager's brief: settings, integration branches/final PRs, the scratch repository, the child run ledger and the
  * chat history up to the consumed seq. Agent sessions never resume, so a restarted manager rehydrates
@@ -396,6 +412,8 @@ ${own}${repos.length > 1 ? " The other repositories are not mounted: read them t
  */
 export function brief(db: Db, task: TaskRecord, messages: TaskMessage[], childRuns: RunRecord[], giteaConfigured: boolean): string {
   const s = task.settings;
+  // Without a policy the history may still show one in an earlier note.
+  const policy = modelPolicyBrief(s) || (messages.some(isPolicyNote) ? NO_POLICY : "");
   const copies = giteaConfigured || s.repos.some((r) => r.upstream !== undefined);
   const integration = Object.entries(task.integration).map(([key, e]) => {
     const pr = e.finalPr ? `; final PR #${e.finalPr.number}: ${e.finalPr.url}` : "";
@@ -427,7 +445,7 @@ ${reposBrief(task, giteaConfigured)}
 Interventions on child runs are answered by: ${s.interventions}
 Merge mode: ${s.merge === "auto" ? "auto (you pick per start_run)" : s.merge}${s.autoMergeFinal ? "; you may merge the final PR (autoMergeFinal)" : "; never merge the final PR yourself"}${copies ? ". Copies of an upstream have their own rules, below" : ""}
 Non-terminal child runs allowed at once: ${s.maxParallelRuns}
-
+${policy ? `\n${policy}\n` : ""}
 Integration branches / final PRs:
 ${integration.length ? integration.join("\n") : "(none yet — created when the first code run starts)"}
 
@@ -669,7 +687,9 @@ export class TaskService {
    * Renames, replaces settings or sets the status; `done`/`archived` also cancel the live manager run, and
    * reopening (`active`) delivers what arrived meanwhile and retries failed copies. New settings must yield a valid
    * manager definition; on an open task they start copies of new upstreams, but retry none. Replacing a first repository
-   * whose copy failed reactivates the task.
+   * whose copy failed reactivates the task. `models` replaces only the models, on the settings stored now. A live
+   * manager is told when that changes the model policy; any other one reads it in its brief, or behind an older note it
+   * has not read yet.
    */
   update(id: string, body: UpdateTaskBody): TaskRow | null {
     const task = this.get(id);
@@ -686,6 +706,11 @@ export class TaskService {
       const firstFailed = (t: Pick<TaskRecord, "copies" | "settings">) => repoCopy(t, t.settings.repos[0]!)?.status === "failed";
       if (task.status === "needs_input" && firstFailed(task) && !firstFailed({ settings, copies })) set.status = "active";
     }
+    if (body.models !== undefined) {
+      const { managerModels: _, modelPolicy: _policy, ...rest } = set.settings ?? task.settings;
+      set.settings = { ...rest, ...body.models };
+      managerDefinition({ ...task, settings: set.settings });
+    }
     if (body.title !== undefined) set.title = body.title;
     if (body.status !== undefined) set.status = body.status;
     let updated = (this.deps.db.update(tasks).set(set).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
@@ -700,6 +725,15 @@ export class TaskService {
     if (body.status === "active") this.deliverInbox(updated, undefined, { byUser: true });
     // The new first repository no longer keeps the manager waiting.
     else if (waitsForCopy(task) && !waitsForCopy(updated)) this.ensureManager(updated);
+    const policy = modelPolicyBrief(updated.settings);
+    if (policy !== modelPolicyBrief(task.settings)) {
+      const live = this.managerHasBrief(updated);
+      // The next manager reads its brief first and then the inbox: an unread note about an older policy would be the
+      // last word. The new one is only stored behind it, since a changed policy alone starts no manager.
+      if (live || this.inbox(id).some(isPolicyNote)) {
+        this.append({ taskId: id, role: "event", event: "note", text: policyChangedText(policy) }, { deliver: live });
+      }
+    }
     return taskRow(updated);
   }
 
@@ -724,6 +758,16 @@ export class TaskService {
     const copy = this.get(taskId)?.copies[key];
     if (!copy) throw new Error(`unreachable: task ${taskId} has no record of its copy of ${upstream}`);
     return copy;
+  }
+
+  /**
+   * Whether an open task has a manager that goes on with the brief it got: not a queued one, whose brief is rendered when
+   * it is assigned, nor one that is being stopped.
+   */
+  private managerHasBrief(task: TaskRecord): boolean {
+    if (!OPEN_TASK_STATUSES.some((status) => status === task.status)) return false;
+    const run = this.liveManagerRun(task);
+    return run !== undefined && run.status !== "queued" && !this.closingStops.has(run.id);
   }
 
   /** Whether the Gitea repository `repo` is a complete copy of any task: nothing pushes over it anymore. */
@@ -853,15 +897,21 @@ export class TaskService {
     return message;
   }
 
-  /** Appends a chat row and publishes it; `user`/`event` rows are inbox items and go to the manager. */
-  append(values: {
-    taskId: string;
-    role: "user" | "manager" | "event";
-    text: string;
-    runId?: string;
-    event?: TaskEventKind;
-    choices?: InterventionChoice[];
-  }): TaskMessage {
+  /**
+   * Appends a chat row and publishes it; `user`/`event` rows are inbox items and go to the manager, with
+   * `deliver: false` only along with the next delivery.
+   */
+  append(
+    values: {
+      taskId: string;
+      role: "user" | "manager" | "event";
+      text: string;
+      runId?: string;
+      event?: TaskEventKind;
+      choices?: InterventionChoice[];
+    },
+    opts: { deliver?: boolean } = {},
+  ): TaskMessage {
     const message = appendTaskMessage(this.deps.db, {
       taskId: values.taskId,
       role: values.role,
@@ -872,7 +922,7 @@ export class TaskService {
       ...(values.choices !== undefined ? { choices: values.choices } : {}),
     });
     this.publishMessage(message);
-    if (values.role !== "manager") {
+    if (values.role !== "manager" && opts.deliver !== false) {
       const task = this.get(values.taskId);
       if (task) this.deliverInbox(task);
     }

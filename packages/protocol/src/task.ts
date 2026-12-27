@@ -17,6 +17,7 @@ import {
   sameRepo,
   wrapUntrustedText,
 } from "./flow";
+import { ModelPolicy } from "./model-policy";
 
 /** `needs_input`: the manager asked the user something (`ask_user`) or stopped; `done`: completed by the manager or user. */
 export const TASK_STATUSES = ["active", "needs_input", "done", "archived"] as const;
@@ -129,6 +130,20 @@ export const NetworkMode = z.enum(["gateway_only", "allowlist", "open"]);
 /** Most repositories one task may have. */
 export const TASK_REPOS_MAX = 10;
 
+/** The models of a task: what a model profile sets (`taskModelsOf`). */
+export const TaskModels = z.object({
+  /**
+   * Models of the manager agent, and the default models of the built-in flows it starts. Checked like a flow's
+   * `harness` models here, so invalid roles are a 400 on the task, not a failure to start its manager.
+   */
+  managerModels: HarnessModels.superRefine((models, ctx) => {
+    for (const message of harnessModelErrors(models, "")) ctx.addIssue({ code: "custom", message });
+  }).describe("Models of the manager agent, and the defaults of the built-in flows it starts"),
+  /** Models the runs the manager starts may use; without it, any. Runs the user starts are never restricted. */
+  modelPolicy: ModelPolicy.optional().describe("Fixed and allowed models of the runs the manager starts; unset: no limits"),
+});
+export type TaskModels = z.infer<typeof TaskModels>;
+
 export const TaskSettings = z.object({
   /** Repositories the task may touch; the first one is the manager's (read-only) workspace. */
   repos: z
@@ -171,13 +186,7 @@ export const TaskSettings = z.object({
     ),
   /** Let the manager merge PRs into the default branch (the final PR). Off: the user merges it. */
   autoMergeFinal: z.boolean().default(false).describe("Let the manager merge the final pull request into the default branch"),
-  /**
-   * Models of the manager agent, and the default models of the built-in flows it starts. Checked like a flow's
-   * `harness` models here, so invalid roles are a 400 on the task, not a failure to start its manager.
-   */
-  managerModels: HarnessModels.superRefine((models, ctx) => {
-    for (const message of harnessModelErrors(models, "")) ctx.addIssue({ code: "custom", message });
-  }).describe("Models of the manager agent, and the defaults of the built-in flows it starts"),
+  ...TaskModels.shape,
   /** Network modes the built-in flows and the flows the manager creates may use. */
   allowNetworkModes: z
     .array(NetworkMode)
@@ -433,7 +442,7 @@ export const MANAGER_TOOL_NAMES = Object.keys(MANAGER_TOOL_ARGS) as ManagerToolN
 
 export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   list_flows:
-    "List what you can start, as { flows, models }. flows: the user's flows (origin user), built-in flows (origin builtin, with a description and the task repositories they work on in repos) and the ones this task created (origin manager). Each input has its type, default, select options and, in sets, the flow fields it replaces with the current value an empty input keeps (no current: the field is unset and its default applies, for sandbox.cpus and sandbox.memoryMb the runner's). models: the model ids online runners offer, for model inputs.",
+    "List what you can start, as { flows, models }. flows: the user's flows (origin user), built-in flows (origin builtin, with a description and the task repositories they work on in repos) and the ones this task created (origin manager). Each input has its type, default, select options and, in sets, the flow fields it replaces with the current value an empty input keeps (no current: the field is unset and its default applies, for sandbox.cpus and sandbox.memoryMb the runner's); fixed there means the task's model policy sets the field to that model, whatever the input says. models: the model ids online runners offer and the task's model policy allows, for model inputs.",
   get_flow: "Get one flow's full definition. A built-in flow (builtin:implement, builtin:investigate) is shown as built for the task's first repository.",
   validate_flow: "Validate a flow definition without saving it; returns the errors.",
   create_flow:
@@ -441,7 +450,7 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   update_flow:
     "Replace the definition of a flow this task created, with the same checks and warnings as create_flow; its version goes up. Runs already started keep their own copy. User flows, built-in flows and other tasks' flows cannot be changed.",
   start_run:
-    "Start a child run of a flow from list_flows. A built-in flow works on the task repository in repo (and host), needed only when the task has several; stored flows refuse repo, their workspace names the repository. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch.",
+    "Start a child run of a flow from list_flows. A built-in flow works on the task repository in repo (and host), needed only when the task has several; stored flows refuse repo, their workspace names the repository. Code-changing runs (a writable worktree of a local clone, or a writable github_repo workspace of a task repository) start from and open PRs into the task integration branch (base: integration) or the default branch (base: default), whatever workspace.baseRef says. On a task's copy of an upstream they always use the integration branch, in every merge mode. Runs on the scratch repository ignore base: they start from workspace.baseRef and push their own branch. Refused when the run would use a model the task's model policy does not allow. Returns the run id and the models the run really uses.",
   list_runs: "List this task's child runs with status, PR links, pushed scratch branches and errors.",
   get_run:
     "Get one child run with its step statuses, outputs, submitted results and pushed scratch branch. output is all text of a step, narration included, cut after 4000 characters; structured holds the fields the step submitted, each cut on its own: read results there. The run_finished event quotes only the start of outputs.",
@@ -450,7 +459,7 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   respond_permission: "Answer a child run's permission request with one of its option ids (null rejects).",
   cancel_run: "Cancel a child run.",
   retry_run:
-    "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId. A retry past the first step keeps the workspace with all changes made so far, and loops count their rounds from 1 again; from the first step the run starts over.",
+    "Retry a failed or cancelled child run, from its first unfinished step or from fromStepId. A retry past the first step keeps the workspace with all changes made so far, and loops count their rounds from 1 again; from the first step the run starts over. The run keeps its models, so it is refused when the task's model policy no longer allows them; the user can still retry it.",
   create_scratch_repo:
     "Create this task's private scratch repository on the internal Gitea, for single-use scripts and outputs child runs share, or return it when it exists.",
   import_repo:
@@ -462,7 +471,7 @@ export const MANAGER_TOOL_DESCRIPTIONS: Record<ManagerToolName, string> = {
   get_pr_status: "Pull request state: mergeable, mergeable_state, head/base branches and check results.",
   merge_pr: "Squash-merge an orchestrator PR (head orch/*) into the task integration branch. Never merges the final PR of a copy of an upstream.",
   resolve_conflicts:
-    "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes. On Gitea it re-reads the PR first and only starts when it is still dirty or behind, or unknown and outdated (use it then when merge_pr was refused).",
+    "Start the built-in resolve-conflicts run on an orchestrator PR: rebases its branch onto the PR base, resolves conflicts, runs checks and force-pushes. On Gitea it re-reads the PR first and only starts when it is still dirty or behind, or unknown and outdated (use it then when merge_pr was refused). Its models follow the task's model policy.",
   open_final_pr:
     "Open (once) the final PR from the task integration branch into the default branch; lists Closes #n for each issue. On a copy of an upstream, title and body are also the text of the pull request the user opens upstream: write them for its maintainers. A repeat call there updates that text, not the PR.",
   ask_user: "Ask the user a question (optionally with choice buttons). Their answer arrives as a user message.",

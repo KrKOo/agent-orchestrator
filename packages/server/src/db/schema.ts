@@ -2,6 +2,7 @@ import type {
   FlowDefinition,
   FlowOrigin,
   InterventionChoice,
+  ModelProfileBody,
   PushedHead,
   RunGitHubInfo,
   RunnerCapabilities,
@@ -157,6 +158,22 @@ export const mcpTokens = sqliteTable(
     expiresAt: integer("expires_at"),
   },
   (t) => [index("mcp_tokens_user_idx").on(t.userId)],
+);
+
+/** Model profiles of a user (`model-profile-ops.ts`); tasks keep a copy, never a reference. */
+export const modelProfiles = sqliteTable(
+  "model_profiles",
+  {
+    id: text("id").primaryKey(),
+    /** Owner; null for profiles created with `auth.mode === "none"`. */
+    userId: text("user_id"),
+    profile: text("profile", { mode: "json" }).$type<ModelProfileBody>().notNull(),
+    /** Exactly one per owner while they have any. */
+    isDefault: integer("is_default", { mode: "boolean" }).notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("model_profiles_user_idx").on(t.userId)],
 );
 
 export const webhookDeliveries = sqliteTable("webhook_deliveries", {

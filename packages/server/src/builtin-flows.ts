@@ -312,7 +312,7 @@ export interface StartableBuiltinFlow {
   id: string;
   /** Shown to the manager by `list_flows`. */
   description: string;
-  /** Built per task repository and never stored in `flows`; `models` are the task's `managerModels`. */
+  /** Built per task repository and never stored in `flows`; `models` are the task's `managerModels`, which its model policy may override. */
   definition: (repo: TaskRepo, models: HarnessModels) => FlowDefinition;
 }
 

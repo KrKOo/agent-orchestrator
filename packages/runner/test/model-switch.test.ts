@@ -47,6 +47,18 @@ describe("HarnessModelState", () => {
     expect(state.plan(offered)).toEqual({ files: true, default: B, restart: true });
   });
 
+  test("strict: an unset review model follows the main one too, a set one does not", () => {
+    for (const [strict, slow, restart] of [[true, undefined, true], [true, A, false], [false, undefined, false]] as const) {
+      const models = (model: string) => ({ model, smolModel: A, ...(slow === undefined ? {} : { modelRoles: { slow } }) });
+      const state = new HarnessModelState(models(A), strict);
+      state.filesWritten(state.current);
+      state.processStarted(A);
+      expect(state.plan(offered)).toEqual({ files: false, restart: false });
+      state.current = models(B);
+      expect(state.plan(offered)).toEqual({ files: true, default: B, restart });
+    }
+  });
+
   test("a plan works towards its own target, whatever `current` became meanwhile", () => {
     const state = started();
     const target = { model: A, smolModel: A, modelRoles: { task: B } };

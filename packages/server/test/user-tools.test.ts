@@ -94,10 +94,12 @@ describe("registry", () => {
     expect(USER_TOOLS.filter((t) => t.destructive).map((t) => t.name).toSorted()).toEqual([
       "cancel_run",
       "delete_flow",
+      "delete_model_profile",
       "delete_runner",
       "respond_intervention",
       "retry_run",
       "update_flow",
+      "update_model_profile",
       "update_task",
     ]);
     expect(USER_TOOLS.filter((t) => t.readOnly && t.destructive)).toEqual([]);
@@ -206,6 +208,49 @@ describe("arguments", () => {
     expect(await fails("set_run_models", { runId: addRun(deps), model: prompt })).toContain("model: contains a cut marker");
     expect(await fails("start_run", { flowId: flow.id, inputs: { task: prompt } })).toContain("inputs: contains a cut marker");
     expect(deps.db.select().from(schema.tasks).all()).toHaveLength(1);
+  });
+});
+
+describe("model profiles", () => {
+  const RULES = { implementation: "p/impl", review: null, light: "p/light", pool: ["p/a", "p/b"] };
+
+  test("the tools act on the caller's profiles, and taskModels fits a new and an existing task", async () => {
+    const { deps, ok, fails } = setup();
+    const first = await ok("create_model_profile", { name: "First", managerModel: "p/m", ...RULES });
+    expect(first).toMatchObject({ isDefault: true, taskModels: { managerModels: { model: "p/m", smolModel: "p/light" } } });
+    const second = await ok("create_model_profile", { name: "Second", managerModel: "p/n", ...RULES, pool: null });
+    expect((await ok("set_default_model_profile", { profileId: second.id })).isDefault).toBe(true);
+    const listed = await ok("list_model_profiles");
+    expect(listed.profiles.map((p: Any) => [p.name, p.isDefault])).toEqual([["First", false], ["Second", true]]);
+
+    const created = await ok("create_task", { title: "t", message: "m", settings: { repos: SETTINGS.repos, ...first.taskModels } });
+    expect(created.settings.modelPolicy).toEqual({ profile: { id: first.id, name: "First" }, ...RULES });
+    const updated = await ok("update_task", { taskId: created.id, models: second.taskModels });
+    expect(updated.settings).toEqual({ ...created.settings, ...second.taskModels });
+
+    expect((await ok("update_model_profile", { profileId: first.id, name: "Renamed", managerModel: "p/m", ...RULES })).name).toBe("Renamed");
+    expect(await ok("delete_model_profile", { profileId: second.id })).toEqual({ ok: true });
+    expect((await ok("list_model_profiles")).profiles).toMatchObject([{ name: "Renamed", isDefault: true }]);
+
+    const other = (name: string, args: unknown) => runUserTool({ deps, user: { id: "2", login: "bob" } }, name, args);
+    expect(await other("list_model_profiles", {})).toEqual({ ok: true, text: JSON.stringify({ profiles: [], more: false }) });
+    for (const name of ["delete_model_profile", "set_default_model_profile"]) {
+      expect(await other(name, { profileId: first.id })).toEqual({ ok: false, error: "Model profile not found" });
+    }
+    expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, pool: [] })).toContain("pool: ");
+    expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, light: `${CUT_MARK}` })).toContain("light: contains a cut marker");
+    expect(await fails("update_task", { taskId: created.id, models: { managerModels: { model: CUT_MARK } } })).toContain("models: contains a cut marker");
+  });
+
+  test("a long profile is cut, and only its owner reads the rest", async () => {
+    const { deps, ok } = setup();
+    const pool = Array.from({ length: 200 }, (_, i) => `provider/model-with-a-long-name-${i}`);
+    const profile = await ok("create_model_profile", { name: "Long", managerModel: "p/m", ...RULES, pool });
+    const marker = markers(profile.pool)[0]!;
+    expect(marker.args.source).toBe(`model-profiles/${profile.id}`);
+    expect(await readRest(ok, marker)).toContain("model-with-a-long-name-199");
+    const other = await runUserTool({ deps, user: null }, "read_text", marker.args);
+    expect(other).toMatchObject({ ok: false, error: expect.stringContaining("There is no such value") });
   });
 });
 

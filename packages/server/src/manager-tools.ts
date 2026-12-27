@@ -2,6 +2,7 @@
 // write path. Everything is checked against the calling manager run's task — child runs of the task
 // only, the task's repos and its Gitea scratch repository only — before the underlying run operation or API call runs.
 import {
+  allowedModels,
   copyKey,
   fetchedBranchRef,
   flowBindings,
@@ -22,6 +23,7 @@ import {
   validateFlow,
   wrapUntrustedData,
   type FlowDefinition,
+  type HarnessModels,
   type InputDef,
   type ManagerToolCall,
   type ManagerToolCallOf,
@@ -33,6 +35,7 @@ import {
 } from "@orch/protocol";
 import { and, asc, eq } from "drizzle-orm";
 import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ulid } from "ulid";
 import { schema } from "./db";
 import type { AppDeps } from "./deps";
@@ -49,6 +52,7 @@ import {
   STARTABLE_BUILTIN_FLOWS,
   type StartableBuiltinFlow,
 } from "./builtin-flows";
+import { conflictModels, fixedModel, fixModels, modelViolations, pinModels } from "./model-policy";
 import { isTerminal } from "./runs";
 import { isOnline } from "./scheduler";
 import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
@@ -238,7 +242,8 @@ function startableBuiltin(flowId: string): StartableBuiltinFlow {
 interface ChildFlow {
   id: string;
   version: number;
-  definition: FlowDefinition;
+  /** Built from the task's `managerModels`, which may change while the start is queued; only built-in flows use them. */
+  definition: (managerModels: HarnessModels) => FlowDefinition;
   checkNetwork: boolean;
 }
 
@@ -252,14 +257,14 @@ function flowToStart(deps: ManagerToolDeps, task: TaskRecord, args: ManagerToolC
       throw new ManagerToolError(`pass repo to say which task repository ${flowId} works on: ${repos.map((r) => `${r.github} (${taskRepoRef(r).host})`).join(", ")}`);
     }
     const entry = repo === undefined ? repos[0]! : namedRepo(task, { repo, host });
-    return { id: flowId, version: BUILTIN_FLOW_VERSION, definition: builtin.definition(entry, task.settings.managerModels), checkNetwork: true };
+    return { id: flowId, version: BUILTIN_FLOW_VERSION, definition: (models) => builtin.definition(entry, models), checkNetwork: true };
   }
   const flow = deps.tasks.db.select().from(flows).where(eq(flows.id, flowId)).get();
   if (!flow || (flow.taskId !== null && flow.taskId !== task.id)) throw new ManagerToolError(`flow ${flowId} not found`);
   if (repo !== undefined || host !== undefined) {
     throw new ManagerToolError("repo and host are only for built-in flows; a stored flow works on the repository of its own workspace");
   }
-  return { id: flow.id, version: flow.version, definition: flow.definition, checkNetwork: flow.taskId === task.id };
+  return { id: flow.id, version: flow.version, definition: () => flow.definition, checkNetwork: flow.taskId === task.id };
 }
 
 /**
@@ -273,11 +278,14 @@ function retryChecksNetwork(deps: ManagerToolDeps, flowId: string): boolean {
   return !flow || flow.taskId !== null;
 }
 
-/** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps (none when the field is unset). */
-function inputSummary(def: FlowDefinition, input: InputDef): Record<string, unknown> {
+/** One flow input as `list_flows` shows it. `sets`: the flow fields it replaces, with the value an empty input keeps (none when the field is unset), or the model the task's policy fixes the field to. */
+function inputSummary(task: TaskRecord, def: FlowDefinition, input: InputDef): Record<string, unknown> {
   const sets = flowBindings(def)
     .filter((b) => b.key === input.key)
-    .map((b) => ({ field: b.path, ...(b.value === undefined ? {} : { current: b.value }) }));
+    .map((b) => {
+      const fixed = fixedModel(task.settings.modelPolicy, b.path);
+      return { field: b.path, ...(fixed !== null ? { fixed } : b.value === undefined ? {} : { current: b.value }) };
+    });
   return {
     key: input.key,
     label: input.label,
@@ -300,20 +308,21 @@ function builtinSummary(task: TaskRecord, builtin: StartableBuiltinFlow): Record
     version: BUILTIN_FLOW_VERSION,
     origin: "builtin",
     description: builtin.description,
-    inputs: def.inputs.map((i) => inputSummary(def, i)),
+    inputs: def.inputs.map((i) => inputSummary(task, def, i)),
     repos: repos.map((r, i) => ({ repo: r.github, host: taskRepoRef(r).host, workspace: defs[i]!.workspace })),
     steps: def.steps.map((s, i) => `${s.id} (${[...new Set(defs.map((d) => d.steps[i]!.kind))].join(" or ")})`),
   };
 }
 
-/** Model ids of the online runners the task's runs may go to (owner runs only go to their owner's runners). */
+/** Model ids of the online runners the task's runs may go to (owner runs only go to their owner's runners), without those its model policy refuses. */
 function availableModels(deps: ManagerToolDeps, task: TaskRecord): string[] {
   const now = Date.now();
   const ids = deps.scheduler
     .runnerStates()
     .filter((r) => r.ownerUserId === task.createdBy && isOnline(r, now))
     .flatMap((r) => (r.capabilities?.models ?? []).map((m) => m.id));
-  return [...new Set(ids)].sort();
+  const allowed = task.settings.modelPolicy ? allowedModels(task.settings.modelPolicy) : null;
+  return [...new Set(ids)].filter((id) => allowed === null || allowed.includes(id)).sort();
 }
 
 /**
@@ -376,6 +385,40 @@ function runDefinition(def: FlowDefinition, inputs: Record<string, string>): Flo
   return materialized.flow;
 }
 
+/**
+ * `definition` (a run of `source`, materialized) under the task's model policy: fixed models are written into it, whatever
+ * the inputs and the flow say, and any other model must be allowed. A model is never replaced silently: the error
+ * names it, and the input that sets it.
+ */
+function withModelPolicy(task: TaskRecord, source: FlowDefinition, definition: FlowDefinition): FlowDefinition {
+  const policy = task.settings.modelPolicy;
+  if (!policy) return definition;
+  const harness = fixModels(policy, definition.harness);
+  const violations = modelViolations(policy, harness);
+  if (violations.length > 0) {
+    const bindings = flowBindings(source);
+    throw new ManagerToolError(
+      violations
+        .map((v) => {
+          const input = bindings.find((b) => b.path === v.path)?.key;
+          return `${v.message}; ${input === undefined ? "no input of this flow sets it, so use another flow" : `pass an allowed model in the input "${input}"`}`;
+        })
+        .join(". "),
+    );
+  }
+  return { ...definition, harness: pinModels(harness) };
+}
+
+/** The models a retry of a run would use, its stored ones, must fit the task's model policy; they are never rewritten. */
+function checkRetryModels(task: TaskRecord, definition: FlowDefinition): void {
+  const policy = task.settings.modelPolicy;
+  const violations = policy ? modelViolations(policy, definition.harness) : [];
+  if (violations.length === 0) return;
+  throw new ManagerToolError(
+    `this run keeps its models, and the task's model policy does not allow them: ${violations.map((v) => v.message).join("; ")}. Start a new run instead, or ask the user, who can retry this run from its page`,
+  );
+}
+
 /** Issue and pull request inputs must point into the task's repos (checked before any lookup on the host). */
 function checkIssueInputs(deps: ManagerToolDeps, task: TaskRecord, def: FlowDefinition, inputs: Record<string, string>): void {
   for (const input of def.inputs) {
@@ -421,6 +464,8 @@ function codeRunBase(task: TaskRecord, entry: TaskRepo, base: "integration" | "d
   return effective;
 }
 
+/** The models a task's policy decides changed while a start awaited the host: the run would not use the ones it was checked for. */
+const MODELS_CHANGED = "the task's models changed while the run was starting; start it again";
 /** The task's merge mode changed while a start awaited the host: what was prepared no longer fits it. */
 const MERGE_MODE_CHANGED = "the task's merge mode changed while the run was starting; start it again";
 
@@ -463,7 +508,8 @@ async function childOverrides(
  * workspaces of a task repo) get branch overrides: `merge === "auto"` defaults to the integration branch (picking
  * `base: "default"` for a single-change task is the manager's call). Starts of one task are serialized, so the
  * `maxParallelRuns` check and the insert cannot interleave with another start. The checks apply to the flow with
- * the inputs' bindings applied (`runDefinition`), which is also what the run stores.
+ * the inputs' bindings and the task's model policy applied (`runDefinition`, `withModelPolicy`), which is also what the
+ * run stores.
  */
 async function startChildRun(
   deps: ManagerToolDeps,
@@ -471,30 +517,31 @@ async function startChildRun(
   flow: ChildFlow,
   inputs: Record<string, string>,
   opts: { name?: string; interventions: "manager" | "user" | undefined; base: "integration" | "default" | undefined },
-): Promise<string> {
+): Promise<{ runId: string; models: HarnessModels }> {
   const { task } = scope;
-  const definition = runDefinition(flow.definition, inputs);
   /**
    * The checks against the task as it is now. A queued start waits behind others and on the host, and the user
    * may archive or finish the task or change its repos meanwhile: a worker started now would outlive the task, or
    * mount a repo that is no longer the task's (a read-only local clone needs no token, so nothing else stops it).
    * Manager-created and built-in flows may bind their network mode to an input, so the task's allowed modes are checked
-   * per run too.
+   * per run too. The models follow the live task as well, so the definition is built here.
    */
-  const checkScope = (live: TaskRecord) => {
+  const prepare = (live: TaskRecord) => {
+    const source = flow.definition(live.settings.managerModels);
+    const definition = runDefinition(source, inputs);
     const repo = checkWorkspace(live, definition);
     assertRepoReady(live, repo);
     if (flow.checkNetwork) checkNetworkMode(live, definition);
     checkIssueInputs(deps, live, definition, inputs);
-    return repo;
+    return { repo, definition: withModelPolicy(live, source, definition) };
   };
-  checkScope(task);
+  prepare(task);
   const liveScope = () => {
     const live = authorizeScope(deps, scope.run.id).task;
-    return { live, repo: checkScope(live) };
+    return { live, ...prepare(live) };
   };
   return deps.tasks.serializeChildStart(task.id, async () => {
-    const { live, repo } = liveScope();
+    const { live, repo, definition } = liveScope();
     assertChildCapacity(deps, live);
     // The base the overrides are built for; the final check below compares it against the task as it is then.
     const codeRepo = isWritableWorktree(definition.workspace) ? repo : null;
@@ -523,6 +570,9 @@ async function startChildRun(
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
             if (codeRepo && codeRunBase(now.live, codeRepo, opts.base) !== base) throw new ManagerToolError(MERGE_MODE_CHANGED);
+            // Without a policy then and now, the run keeps the models it was built with.
+            const policed = live.settings.modelPolicy !== undefined || now.live.settings.modelPolicy !== undefined;
+            if (policed && !isDeepStrictEqual(now.definition.harness, definition.harness)) throw new ManagerToolError(MODELS_CHANGED);
           },
         },
       },
@@ -530,7 +580,8 @@ async function startChildRun(
     if (!started.ok) throw new ManagerToolError(opErrorMessage(started));
     console.log(`[manager] task ${task.id}: started child run ${started.runId} of flow ${flow.id}`);
     deps.tasks.publishRun(task.id, started.runId);
-    return started.runId;
+    const { id: _, ...models } = definition.harness;
+    return { runId: started.runId, models: { ...models, smolModel: models.smolModel ?? models.model } };
   });
 }
 
@@ -726,7 +777,6 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
       `PR ${entry.github}#${number} has no known conflict: its mergeable_state is now "${pr.mergeableState}" (an earlier "dirty" was an unfinished check). ${NO_CONFLICT_ADVICE[pr.mergeableState] ?? NO_CONFLICT_ADVICE.unknown}`,
     );
   }
-  const definition = resolveConflictsDefinition(entry, task.settings.managerModels);
   const head = overrideBranch(pr.head.ref, "PR head branch");
   const base = overrideBranch(pr.base.ref, "PR base branch");
   // The run branch starts from the PR head, the base is fetched to rebase onto, and the push goes back to the
@@ -742,6 +792,8 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
     // Re-authorized inside the queue (see `startChildRun`), and again right before the run exists.
     const live = authorizeScope(deps, scope.run.id).task;
     assertChildCapacity(deps, live);
+    const models = conflictModels(live.settings);
+    const definition = resolveConflictsDefinition(entry, models);
     const started = await startRun(
       deps,
       { id: RESOLVE_CONFLICTS_FLOW_ID, version: BUILTIN_FLOW_VERSION, definition },
@@ -761,6 +813,9 @@ async function resolveConflicts(deps: ManagerToolDeps, scope: ManagerScope, entr
               throw new ManagerToolError("the task's repositories changed while the run was starting; start it again");
             }
             assertRepoReady(now, repo);
+            // As in `startChildRun`.
+            const policed = live.settings.modelPolicy !== undefined || now.settings.modelPolicy !== undefined;
+            if (policed && !isDeepStrictEqual(conflictModels(now.settings), models)) throw new ManagerToolError(MODELS_CHANGED);
           },
         },
       },
@@ -886,7 +941,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         name: f.name,
         version: f.version,
         origin: f.origin,
-        inputs: f.definition.inputs.map((i) => inputSummary(f.definition, i)),
+        inputs: f.definition.inputs.map((i) => inputSummary(task, f.definition, i)),
         workspace: f.definition.workspace,
         steps: f.definition.steps.map((s) => `${s.id} (${s.kind})`),
       });
@@ -901,7 +956,8 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
     }
     case "get_flow": {
       if (isBuiltinFlowId(call.args.flowId)) {
-        return startableBuiltin(call.args.flowId).definition(task.settings.repos[0]!, task.settings.managerModels);
+        const { repos, managerModels, modelPolicy } = task.settings;
+        return startableBuiltin(call.args.flowId).definition(repos[0]!, modelPolicy ? fixModels(modelPolicy, managerModels) : managerModels);
       }
       // Same scope as `list_flows`: a flow on some other path is not the task's business, even by id.
       const f = db.select().from(flows).where(eq(flows.id, call.args.flowId)).get();
@@ -937,12 +993,11 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
     }
     // ---- Child runs ------------------------------------------------------------------------------
     case "start_run": {
-      const runId = await startChildRun(deps, scope, flowToStart(deps, task, call.args), call.args.inputs ?? {}, {
+      return startChildRun(deps, scope, flowToStart(deps, task, call.args), call.args.inputs ?? {}, {
         ...(call.args.name !== undefined ? { name: call.args.name } : {}),
         interventions: call.args.interventions,
         base: call.args.base,
       });
-      return { runId };
     }
     case "list_runs": {
       return deps.tasks
@@ -983,12 +1038,14 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
       return { ok: true };
     }
     case "retry_run": {
-      const child = childRun(deps, scope, call.args.runId);
+      childRun(deps, scope, call.args.runId);
       // A retry makes a terminal child non-terminal again: same serialized `maxParallelRuns` check as a start.
       return deps.tasks.serializeChildStart(task.id, async () => {
         // Re-authorized inside the queue (see `startChildRun`): a finished or archived task takes no more runs.
         const live = authorizeScope(deps, scope.run.id).task;
         assertChildCapacity(deps, live);
+        // Read here: the user may have switched the run's models while the retry was queued.
+        const child = childRun(deps, scope, call.args.runId);
         // The retry reuses the stored definition and overrides: its workspace must still be a repo of the
         // task (or its scratch repository), and the clone it mounts (`workspaceRoot`) still that repo's. A read-only
         // child on a local clone asks for no token, so nothing else would stop it from mounting a repo the user removed.
@@ -999,6 +1056,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
         }
         // The user may have restricted the network modes since the run started.
         if (retryChecksNetwork(deps, child.flowId)) checkNetworkMode(live, child.definition);
+        checkRetryModels(live, child.definition);
         const out = retryRun(deps, child.id, call.args.fromStepId);
         if (!out.ok) throw new ManagerToolError(opErrorMessage(out));
         return { ok: true };

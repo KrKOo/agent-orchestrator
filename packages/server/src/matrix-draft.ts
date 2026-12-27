@@ -124,6 +124,7 @@ const REVIEW_HINT: RichText = [
 const SETTING_FIELDS: Record<string, Field> = {
   repos: "repo",
   managerModels: "model",
+  modelPolicy: "model",
   merge: "merge",
   interventions: "answers",
   autoMergeFinal: "automerge",
@@ -418,6 +419,8 @@ export class MatrixDrafts {
     }
     const problems = this.problems(draft);
     if (problems.length > 0) return { error: this.refusal(roomId, draft, problems, record) };
+    // With another manager model the task no longer follows the profile: its limits stay, its name would be wrong.
+    const { modelPolicy } = defaults;
     const parsed = CreateTaskBody.safeParse({
       title: draft.title,
       message: isVisible(draft.description) ? draft.description : draft.title,
@@ -425,6 +428,7 @@ export class MatrixDrafts {
         ...defaults,
         repos: draft.repos,
         managerModels: { ...defaults.managerModels, model: draft.model },
+        ...(modelPolicy ? { modelPolicy: draft.model === defaults.managerModels.model ? modelPolicy : { ...modelPolicy, profile: undefined } } : {}),
         merge: draft.merge,
         interventions: draft.interventions,
         autoMergeFinal: draft.autoMergeFinal,

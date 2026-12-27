@@ -23,6 +23,7 @@ import {
 import { ulid } from "ulid";
 import type { RunnerConfig } from "../src/config";
 import type { Gateway } from "../src/gateway";
+import { ompAdapter } from "../src/harness/omp";
 import { snapshotStore, snapshotTree } from "../src/git";
 import { JobManager, JobModels, PendingRequests, plainText, runJob, type JobDeps } from "../src/job";
 import { Library } from "../src/library";
@@ -418,6 +419,15 @@ describe("runJob", () => {
         "",
       ].join("\n"),
     );
+    const strict = ompAdapter.files({ ...run, strictModels: true }, run.definition.harness, { url: "http://gw", providers: [], models: [] });
+    expect(Bun.YAML.parse(strict.find((f) => f.path === "omp-config.yml")!.content)).toEqual({
+      ...(Bun.YAML.parse(config.content) as object),
+      retry: { fallbackChains: { smol: [], slow: [], advisor: [], tiny: [], memory: [], widget: [] } },
+    });
+    const unset = ompAdapter.files({ ...run, strictModels: true }, { model: "litellm/main" }, { url: "http://gw", providers: [], models: [] });
+    expect(Bun.YAML.parse(unset.find((f) => f.path === "omp-config.yml")!.content)).toMatchObject({
+      modelRoles: { default: "litellm/main", smol: "litellm/main", slow: "litellm/main" },
+    });
     // Roles render in declaration order with `default`/`smol` appended after custom roles (Map insertion order).
     const models = sandboxes.specs[0]!.files.find((f) => f.path === "models.yml")!;
     expect(models.content).toBe(
@@ -2950,7 +2960,7 @@ describe("runJob: mid-run model switches", () => {
   const configOf = (files: SandboxFile[]) => files.find((f) => f.path === "omp-config.yml")!.content;
 
   /** Runs agent step → gate → agent step; `atGate` runs while the gate waits, then the gate continues. */
-  async function runWithGate(sandboxes: FakeSandboxProvider, atGate: (models: JobModels) => Promise<void>) {
+  async function runWithGate(sandboxes: FakeSandboxProvider, atGate: (models: JobModels) => Promise<void>, strictModels?: boolean) {
     const { deps, events, sent } = harnessDeps(sandboxes);
     const run = assigned({
       harness: { id: "omp", model: SONNET, smolModel: SONNET },
@@ -2960,7 +2970,8 @@ describe("runJob: mid-run model switches", () => {
         { kind: "prompt", id: "after", name: "After", prompt: "show-model show-history" },
       ],
     });
-    const models = new JobModels(run.definition.harness);
+    if (strictModels) run.strictModels = true;
+    const models = new JobModels(run.definition.harness, run.strictModels);
     const pending = new PendingRequests();
     deps.emit = (draft) => {
       events.push(draft);
@@ -2994,6 +3005,17 @@ describe("runJob: mid-run model switches", () => {
     expect(sandboxes.writes).toHaveLength(1);
     expect(configOf(sandboxes.writes[0]!)).toContain(`default: "${OPUS}"`);
     expect(sandboxes.argvs.some((a) => a[0] === "sh" && a[2]!.includes("models.yml"))).toBe(true);
+  });
+
+  test("strict models: a main model switch moves the unset review role along, which needs a restart; the stored models stay as sent", async () => {
+    const next = { model: OPUS, smolModel: SONNET };
+    const sandboxes = new FakeSandboxProvider();
+    const { events, after } = await runWithGate(sandboxes, async (models) => void (await models.set(next)), true);
+    expect(configOf(sandboxes.specs[0]!.files)).toContain(`slow: "${SONNET}"`);
+    expect(configOf(sandboxes.writes[0]!)).toContain(`slow: "${OPUS}"`);
+    expect(ofType(events, "run.models").map((e) => e.payload)).toEqual([{ models: next, applied: "restart" }]);
+    expect(after).toContain(`model: ${OPUS}`);
+    expect(acpStarts(sandboxes)).toBe(2);
   });
 
   test("a switch landing while another writes its files is applied after it, not lost", async () => {
@@ -3126,6 +3148,40 @@ describe("runJob: mid-run model switches", () => {
     expect(ofType(events, "step.finished")[0]!.payload.output).toContain(`model: ${OPUS}`);
     await manager.shutdown();
     await expect(manager.setModels(run.runId, { model: OPUS })).rejects.toThrow("not running on this runner");
+  });
+
+  test.each([
+    ["restarts for the unset review role of a strict run", true, "restart"],
+    ["switches any other run live", undefined, "live"],
+  ] as const)("JobManager.setModels %s", async (_name, strictModels, applied) => {
+    const { deps, sent } = harnessDeps(new FakeSandboxProvider());
+    const gate = Promise.withResolvers<string>();
+    const finished = Promise.withResolvers<void>();
+    deps.emit = (draft) => {
+      if (draft.type === "intervention.request") gate.resolve(draft.payload.requestId);
+    };
+    const send = deps.send;
+    deps.send = (msg) => {
+      send(msg);
+      if (msg.t === "job.finished" || msg.t === "job.rejected") finished.resolve();
+    };
+    const manager = new JobManager(deps);
+    const run = assigned({
+      harness: { id: "omp", model: SONNET, smolModel: SONNET },
+      steps: [
+        { kind: "prompt", id: "first", name: "First", prompt: "hello" },
+        { kind: "intervention", id: "gate", name: "Gate" },
+      ],
+    });
+    if (strictModels) run.strictModels = strictModels;
+    manager.assign(run);
+    const requestId = await gate.promise;
+    // Only the main model changes, which a session can switch live.
+    expect(await manager.setModels(run.runId, { model: OPUS, smolModel: SONNET })).toEqual({ applied });
+    manager.respondIntervention(run.runId, requestId, { action: "continue" });
+    await finished.promise;
+    expect(sent.at(-1)).toEqual({ t: "job.finished", runId: run.runId, status: "succeeded" });
+    await manager.shutdown();
   });
 });
 

@@ -1,15 +1,16 @@
 // Tasks: a chat with a manager agent that plans work and drives child runs. List + "New task" form.
 import type { GiteaInfo, RepoHost, TaskRepo, TaskSettings } from "@orch/protocol";
-import { TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "@orch/protocol";
+import { TASK_MESSAGE_MAX, TASK_TITLE_MAX, taskModelsOf } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessagesSquare, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ApiRequestError, api, errorMessage } from "../api";
 import { PathPicker } from "../components/PathPicker";
-import { HarnessModelPickers } from "../components/ModelPickers";
+import { ModelProfileEditor, profilesQuery, UnavailableModels } from "../components/ModelProfileEditor";
 import { useToast } from "../components/Toast";
 import { taskRepoLabel, withCopy, withRepoHost } from "../gitHost";
+import { EMPTY_PROFILE, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
 import { reduceGitHubUrl } from "../upstream";
 
@@ -105,14 +106,16 @@ function RepoRow({
 
 const EMPTY_REPO: TaskRepo = { host: "github", github: "" };
 
+/** What the form edits; the models come from the selected profile. */
+type FormSettings = Omit<TaskSettings, "managerModels" | "modelPolicy">;
+
 /** Defaults the server fills anyway; the form sends explicit values so the payload is stable. */
-function defaultSettings(): TaskSettings {
+function defaultSettings(): FormSettings {
   return {
     repos: [EMPTY_REPO],
     interventions: "manager",
     merge: "auto",
     autoMergeFinal: false,
-    managerModels: { model: "" },
     allowNetworkModes: ["gateway_only", "allowlist"],
     maxParallelRuns: 3,
   };
@@ -122,14 +125,19 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
-  const catalog = useQuery({ queryKey: ["catalog"], queryFn: api.catalog });
+  const profiles = useQuery(profilesQuery);
   const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea });
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
-  const [settings, setSettings] = useState<TaskSettings>(defaultSettings);
+  const [settings, setSettings] = useState<FormSettings>(defaultSettings);
+  /** Null: the default profile. */
+  const [profileId, setProfileId] = useState<string | null>(null);
+  const [creatingProfile, setCreatingProfile] = useState(false);
+  const profile = selectedProfile(profiles.data ?? [], profileId);
   const [errors, setErrors] = useState<string[]>([]);
   const create = useMutation({
-    mutationFn: () => api.createTask({ title: title.trim(), message, settings }),
+    mutationFn: (models: ReturnType<typeof taskModelsOf>) =>
+      api.createTask({ title: title.trim(), message, settings: { ...settings, ...models } }),
     onSuccess: (task) => {
       qc.invalidateQueries({ queryKey: ["tasks"] });
       toast("Task created", { kind: "success" });
@@ -145,8 +153,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
     },
   });
   const noRepos = settings.repos.some((r) => r.github.trim() === "");
-  // The server validates with zod (`TaskSettings`), but an empty manager model is a common miss: gate on it.
-  const canCreate = title.trim() !== "" && message.trim() !== "" && !noRepos && settings.managerModels.model.trim() !== "";
+  const canCreate = title.trim() !== "" && message.trim() !== "" && !noRepos;
 
   return (
     <div className="task-new">
@@ -168,7 +175,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (canCreate && !create.isPending) create.mutate();
+          if (canCreate && profile && !create.isPending) create.mutate(taskModelsOf(profile));
         }}
       >
         <label className="field">
@@ -255,12 +262,38 @@ function NewTask({ onClose }: { onClose: () => void }) {
           <span>Let the manager merge the final PR into the default branch</span>
         </label>
         <div className="field">
-          <span>Manager models</span>
-          <HarnessModelPickers
-            value={settings.managerModels}
-            models={catalog.data?.models ?? []}
-            onChange={(managerModels) => setSettings({ ...settings, managerModels })}
-          />
+          <span id="task-profile-label">Model profile</span>
+          {profiles.isPending ? (
+            <p className="small muted">Loading profiles…</p>
+          ) : !profiles.data ? (
+            <p className="error">{errorMessage(profiles.error)}</p>
+          ) : profile ? (
+            <>
+              <select aria-labelledby="task-profile-label" value={profile.id} onChange={(e) => setProfileId(e.target.value)}>
+                {profiles.data.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                    {p.isDefault ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+              <p className="small muted profile-summary">
+                {profileSummary(profile)} · {/* A new tab: leaving the page would lose the form. */}
+                <Link to="/settings" target="_blank">
+                  Manage profiles
+                </Link>
+              </p>
+              <UnavailableModels models={namedModels(taskModelsOf(profile).managerModels, profile)} />
+            </>
+          ) : (
+            <>
+              <p className="small muted">A profile sets which models the manager and its runs use. You need one to create a task; later tasks reuse it.</p>
+              <button type="button" className="btn small" onClick={() => setCreatingProfile(true)}>
+                <Plus size={13} aria-hidden />
+                Create your first model profile
+              </button>
+            </>
+          )}
         </div>
         <label className="field">
           <span>Max parallel runs</span>
@@ -278,11 +311,15 @@ function NewTask({ onClose }: { onClose: () => void }) {
           </p>
         )}
         <div className="row gap">
-          <button type="submit" className="btn primary" disabled={!canCreate || create.isPending}>
+          <button type="submit" className="btn primary" disabled={!canCreate || !profile || create.isPending}>
             {create.isPending ? "Creating…" : "Create task"}
           </button>
         </div>
       </form>
+      {/* Outside the form: its submit would bubble into this one and create the task. */}
+      {creatingProfile && (
+        <ModelProfileEditor initial={EMPTY_PROFILE} onClose={() => setCreatingProfile(false)} onSaved={(p) => setProfileId(p.id)} />
+      )}
     </div>
   );
 }

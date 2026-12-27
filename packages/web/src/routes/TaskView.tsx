@@ -19,6 +19,7 @@ import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { LongText } from "../components/LongText";
 import { TakeToGitHub } from "../components/TakeToGitHub";
+import { TaskModelFacts } from "../components/TaskModelFacts";
 import { useToast } from "../components/Toast";
 import { githubRepoUrl, pullUrl, repoUrl } from "../gitHost";
 import { modelsSummary, modelsTitle, runModels } from "../runModels";
@@ -455,9 +456,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
               <dd>{task.settings.autoMergeFinal ? "yes" : "no"}</dd>
               <dt>Max parallel runs</dt>
               <dd>{task.settings.maxParallelRuns}</dd>
-              <dt>Manager model</dt>
-              <dd className="mono">{task.settings.managerModels.model}</dd>
             </dl>
+            <TaskModelFacts task={task} onChanged={() => void detail.refetch()} />
           </section>
           <section>
             <h4>Repositories</h4>
