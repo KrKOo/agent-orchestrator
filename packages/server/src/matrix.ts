@@ -11,6 +11,7 @@ import {
   RUN_NAME_MAX,
   RunStatus,
   TASK_TITLE_MAX,
+  taskModelsOf,
   type TaskEventKind,
   type TaskMessage,
   type TaskStatus,
@@ -685,23 +686,31 @@ export class MatrixService {
     const draft = this.drafts.taskBody(roomId, arg, record);
     if ("error" in draft) return this.reply(roomId, draft.error);
     try {
-      this.storeTask(roomId, eventId, draft.body, createdWith(draft.body.settings), (tx) => this.drafts.remove(tx, roomId));
+      this.storeTask(roomId, eventId, draft.body, createdWith(draft.body.settings, draft.model), (tx) => this.drafts.remove(tx, roomId));
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       this.reply(roomId, this.drafts.refused(roomId, err.message, record));
     }
   }
 
-  /** The shortcut without a draft: `text`'s first line is the title, the whole text the first message. */
+  /**
+   * The shortcut without a draft: `text`'s first line is the title, the whole text the first message. It takes the
+   * default model profile, or it would be a way to create tasks without limits.
+   */
   private createTask(roomId: string, eventId: string, text: string): void {
     const settings = this.cfg?.taskSettings;
     if (!settings) return this.reply(roomId, line(NO_TASK_SETTINGS));
-    const body = CreateTaskBody.safeParse({ title: firstLine(text).slice(0, TASK_TITLE_MAX), message: text, settings });
+    const profile = this.drafts.defaultProfile();
+    const body = CreateTaskBody.safeParse({
+      title: firstLine(text).slice(0, TASK_TITLE_MAX),
+      message: text,
+      settings: profile ? { ...settings, ...taskModelsOf(profile) } : settings,
+    });
     if (!body.success) {
       return this.reply(roomId, `Task rejected: ${body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
     }
     try {
-      this.storeTask(roomId, eventId, body.data, [...createdWith(settings), ["To choose these for a task first, send ", code("!new [title]"), "."]]);
+      this.storeTask(roomId, eventId, body.data, [...createdWith(body.data.settings, profile && this.drafts.describeProfile(profile)), ["To choose these for a task first, send ", code("!new [title]"), "."]]);
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       this.reply(roomId, `Task rejected: ${err.message}`);

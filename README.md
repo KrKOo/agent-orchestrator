@@ -484,7 +484,8 @@ there, and the oldest ones are not handled.
 task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
 Status changes (needs you, done, active again) arrive as notices, except those made from the room itself. Plain text in
 an unbound room creates a new task with the defaults when `taskSettings` is set (first line = title, whole text = first
-message), binds the room to it and names the repositories and model used; without `taskSettings` the bot answers with a
+message), binds the room to it and names the repositories and model used (with model profiles, the task takes the default
+profile, see below); without `taskSettings` the bot answers with a
 hint. While a draft of a new task is open in a room, bound or not, plain text there answers the draft's questions instead.
 
 **New tasks.** `!new` opens a draft, prefilled from `taskSettings`, and the bot asks for one field at a time. Reply with
@@ -519,11 +520,28 @@ Bot: Created task "Fix the login" …
   | `title` | One line, always taken literally. Further lines become the description, which is then not asked for |
   | `description` | Text, also with many lines, always taken literally: the first message to the manager. Without one the title is the first message |
   | `repo` | One to ten, separated by spaces or commas: numbers from the shown list, `owner/name` (GitHub), and with a configured Gitea `gitea:<org>/name` or `copy:owner/name` (a private copy of a public GitHub repository). The list has the repositories of `taskSettings` and of existing tasks. A known one keeps its `localPath` from `taskSettings` or from a task with the owner the new task gets; the local clone of another user's task is never used, the runner clones the repository instead. Another task's copy is offered as a new copy of the same upstream |
-  | `model` | The manager's main model: a number from the shown list, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
+  | `model` | With model profiles: a profile, by its number in the shown list, its name or a unique part of it (see below). Without: the manager's main model, a number from the shown list, an id or a unique part of one, from the models online runners offer. Without such a runner an exact id is taken unchecked. Other model roles stay as in `taskSettings` |
   | `merge` | `auto`, `integration`, `direct`, or its number |
   | `answers` | Who answers the runs' questions and permission requests: `manager` or `me`, or its number |
   | `automerge` | `on`, `off`, or its number: whether the manager may merge into the default branch |
   | `parallel` | 1 to 20 runs at the same time; the number is the value |
+
+**Model profiles in Matrix.** When the owner of the new task has [model profiles](#tasks-manager-agent), the
+`model` question offers those instead of single models, each with its manager model and its fixed models or "manager
+picks". Your default profile is preselected, so `!skip` keeps it; a single model id is not accepted. When you created your
+first profile while a list of models was open, the bot takes only a full profile name and shows the profiles. Profiles are made
+and changed on the web Settings page. An exact name wins over a partial one ("fast" picks "Fast", not "Fast and cheap"),
+and one typed with its capitals over one that differs only in them; profiles with the same name can only be picked by
+number. `!create` takes the profile as it is stored at that moment and
+sets the task's `managerModels` and `modelPolicy` from it, replacing both values of `taskSettings`; the plain-text
+shortcut does the same with the default profile. A profile deleted in the meantime creates nothing: the bot keeps the
+draft and asks again. A draft without a profile (opened while there was none) keeps its single model until you answer the
+`model` question again. Without any profile, models work as described in the table.
+
+The owner of a task from Matrix is the password user with password login, and nobody with auth mode `none` or GitHub
+login, so the profiles offered are that user's, or the ownerless ones. **Before switching from auth mode `none` to GitHub
+login, delete your profiles:** ownerless profiles made earlier would still apply to Matrix tasks, but could not be seen or
+deleted on the web anymore.
 
 - After the last question comes a review of all fields. Reply with a field's number or name to change it; the bot asks that
   one question and returns to the review (`!skip` and `!back` return without a change).
@@ -656,7 +674,8 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   commands that answer it. Permission requests of runs the user handles raise no task event, so they show up only in
   `!tasks`, `!status`, `!runs` and `!requests`.
 - `taskSettings`: default settings of tasks created from Matrix (same fields as the New task form). A draft starts with them
-  and its questions cover all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
+  and its questions cover all but `allowNetworkModes` and the model roles besides the main model. With model profiles, the
+  profile replaces `managerModels` and `modelPolicy`. As in the form, a repository without
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
   server's Gitea is `{ "host": "gitea", "github": "orch/app" }`, without `localPath`; if the server has no `gitea` block or
   another `org`, the bot answers with that reason instead of creating the task. Without `taskSettings`,
