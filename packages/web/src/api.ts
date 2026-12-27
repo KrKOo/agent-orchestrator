@@ -16,6 +16,8 @@ import {
   type LoginBody,
   type McpTokenRow,
   type MeResponse,
+  type ModelProfileBody,
+  type ModelProfileRow,
   type PostTaskMessageInput,
   type RunDetail,
   type RunEvent,
@@ -170,6 +172,12 @@ export const api = {
   listFs: (runnerId: string, path: string) =>
     request<FsListResult>("GET", `/api/runners/${enc(runnerId)}/fs?path=${enc(path)}`),
   catalog: () => request<Catalog>("GET", "/api/catalog"),
+
+  listModelProfiles: () => request<ModelProfileRow[]>("GET", "/api/model-profiles"),
+  createModelProfile: (body: ModelProfileBody) => request<ModelProfileRow>("POST", "/api/model-profiles", body),
+  updateModelProfile: (id: string, body: ModelProfileBody) => request<ModelProfileRow>("PUT", `/api/model-profiles/${enc(id)}`, body),
+  deleteModelProfile: (id: string) => request<void>("DELETE", `/api/model-profiles/${enc(id)}`),
+  setDefaultModelProfile: (id: string) => request<ModelProfileRow>("POST", `/api/model-profiles/${enc(id)}/default`),
 
   listMcpTokens: () => request<McpTokenRow[]>("GET", "/api/mcp-tokens"),
   createMcpToken: (body: CreateMcpTokenBody) => request<CreateMcpTokenResponse>("POST", "/api/mcp-tokens", body),

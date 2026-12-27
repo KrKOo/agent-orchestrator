@@ -1,0 +1,490 @@
+// The model policy of a task: its evaluation, and its enforcement on every run the manager starts or retries.
+import { describe, expect, test } from "bun:test";
+import type { HarnessModels, ManagerToolCall, ManagerToolCallOf, ModelPolicy, ModelRules } from "@orch/protocol";
+import { eq } from "drizzle-orm";
+import { createApp } from "../src/app";
+import { IMPLEMENT_FLOW_ID, INVESTIGATE_FLOW_ID } from "../src/builtin-flows";
+import { schema } from "../src/db";
+import type { AppDeps } from "../src/deps";
+import { dispatchManagerTool } from "../src/manager-tools";
+import { conflictModels, fixModels, modelPolicyBrief, modelViolations } from "../src/model-policy";
+import { managerContext } from "../src/tasks";
+import { addRun, addTask, caps, connectRunner, flowDef, testDeps } from "./helpers";
+
+const rules = (over: Partial<ModelRules> = {}): ModelRules => ({ implementation: null, review: null, light: null, pool: null, ...over });
+const FIXED = rules({ implementation: "p/impl", review: "p/review", light: "p/light" });
+
+describe("evaluation", () => {
+  const paths = (policy: ModelPolicy, models: HarnessModels) => modelViolations(policy, fixModels(policy, models)).map((v) => v.path);
+
+  test("fixed models replace the run's own, also unset ones, and leave other roles alone", () => {
+    const models: HarnessModels = { model: "x", modelRoles: { plan: "y" } };
+    expect(fixModels(FIXED, models)).toEqual({
+      model: "p/impl",
+      smolModel: "p/light",
+      modelRoles: { plan: "y", slow: "p/review" },
+    });
+    expect(fixModels(rules(), { model: "x" })).toEqual({ model: "x" });
+  });
+
+  test("the pool and the fixed models are allowed, everything else is not", () => {
+    const policy = rules({ review: "p/review", pool: ["p/a"] });
+    expect(paths(policy, { model: "p/a", smolModel: "p/review" })).toEqual([]);
+    expect(paths(policy, { model: "p/b", smolModel: "p/c", modelRoles: { slow: "ignored", plan: "p/d" } })).toEqual([
+      "harness.model",
+      "harness.smolModel",
+      "harness.modelRoles.plan",
+    ]);
+    // Unset roles fall back to the main model, which is reported once.
+    expect(paths(policy, { model: "p/b" })).toEqual(["harness.model"]);
+  });
+
+  test("any model, and all fixed with extra roles", () => {
+    expect(paths(rules({ light: "p/light" }), { model: "anything", modelRoles: { plan: "else" } })).toEqual([]);
+    expect(paths({ ...FIXED, pool: ["p/x"] }, { model: "m", modelRoles: { plan: "p/x", task: "p/impl" } })).toEqual(["harness.modelRoles.plan"]);
+  });
+
+  test("stored models: an unset review or light role does not pass for the fixed one", () => {
+    expect(modelViolations(FIXED, { model: "p/impl" }).map((v) => v.message)).toEqual([
+      'light subtasks (harness.smolModel) uses model "p/impl", but the task fixes it to "p/light"',
+      'review (harness.modelRoles.slow) uses model "p/impl", but the task fixes it to "p/review"',
+    ]);
+    expect(modelViolations(rules({ review: "p/a", pool: ["p/a"] }), { model: "p/a" })).toEqual([]);
+  });
+
+  test("resolve-conflicts always gets allowed models", () => {
+    const managerModels = { model: "p/m", smolModel: "p/tiny", modelRoles: { plan: "p/plan" } };
+    const all = (model: string, smolModel = model, slow = model) => ({ model, smolModel, modelRoles: { slow } });
+    expect(conflictModels({ managerModels })).toBe(managerModels);
+    expect(conflictModels({ managerModels, modelPolicy: FIXED })).toEqual(all("p/impl", "p/light", "p/review"));
+    expect(conflictModels({ managerModels, modelPolicy: rules() })).toEqual(all("p/m"));
+    expect(conflictModels({ managerModels, modelPolicy: rules({ pool: ["p/a", "p/m"] }) })).toEqual(all("p/m"));
+    expect(conflictModels({ managerModels, modelPolicy: rules({ light: "p/light", pool: ["p/b", "p/a"] }) })).toEqual(all("p/b", "p/light"));
+  });
+});
+
+function setup(policy?: ModelPolicy, managerModels: HarnessModels = { model: "p/manager" }) {
+  /** Set to hold the host's next answer. */
+  let hold: { reached: () => void; go: Promise<void> } | null = null;
+  const fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (hold) {
+      const h = hold;
+      hold = null;
+      h.reached();
+      await h.go;
+    }
+    if (url.pathname.endsWith("/pulls/5")) {
+      return Response.json({
+        html_url: "https://github.com/acme/app/pull/5",
+        number: 5,
+        state: "open",
+        merged: false,
+        draft: false,
+        mergeable: false,
+        mergeable_state: "dirty",
+        head: { ref: "orch/x", sha: "s", repo: { full_name: "acme/app" } },
+        base: { ref: "main", sha: "b" },
+      });
+    }
+    if (url.pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+    if (url.pathname.endsWith("/status")) return Response.json({ state: "success", statuses: [] });
+    if (url.pathname.includes("/ref/")) return Response.json({ object: { sha: "c" } });
+    return Response.json({ default_branch: "main" });
+  }) as typeof globalThis.fetch;
+  const deps = testDeps({ credentials: { configured: true, tokenFor: async () => "tok" } as AppDeps["credentials"], fetch });
+  const taskId = addTask(deps);
+  const { settings } = deps.tasks.get(taskId)!;
+  deps.db
+    .update(schema.tasks)
+    .set({ settings: { ...settings, repos: [{ host: "github", github: "acme/app" }], maxParallelRuns: 20, managerModels, ...(policy ? { modelPolicy: policy } : {}) } })
+    .where(eq(schema.tasks.id, taskId))
+    .run();
+  const managerRunId = addRun(deps, { taskId, role: "manager", status: "running", runnerId: "r1" });
+  const tool = async (call: ManagerToolCall) => (await dispatchManagerTool(deps, managerRunId, call)) as Record<string, any>;
+  const startRun = (args: ManagerToolCallOf<"start_run">["args"]) => tool({ name: "start_run", args });
+  const harness = (runId: string) => {
+    const { id: _, ...models } = deps.tasks.run(runId)!.definition.harness;
+    return models;
+  };
+  const start = async (args: ManagerToolCallOf<"start_run">["args"]) => {
+    const { runId, models } = await startRun(args);
+    return { runId: runId as string, models, stored: harness(runId) };
+  };
+  const switchTo = (modelPolicy: ModelPolicy | undefined, manager = managerModels) => deps.tasks.update(taskId, { models: { managerModels: manager, modelPolicy } });
+  const holdHost = () => {
+    const reached = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    hold = { reached: () => reached.resolve(), go: go.promise };
+    return { reached: reached.promise, open: () => go.resolve() };
+  };
+  const workers = () => deps.tasks.taskRuns(taskId).filter((r) => r.role === "worker");
+  const notes = () => deps.tasks.messages(taskId).filter((m) => m.event === "note").map((m) => m.text);
+  return { deps, taskId, managerRunId, tool, start, harness, switchTo, holdHost, workers, notes };
+}
+
+const definition = (harness: Record<string, unknown>, over: Record<string, unknown> = {}) => ({
+  name: "Work",
+  workspace: { kind: "github_repo", repo: "acme/app", access: "ro" },
+  harness: { id: "omp", ...harness },
+  steps: [{ id: "p", name: "P", kind: "prompt", prompt: "work" }],
+  ...over,
+});
+const BOUND = {
+  inputs: [{ key: "main", label: "Main", type: "model", required: false }],
+  bindings: { "harness.model": "main" },
+};
+const storeUserFlow = (deps: AppDeps, harness: Record<string, unknown>, over: Record<string, unknown> = {}, id = "mine") => {
+  deps.db.insert(schema.flows).values({ id, name: id, definition: flowDef(definition(harness, over)), version: 1, createdAt: 1, updatedAt: 1 }).run();
+  return id;
+};
+const task = { task: "do it" };
+
+describe("start_run", () => {
+  test("built-in flows: fixed models win over inputs, and the result names the models used", async () => {
+    const { start } = setup(FIXED);
+    const used = { model: "p/impl", smolModel: "p/light", modelRoles: { slow: "p/review" } };
+    for (const args of [
+      { flowId: IMPLEMENT_FLOW_ID, inputs: { ...task, model: "x/other", smol_model: "x/other", review_model: "x/other" } },
+      { flowId: INVESTIGATE_FLOW_ID, inputs: task },
+    ]) {
+      const { models, stored } = await start(args);
+      expect(models).toEqual(used);
+      expect(stored).toEqual(used);
+    }
+  });
+
+  test("built-in flows: a refused default or input names the role, the model, the allowed ones and the input", async () => {
+    const { start, workers } = setup(rules({ review: "p/review", pool: ["p/a", "p/b"] }));
+    await expect(start({ flowId: IMPLEMENT_FLOW_ID, inputs: task })).rejects.toThrow(
+      'implementation (harness.model) uses model "p/manager", which is not allowed for this task (allowed: p/a, p/b, p/review); pass an allowed model in the input "model"',
+    );
+    await expect(start({ flowId: IMPLEMENT_FLOW_ID, inputs: { ...task, model: "p/a", smol_model: "p/c" } })).rejects.toThrow(
+      /^light subtasks \(harness\.smolModel\) uses model "p\/c".*in the input "smol_model"$/,
+    );
+    expect(workers()).toEqual([]);
+    const { stored } = await start({ flowId: IMPLEMENT_FLOW_ID, inputs: { ...task, model: "p/a" } });
+    // The unset light role is written out as the main model it falls back to.
+    expect(stored).toEqual({ model: "p/a", smolModel: "p/a", modelRoles: { slow: "p/review" } });
+  });
+
+  test("a light model of the manager is only a default, checked like any other", async () => {
+    const { start } = setup(rules({ pool: ["p/a"] }), { model: "p/a", smolModel: "p/cheap" });
+    await expect(start({ flowId: INVESTIGATE_FLOW_ID, inputs: task })).rejects.toThrow('light subtasks (harness.smolModel) uses model "p/cheap"');
+    expect((await start({ flowId: INVESTIGATE_FLOW_ID, inputs: { ...task, smol_model: "p/a" } })).stored.smolModel).toBe("p/a");
+  });
+
+  test("the user's and the manager's own flows follow the same rules, and creating a flow is never refused", async () => {
+    const env = setup(rules({ review: "p/review", pool: ["p/a"] }));
+    const { deps, tool, start } = env;
+    const created = async (harness: Record<string, unknown>, over = {}) =>
+      (await tool({ name: "create_flow", args: { definition: definition(harness, over) } })).flowId as string;
+    let n = 0;
+    const user = async (harness: Record<string, unknown>, over = {}) => storeUserFlow(deps, harness, over, `user${n++}`);
+    for (const make of [created, user]) {
+      const bound = await make({ model: "x/flow", modelRoles: { slow: "x/flow" } }, BOUND);
+      await expect(start({ flowId: bound })).rejects.toThrow('pass an allowed model in the input "main"');
+      expect((await start({ flowId: bound, inputs: { main: "p/a" } })).stored).toEqual({ model: "p/a", smolModel: "p/a", modelRoles: { slow: "p/review" } });
+      await expect(start({ flowId: await make({ model: "p/a", modelRoles: { plan: "x/flow" } }) })).rejects.toThrow(
+        /role plan \(harness\.modelRoles\.plan\) uses model "x\/flow".*no input of this flow sets it/,
+      );
+    }
+  });
+
+  test("a policy changed while the start is queued applies, with the manager models it came with", async () => {
+    const { deps, taskId, start, switchTo, workers } = setup(rules());
+    const gate = Promise.withResolvers<void>();
+    void deps.tasks.serializeChildStart(taskId, () => gate.promise);
+    const allowed = start({ flowId: INVESTIGATE_FLOW_ID, inputs: task });
+    const refused = start({ flowId: INVESTIGATE_FLOW_ID, inputs: { ...task, model: "x/other" } }).catch((err: Error) => err.message);
+    await Bun.sleep(0);
+    switchTo(rules({ pool: ["p/new"] }), { model: "p/new" });
+    gate.resolve();
+    expect((await allowed).stored.model).toBe("p/new");
+    expect(await refused).toContain('uses model "x/other", which is not allowed for this task (allowed: p/new)');
+    expect(workers()).toHaveLength(1);
+  });
+
+  test("a policy changed while the start waits for the host stops it", async () => {
+    const { start, switchTo, holdHost, workers } = setup(rules());
+    const host = holdHost();
+    const started = start({ flowId: IMPLEMENT_FLOW_ID, inputs: task }).catch((err: Error) => err.message);
+    await host.reached;
+    switchTo(FIXED);
+    host.open();
+    expect(await started).toContain("the task's models changed while the run was starting");
+    expect(workers()).toEqual([]);
+  });
+
+  test("without a policy, models changed while the start waits for the host do not stop it", async () => {
+    const { start, switchTo, holdHost } = setup();
+    const host = holdHost();
+    const started = start({ flowId: IMPLEMENT_FLOW_ID, inputs: task });
+    await host.reached;
+    switchTo(undefined, { model: "p/other" });
+    host.open();
+    expect((await started).stored).toEqual({ model: "p/manager" });
+  });
+
+  test("without a policy everything stays as it was", async () => {
+    const { deps, tool, start } = setup(undefined, { model: "p/manager", modelRoles: { slow: "p/slow" } });
+    connectRunner(deps, "r2", caps({ models: [{ id: "z/any", name: "any" }] }));
+    const { stored, models } = await start({ flowId: IMPLEMENT_FLOW_ID, inputs: { ...task, model: "x/other" } });
+    expect(stored).toEqual({ model: "x/other", modelRoles: { slow: "p/slow" } });
+    expect(models).toEqual({ ...stored, smolModel: "x/other" });
+    expect((await start({ flowId: storeUserFlow(deps, { model: "x/flow", modelRoles: { plan: "y/z" } }) })).stored).toEqual({ model: "x/flow", modelRoles: { plan: "y/z" } });
+    const { flows, models: offered } = await tool({ name: "list_flows", args: {} });
+    expect(offered).toEqual(["z/any"]);
+    expect(JSON.stringify(flows)).not.toContain('"fixed"');
+  });
+});
+
+test("a run the user starts is not restricted", async () => {
+  const { deps } = setup(FIXED);
+  storeUserFlow(deps, { model: "x/flow" });
+  const res = await createApp(deps).request("/api/flows/mine/runs", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  expect(res.status).toBe(201);
+  expect(((await res.json()) as { definition: { harness: unknown } }).definition.harness).toEqual({ id: "omp", model: "x/flow" });
+});
+
+test("list_flows offers only allowed models and shows fixed inputs; get_flow shows built-in flows with them", async () => {
+  const { deps, tool } = setup(rules({ review: "p/review", pool: ["p/a", "p/offline"] }));
+  connectRunner(deps, "r2", caps({ models: ["p/review", "p/a", "p/manager"].map((id) => ({ id, name: id })) }));
+  const { flows, models } = await tool({ name: "list_flows", args: {} });
+  expect(models).toEqual(["p/a", "p/review"]);
+  const { inputs } = flows.find((f: { flowId: string }) => f.flowId === IMPLEMENT_FLOW_ID);
+  const sets = (key: string) => inputs.find((i: { key: string }) => i.key === key).sets;
+  expect(sets("review_model")).toEqual([{ field: "harness.modelRoles.slow", fixed: "p/review" }]);
+  expect(sets("model")).toEqual([{ field: "harness.model", current: "p/manager" }]);
+  const shown = await tool({ name: "get_flow", args: { flowId: IMPLEMENT_FLOW_ID } });
+  expect(shown.harness).toEqual({ id: "omp", model: "p/manager", modelRoles: { slow: "p/review" } });
+});
+
+describe("resolve_conflicts", () => {
+  const args = { repo: "acme/app", number: 5 };
+  function conflicted(policy?: ModelPolicy) {
+    const env = setup(policy);
+    const { deps, taskId } = env;
+    const steps = [{ id: "a", name: "A", kind: "prompt", prompt: "x" }, { id: "push", name: "Push", kind: "git_push" }, { id: "pr", name: "PR", kind: "github_pr", titleFrom: "a", bodyFrom: "a" }];
+    const worker = addRun(deps, {
+      taskId,
+      role: "worker",
+      status: "succeeded",
+      definition: flowDef(definition({ model: "x" }, { steps, workspace: { kind: "github_repo", repo: "acme/app" } })),
+    });
+    deps.db.update(schema.runSteps).set({ status: "succeeded", output: "https://github.com/acme/app/pull/5" }).where(eq(schema.runSteps.runId, worker)).run();
+    return env;
+  }
+
+  test.each([
+    ["the fixed models", FIXED, { model: "p/impl", smolModel: "p/light", modelRoles: { slow: "p/review" } }],
+    ["the first allowed model when the manager's is not", rules({ pool: ["p/b", "p/a"] }), { model: "p/b", smolModel: "p/b", modelRoles: { slow: "p/b" } }],
+    ["the manager's models without a policy", undefined, { model: "p/manager" }],
+  ] as const)("uses %s, and its manager may retry it", async (_name, policy, models) => {
+    const { deps, tool, harness } = conflicted(policy as ModelPolicy | undefined);
+    const { runId } = await tool({ name: "resolve_conflicts", args });
+    expect(harness(runId)).toEqual(models);
+    deps.runs.terminate(runId, "failed", "x");
+    expect(await tool({ name: "retry_run", args: { runId } })).toEqual({ ok: true });
+  });
+
+  test("a policy changed while it is queued applies", async () => {
+    const { deps, taskId, tool, harness, switchTo, holdHost } = conflicted(rules());
+    const host = holdHost();
+    const gate = Promise.withResolvers<void>();
+    void deps.tasks.serializeChildStart(taskId, () => gate.promise);
+    const resolving = tool({ name: "resolve_conflicts", args });
+    await host.reached;
+    switchTo(FIXED);
+    host.open();
+    gate.resolve();
+    expect(harness((await resolving).runId).model).toBe("p/impl");
+  });
+
+  /** Runs `change` once the queued start has built its definition, before the run is stored. */
+  function beforeInsert(deps: AppDeps, change: () => void): void {
+    const serialize = deps.tasks.serializeChildStart.bind(deps.tasks);
+    deps.tasks.serializeChildStart = (id, fn) =>
+      serialize(id, () => {
+        // Runs up to its first await, in `startRun`.
+        const started = fn();
+        change();
+        return started;
+      });
+  }
+
+  test("without a policy, models changed after its definition was built do not stop it", async () => {
+    const { deps, tool, harness, switchTo } = conflicted();
+    beforeInsert(deps, () => switchTo(undefined, { model: "p/other" }));
+    expect(harness((await tool({ name: "resolve_conflicts", args })).runId)).toEqual({ model: "p/manager" });
+  });
+
+  test.each([
+    ["changed", rules(), FIXED],
+    ["set", undefined, FIXED],
+    ["removed", FIXED, undefined],
+  ] as const)("a policy %s after its definition was built stops it", async (_name, initial, after) => {
+    const { deps, tool, switchTo, workers } = conflicted(initial);
+    const before = workers().length;
+    beforeInsert(deps, () => switchTo(after));
+    await expect(tool({ name: "resolve_conflicts", args })).rejects.toThrow("the task's models changed while the run was starting");
+    expect(workers()).toHaveLength(before);
+  });
+});
+
+describe("retry_run", () => {
+  test("checks the stored models against the policy as it is, without rewriting them; the user can still retry", async () => {
+    const { deps, tool, start, harness, switchTo } = setup(rules());
+    const { runId, stored } = await start({ flowId: INVESTIGATE_FLOW_ID, inputs: { ...task, model: "p/a" } });
+    const retry = () => tool({ name: "retry_run", args: { runId } });
+    deps.runs.terminate(runId, "failed", "x");
+    for (const policy of [FIXED, rules({ pool: ["p/b"] })]) {
+      switchTo(policy);
+      await expect(retry()).rejects.toThrow(/implementation \(harness\.model\) uses model "p\/a".*who can retry this run from its page/);
+      expect(deps.tasks.run(runId)!.status).toBe("failed");
+    }
+    expect(harness(runId)).toEqual(stored);
+    const app = createApp(deps);
+    const post = (path: string, method: string, body: unknown) => app.request(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await post(`/api/runs/${runId}/retry`, "POST", {})).status).toBe(200);
+    deps.runs.terminate(runId, "failed", "x");
+
+    // A user's model switch is unrestricted, also to models that make the manager's retry pass or fail.
+    expect((await post(`/api/runs/${runId}/models`, "PUT", { model: "x/user" })).status).toBe(200);
+    await expect(retry()).rejects.toThrow('"x/user"');
+    expect((await post(`/api/runs/${runId}/models`, "PUT", { model: "p/b" })).status).toBe(200);
+    expect(await retry()).toEqual({ ok: true });
+    expect(harness(runId)).toEqual({ model: "p/b" });
+  });
+
+  test("a policy and a user's model switch made while the retry is queued both apply", async () => {
+    const { deps, taskId, tool, start, switchTo } = setup();
+    const { runId } = await start({ flowId: INVESTIGATE_FLOW_ID, inputs: { ...task, model: "p/a" } });
+    deps.runs.terminate(runId, "failed", "x");
+    const gate = Promise.withResolvers<void>();
+    void deps.tasks.serializeChildStart(taskId, () => gate.promise);
+    const retry = tool({ name: "retry_run", args: { runId } });
+    switchTo(rules({ pool: ["p/b"] }));
+    const run = deps.tasks.run(runId)!;
+    deps.db.update(schema.runs).set({ definition: { ...run.definition, harness: { id: "omp", model: "p/b" } } }).where(eq(schema.runs.id, runId)).run();
+    gate.resolve();
+    expect(await retry).toEqual({ ok: true });
+  });
+});
+
+describe("what the manager is told", () => {
+  test("the brief has the rules, and nothing without a policy", () => {
+    const { deps, taskId, switchTo } = setup();
+    const brief = () => managerContext(deps.db, deps.tasks.get(taskId)!, false).brief;
+    expect(brief()).not.toContain("Model policy");
+    switchTo(rules({ review: "p/review", pool: ["p/a"] }));
+    for (const part of [
+      "Fixed, whatever a flow or an input says: review (`harness.modelRoles.slow`, input `review_model` of `builtin:implement`): p/review.",
+      "You pick: implementation (",
+      "Allowed models: p/a, p/review.",
+      "The defaults of `builtin:implement` are not allowed for `model`: always pass allowed models there",
+      "The defaults of `builtin:investigate` are not allowed for `model`: always pass allowed models there",
+      "Never work around the policy",
+    ]) {
+      expect(brief()).toContain(part);
+    }
+    expect(brief()).not.toContain("cannot start");
+    expect(modelPolicyBrief({ managerModels: { model: "p/m" }, modelPolicy: FIXED })).not.toContain("You pick");
+  });
+
+  test("a refused default without an input is for the user to change, not for the manager to pass", () => {
+    const brief = modelPolicyBrief({ managerModels: { model: "p/m", modelRoles: { plan: "x/y" } }, modelPolicy: FIXED });
+    for (const id of [IMPLEMENT_FLOW_ID, INVESTIGATE_FLOW_ID]) {
+      expect(brief).toContain(`\`${id}\` cannot start: the task's models set \`harness.modelRoles.plan\` to a model that is not allowed`);
+    }
+    expect(brief).toContain("Ask the user to change the task's models.");
+    expect(brief).not.toContain("always pass allowed models");
+  });
+
+  test("a refused review default: the brief says of each built-in flow what starting it really needs", async () => {
+    const managerModels = { model: "p/a", modelRoles: { slow: "x/y" } };
+    const modelPolicy = rules({ pool: ["p/a"] });
+    const brief = modelPolicyBrief({ managerModels, modelPolicy });
+    expect(brief).toContain("review (`harness.modelRoles.slow`, input `review_model` of `builtin:implement`)");
+    expect(brief).toContain("The defaults of `builtin:implement` are not allowed for `review_model`: always pass allowed models there.");
+    expect(brief).toContain("`builtin:investigate` cannot start: the task's models set `harness.modelRoles.slow` to a model that is not allowed");
+    const { start } = setup(modelPolicy, managerModels);
+    expect((await start({ flowId: IMPLEMENT_FLOW_ID, inputs: { ...task, review_model: "p/a" } })).stored.modelRoles).toEqual({ slow: "p/a" });
+    await expect(start({ flowId: INVESTIGATE_FLOW_ID, inputs: task })).rejects.toThrow("no input of this flow sets it");
+  });
+
+  test("a live manager gets a note when the rules change, not for a new name or the same profile again", () => {
+    const { switchTo, notes } = setup();
+    switchTo({ ...FIXED, profile: { id: "1", name: "Strict" } });
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0]).toContain("implementation (`harness.model`, input `model` of the built-in flows): p/impl");
+    switchTo({ ...FIXED, profile: { id: "1", name: "Renamed" } });
+    expect(notes()).toHaveLength(1);
+    switchTo(undefined);
+    expect(notes()[1]).toContain("There is no model policy anymore");
+  });
+
+  test("nobody is woken: no note for a closed task, and none without a manager that has its brief", () => {
+    for (const status of ["done", "archived"] as const) {
+      const { deps, taskId, switchTo, notes } = setup();
+      deps.db.update(schema.tasks).set({ status }).where(eq(schema.tasks.id, taskId)).run();
+      switchTo(FIXED);
+      expect(notes()).toEqual([]);
+    }
+    for (const status of ["succeeded", "queued"] as const) {
+      const { deps, managerRunId, taskId, switchTo, notes } = setup();
+      deps.db.update(schema.runs).set({ status }).where(eq(schema.runs.id, managerRunId)).run();
+      switchTo(FIXED);
+      expect(notes()).toEqual([]);
+      expect(deps.tasks.taskRuns(taskId)).toHaveLength(1);
+    }
+  });
+
+  /** The manager ends without the server starting another one for unread items. */
+  const endManager = ({ deps, managerRunId }: ReturnType<typeof setup>) =>
+    deps.db.update(schema.runs).set({ status: "failed" }).where(eq(schema.runs.id, managerRunId)).run();
+  const briefOf = ({ deps, taskId }: ReturnType<typeof setup>) => managerContext(deps.db, deps.tasks.get(taskId)!, false).brief;
+
+  test("a policy removed after the manager ended: the next brief says that earlier notes no longer apply", () => {
+    const env = setup();
+    env.switchTo(FIXED);
+    env.deps.tasks.ackInbox(env.taskId, 99);
+    endManager(env);
+    env.switchTo(undefined);
+    expect(env.notes()).toHaveLength(1);
+    expect(briefOf(env)).toContain("There is no model policy anymore: limits from earlier notes no longer apply");
+    env.switchTo(rules({ pool: ["p/a"] }));
+    expect(briefOf(env)).not.toContain("no model policy anymore");
+  });
+
+  test.each(["needs_input", "active", "done", "archived"] as const)(
+    "an unread note about an older policy gets the current one behind it, and nobody is started for that (%s task)",
+    (status) => {
+      for (const [policy, text] of [[rules({ pool: ["p/b"] }), "Allowed models: p/b."], [undefined, "There is no model policy anymore"]] as const) {
+        const env = setup();
+        const { deps, taskId, switchTo, notes } = env;
+        switchTo(rules({ pool: ["p/a"] }));
+        endManager(env);
+        deps.db.update(schema.tasks).set({ status }).where(eq(schema.tasks.id, taskId)).run();
+        switchTo(policy);
+        expect(notes()).toHaveLength(2);
+        expect(deps.tasks.inbox(taskId).at(-1)!.text).toContain(text);
+        expect(deps.tasks.taskRuns(taskId)).toHaveLength(1);
+      }
+    },
+  );
+
+  test("PATCH models keeps every other setting as stored, and settings replace the policy too", async () => {
+    const { deps, taskId } = setup();
+    const app = createApp(deps);
+    const patch = async (body: unknown) => {
+      const res = await app.request(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, settings: deps.tasks.get(taskId)!.settings };
+    };
+    const before = deps.tasks.get(taskId)!.settings;
+    const models = { managerModels: { model: "p/new" }, modelPolicy: FIXED };
+    expect(await patch({ models })).toEqual({ status: 200, settings: { ...before, ...models } });
+    expect((await patch({ models: { managerModels: { model: "p/new" }, modelPolicy: rules({ pool: [] }) } })).status).toBe(400);
+    expect(await patch({ settings: before })).toEqual({ status: 200, settings: before });
+  });
+});

@@ -133,6 +133,22 @@ describe("Matrix task drafts", () => {
     expect(deps.tasks.messages(task!.id)[0]!.text).toBe("It fails.\nSee the logs.");
   });
 
+  test("a model policy of the config stays; its profile name only while the manager model is the profile's", async () => {
+    const limits = { implementation: "openai/impl", review: null, light: null, pool: [MODEL] };
+    const modelPolicy = { profile: { id: "1", name: "Daily" }, ...limits };
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy } });
+    offerModels(deps, [MODEL, "openai/gpt-5"]);
+    await say("!new Keep it");
+    await say("!create");
+    expect(deps.tasks.list(false).find((t) => t.title === "Keep it")!.settings.modelPolicy).toEqual(modelPolicy);
+    await openReview(say);
+    await edit(say, "model", "openai/gpt-5");
+    await say("!create");
+    const { settings } = deps.tasks.list(false).find((t) => t.title === "X")!;
+    expect(settings.managerModels.model).toBe("openai/gpt-5");
+    expect(settings.modelPolicy).toEqual(limits);
+  });
+
   test("!skip keeps every default but not a missing title; !create asks for that too", async () => {
     const { deps, say } = setup({ taskSettings });
     await say("!new");

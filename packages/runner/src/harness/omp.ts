@@ -10,13 +10,27 @@ export const OMP_SESSIONS_DIR = "/orch/sessions";
 
 const yaml = (s: string) => JSON.stringify(s);
 
-/** All role → model mappings of a harness spec, with `smol` falling back to `model`. */
-export function harnessRoleModels(spec: { model: string; smolModel?: string; modelRoles?: Record<string, string> }): Map<string, string> {
+/**
+ * All role → model mappings of a harness spec, with `smol` falling back to `model`. `strict` (`AssignedRun.strictModels`):
+ * `slow` does too. Left unset, omp would run its `advisor` role on a catalog model.
+ */
+export function harnessRoleModels(
+  spec: { model: string; smolModel?: string; modelRoles?: Record<string, string> },
+  strict = false,
+): Map<string, string> {
   const roles = new Map<string, string>(Object.entries(spec.modelRoles ?? {}));
   roles.set("default", spec.model);
   roles.set("smol", spec.smolModel ?? spec.modelRoles?.smol ?? spec.model);
+  if (strict && !roles.has("slow")) roles.set("slow", spec.model);
   return roles;
 }
+
+/**
+ * Roles for which omp appends its built-in catalog models as fallbacks when the configured model fails (its small helper
+ * calls, such as titles and memory). An empty `retry.fallbackChains` entry removes them. Checked with the role
+ * resolution of omp 18.22.2 and 19.8.14.
+ */
+const CATALOG_FALLBACK_ROLES = ["smol", "slow", "advisor", "tiny", "memory", "widget"];
 
 /** omp API dialect per known provider prefix; unknown providers speak OpenAI-compatible chat (e.g. litellm). */
 const PROVIDER_APIS: Record<string, string> = {
@@ -68,7 +82,7 @@ export const ompAdapter: HarnessAdapter = {
   id: "omp",
 
   files(run, harness, gw) {
-    const roles = harnessRoleModels(harness);
+    const roles = harnessRoleModels(harness, run.strictModels);
     const providers = new Set(gw.providers);
     for (const m of roles.values()) {
       const p = modelProvider(m);
@@ -86,6 +100,7 @@ export const ompAdapter: HarnessAdapter = {
       "  xdev: false",
       "async:",
       "  enabled: false",
+      ...(run.strictModels ? ["retry:", "  fallbackChains:", ...CATALOG_FALLBACK_ROLES.map((role) => `    ${role}: []`)] : []),
     ].join("\n");
     return [
       { path: "models.yml", content: `${modelsYmlText}\n` },

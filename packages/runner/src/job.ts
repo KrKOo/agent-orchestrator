@@ -221,9 +221,9 @@ export class JobModels {
    */
   reported: HarnessModels;
 
-  constructor(harness: HarnessModels & { id?: string }) {
+  constructor(harness: HarnessModels & { id?: string }, strict?: boolean) {
     const { id: _, ...models } = harness;
-    this.state = new HarnessModelState(models);
+    this.state = new HarnessModelState(models, strict);
     this.reported = models;
   }
 
@@ -593,7 +593,7 @@ export async function runJob(
   deps: JobDeps,
   signal: AbortSignal,
   pending = new PendingRequests(),
-  models = new JobModels(run.definition.harness),
+  models = new JobModels(run.definition.harness, run.strictModels),
 ): Promise<void> {
   const { runId, definition: def } = run;
   const emit = (body: EventBody, stepId?: string) =>
@@ -1841,7 +1841,7 @@ export class JobManager {
     }
     const abort = new AbortController();
     const pending = new PendingRequests();
-    const models = new JobModels(run.definition.harness);
+    const models = new JobModels(run.definition.harness, run.strictModels);
     // Manager runs: items delivered before the loop starts buffer here, then drain in the first turn.
     const inbox = run.manager ? new ManagerInbox() : undefined;
     if (inbox) {

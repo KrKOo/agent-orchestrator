@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { flowRoutes } from "./api/flows";
 import { mcpTokenRoutes } from "./api/mcp-tokens";
+import { modelProfileRoutes } from "./api/model-profiles";
 import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
@@ -200,6 +201,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/runners", runners.runners);
   app.route("/api/catalog", runners.catalog);
   app.route("/api/mcp-tokens", mcpTokenRoutes(deps));
+  app.route("/api/model-profiles", modelProfileRoutes(deps));
   app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
   app.all("/runner/*", (c) => c.json({ error: "Not found" }, 404));
 

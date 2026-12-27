@@ -7,6 +7,7 @@ import { issueMessages } from "../ops";
 import { TaskError } from "../tasks";
 import { containsCut, CUT_MARK } from "./bounded";
 import { FLOW_TOOLS } from "./flow-tools";
+import { PROFILE_TOOLS } from "./profile-tools";
 import { RUN_TOOLS } from "./run-tools";
 import { SERVER_TOOLS } from "./server-tools";
 import { TASK_TOOLS } from "./task-tools";
@@ -15,7 +16,7 @@ import { unknownFields } from "./unknown-fields";
 
 export type { UserTool, UserToolContext } from "./tool";
 
-export const USER_TOOLS: readonly UserTool[] = [...FLOW_TOOLS, ...RUN_TOOLS, ...TASK_TOOLS, ...SERVER_TOOLS];
+export const USER_TOOLS: readonly UserTool[] = [...FLOW_TOOLS, ...RUN_TOOLS, ...TASK_TOOLS, ...PROFILE_TOOLS, ...SERVER_TOOLS];
 
 /** Methods of the web `api` object without a tool, and why. */
 export const EXCLUDED_WEB_METHODS: Readonly<Record<string, string>> = {

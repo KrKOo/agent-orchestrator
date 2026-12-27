@@ -503,6 +503,23 @@ describe("Scheduler.kick", () => {
     expect(deps.runs.get(other)).toMatchObject({ status: "queued", runnerId: null });
   });
 
+  test("worker runs of a task with a model policy are strict about their models; other runs are not", () => {
+    const deps = testDeps();
+    const link = connectRunner(deps, "r1", caps({ maxConcurrentJobs: 5 }));
+    const plain = addTask(deps);
+    const { settings } = deps.tasks.get(plain)!;
+    const limited = addTask(deps, { settings: { ...settings, modelPolicy: { implementation: "p/a", review: null, light: null, pool: null } } });
+    const runs = [
+      addRun(deps, { taskId: limited, role: "worker", createdAt: 1 }),
+      addRun(deps, { taskId: limited, role: "manager", createdAt: 2 }),
+      addRun(deps, { taskId: plain, role: "worker", createdAt: 3 }),
+      addRun(deps, { createdAt: 4 }),
+    ];
+    deps.scheduler.kick();
+    const strict = (id: string) => link.of("job.assign").find((m) => m.run.runId === id)!.run.strictModels;
+    expect(runs.map(strict)).toEqual([true, undefined, undefined, undefined]);
+  });
+
   test("a worker run with stored overrides carries them in job.assign; plain runs carry none", () => {
     const deps = testDeps();
     const link = connectRunner(deps, "r1", caps());
