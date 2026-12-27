@@ -6,12 +6,17 @@
 // helpers of the listings (`matrix-view.ts`): prose goes through `safe`; values and commands the user may copy are code,
 // which shows them unchanged.
 import {
+  allowedModels,
   copyUpstream,
   CreateTaskBody,
+  managerPicks,
+  MODEL_PURPOSES,
+  type ModelProfileRow,
   sameRepo,
   TASK_MESSAGE_MAX,
   TASK_REPOS_MAX,
   TASK_TITLE_MAX,
+  taskModelsOf,
   TaskRepo,
   taskRepoRef,
   TaskSettings,
@@ -26,6 +31,7 @@ import { GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/wo
 import { safeSlice } from "./github/sanitize";
 import type { Block, Line, RichText, Span } from "./matrix-format";
 import { clip, code, line, plural, safe } from "./matrix-view";
+import { listModelProfiles } from "./model-profile-ops";
 import { currentCatalog } from "./runner-ops";
 
 const { matrixState } = schema;
@@ -34,7 +40,7 @@ const { matrixState } = schema;
 const DRAFT_KEY_PREFIX = "draft:";
 /** A draft is dropped this long after its last change. */
 export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
-/** Most repositories or models one reply lists. */
+/** Most repositories, models or profiles one reply lists. */
 export const DRAFT_LIST_MAX = 30;
 /** Characters of a description, and of a name or a quoted value, that a reply shows. */
 const DESCRIPTION_SHOWN = 300;
@@ -60,7 +66,13 @@ const StoredDraft = z.object({
   title: z.string().max(TASK_TITLE_MAX),
   description: z.string().max(TASK_MESSAGE_MAX),
   repos: S.repos,
+  /** The single model; not used while `profile` is set. */
   model: z.string().min(1),
+  /**
+   * The chosen model profile; `!create` reads it as stored then, the name is for saying that it was deleted. Without
+   * it the draft has a single model: there was no profile, or the draft was stored before drafts knew them.
+   */
+  profile: z.object({ id: z.string(), name: z.string() }).optional(),
   merge: S.merge,
   interventions: S.interventions,
   autoMergeFinal: S.autoMergeFinal,
@@ -68,6 +80,8 @@ const StoredDraft = z.object({
   /** The lists as last shown: the numbers the user sends mean those entries, whatever changed since. */
   repoList: z.array(TaskRepo).optional(),
   modelList: z.array(z.string()).optional(),
+  /** Ids of the profiles last shown; only one of this and `modelList` is that of the last model question. */
+  profileList: z.array(z.string()).optional(),
   question: z.enum([...FIELDS, "review"]).optional(),
   /** The open question was asked on its own: the review follows it, not the next question. */
   toReview: z.boolean().default(false),
@@ -82,8 +96,10 @@ const DraftState = StoredDraft.transform(({ question, toReview, ...draft }) => (
 type DraftState = z.infer<typeof DraftState>;
 
 type Problem = { field: Field; text: Line };
-/** A new value, or why it was refused, with the `models` the repeated question lists instead of all. */
-type Change = { set: Partial<DraftState> } | { error: Line; models?: string[] };
+/** What the repeated model question lists instead of all. */
+type Narrowed = { models?: string[]; profiles?: ModelProfileRow[] };
+/** A new value, or why it was refused. */
+type Change = { set: Partial<DraftState> } | ({ error: Line } & Narrowed);
 
 const MERGE_WORDS: Record<TaskSettings["merge"], string> = {
   auto: "the manager picks for each run",
@@ -113,6 +129,8 @@ const MEANING: Record<Field, string> = {
   automerge: "Whether the manager may merge the finished work into the default branch.",
   parallel: "How many runs may work at the same time.",
 };
+const PROFILE_MEANING = "The model profile of the task: which models its manager and its runs use.";
+const PROFILES_ARE_CHOSEN = "Here you choose a model profile, not a single model; profiles are managed on the web Settings page.";
 const REVIEW_HINT: RichText = [
   [
     ["⚠️ Nothing changed: this is the review, and no question is open."],
@@ -198,12 +216,50 @@ function repoName(repo: TaskRepo): Span {
   return code(`${repo.copy ? "copy:" : repo.host === "gitea" ? "gitea:" : ""}${clip(repo.github, NAME_SHOWN)}`);
 }
 
-/** What a task was created with, for its confirmation. */
-export function createdWith(settings: TaskSettings): Block {
+/** A profile name, stored or copied from a reply, as replies show it (`safe`), without the invisible breaks. */
+const profileKey = (name: string): string => clip(name.replaceAll("\u200b", ""), NAME_SHOWN);
+
+/** The manager's model and, per purpose, the fixed model or who picks it. */
+function purposeLines(profile: ModelProfileRow): Line[] {
+  return [
+    ["manager ", nameCode(profile.managerModel)],
+    ...MODEL_PURPOSES.map((p): Line => {
+      const model = profile[p.key];
+      return model === null ? [`${p.label.toLowerCase()}: manager picks`] : [`${p.label.toLowerCase()} `, nameCode(model)];
+    }),
+  ];
+}
+
+/** `ids` as code, at most `DRAFT_LIST_MAX` of them. */
+function idList(ids: string[]): Line {
+  const more = ids.length - DRAFT_LIST_MAX;
+  return [...ids.slice(0, DRAFT_LIST_MAX).flatMap((id, i) => (i === 0 ? [nameCode(id)] : [", ", nameCode(id)])), ...(more > 0 ? [` and ${more} more`] : [])];
+}
+
+/** A profile's name and models; `offered`: the models of the online runners, for a hint about others. */
+function profileBlock(profile: ModelProfileRow, offered: string[]): Block {
+  // The pool and the fixed models, as the policy enforces it; null: any model.
+  const allowed = allowedModels(profile);
+  const named = new Set([profile.managerModel, ...MODEL_PURPOSES.flatMap((p) => profile[p.key] ?? []), ...(allowed ?? [])]);
+  const missing = [...named].filter((id) => !offered.includes(id));
+  return [
+    [`profile ${quoted(profile.name)}`],
+    ...purposeLines(profile).map((l): Line => ["• ", ...l]),
+    ...(managerPicks(profile) ? [["• the manager picks from: ", ...(allowed === null ? ["any model"] : idList(allowed))]] : []),
+    ...(offered.length === 0
+      ? [["(Not checked: no online runner lists models.)"]]
+      : missing.length > 0
+        ? [["(No online runner offers ", ...idList(missing), " right now. Runs need a runner that does.)"]]
+        : []),
+  ];
+}
+
+/** What a task was created with, for its confirmation; `model`: the profile it took its models from. */
+export function createdWith(settings: TaskSettings, model?: Block): Block {
   const label = settings.repos.length === 1 ? "Repository" : "Repositories";
   return [
     [`${label}: `, ...settings.repos.flatMap((repo, i) => (i === 0 ? [repoName(repo)] : [", ", repoName(repo)]))],
-    ["Model: ", nameCode(settings.managerModels.model)],
+    ...(model ? labelled("Model", model) : [["Model: ", nameCode(settings.managerModels.model)]]),
   ];
 }
 
@@ -239,6 +295,21 @@ export class MatrixDrafts {
       return known.find((r) => sameChoice(r, repo)) ?? named;
     };
     return { ...draft, repos: draft.repos.map(check), ...(draft.repoList ? { repoList: draft.repoList.map(check) } : {}) };
+  }
+
+  /** The model profiles of the user who owns the tasks created here; no one else's are ever read. */
+  private profiles(): ModelProfileRow[] {
+    return listModelProfiles(this.deps, matrixTaskOwner(this.deps.config));
+  }
+
+  /** The profile a task created here starts with, if its owner has any. */
+  defaultProfile(): ModelProfileRow | undefined {
+    return this.profiles().find((p) => p.isDefault);
+  }
+
+  /** `profile` as a confirmation shows it. */
+  describeProfile(profile: ModelProfileRow): Block {
+    return profileBlock(profile, this.modelIds());
   }
 
   isOpen(roomId: string): boolean {
@@ -283,11 +354,13 @@ export class MatrixDrafts {
     }
     const { title, rest } = splitText(text);
     if (rest.length > TASK_MESSAGE_MAX) return line(`No draft was opened. ${tooLong("description", rest.length, TASK_MESSAGE_MAX)}`);
+    const preselected = this.defaultProfile();
     const draft: DraftState = {
       title,
       description: rest,
       repos: defaults.repos.map(reusable),
       model: defaults.managerModels.model,
+      profile: preselected && { id: preselected.id, name: preselected.name },
       merge: defaults.merge,
       interventions: defaults.interventions,
       autoMergeFinal: defaults.autoMergeFinal,
@@ -318,7 +391,7 @@ export class MatrixDrafts {
       return field ? this.goTo(roomId, { ...draft, toReview: true }, field, record) : REVIEW_HINT;
     }
     const change = this.change(draft, question, text);
-    if ("error" in change) return this.show(roomId, draft, record, [["⚠️ Not changed. ", ...change.error]], change.models);
+    if ("error" in change) return this.show(roomId, draft, record, [["⚠️ Not changed. ", ...change.error]], change);
     const next = { ...draft, ...change.set };
     // A title with more lines has answered the description too.
     const answered: Field[] = question === "title" && change.set.description !== undefined ? ["title", "description"] : [question];
@@ -364,7 +437,7 @@ export class MatrixDrafts {
    * The open question (or the review) below `head`. Stores the draft with the list the question shows; repeating a
    * question is no change of the draft, so only `goTo` extends its life.
    */
-  private show(roomId: string, draft: DraftState, record: (tx: Tx) => void, head?: Block, models?: string[]): RichText {
+  private show(roomId: string, draft: DraftState, record: (tx: Tx) => void, head?: Block, narrowed?: Narrowed): RichText {
     let text: RichText;
     let shown = draft;
     switch (draft.question) {
@@ -378,9 +451,16 @@ export class MatrixDrafts {
         break;
       }
       case "model": {
-        const ids = models ?? this.modelIds();
-        // Without any, the list shown before stays the one that numbers mean.
-        if (ids.length > 0) shown = { ...draft, modelList: ids.slice(0, DRAFT_LIST_MAX) };
+        const profiles = this.profiles();
+        if (profiles.length > 0) {
+          const listed = narrowed?.profiles ?? profiles;
+          shown = { ...draft, modelList: undefined, profileList: listed.slice(0, DRAFT_LIST_MAX).map((p) => p.id) };
+          text = this.questionText(draft, "model", this.profileOptions(draft, listed), PROFILE_MEANING);
+          break;
+        }
+        const ids = narrowed?.models ?? this.modelIds();
+        // Without any, the model list shown before stays the one that numbers mean.
+        shown = { ...draft, profileList: undefined, ...(ids.length > 0 ? { modelList: ids.slice(0, DRAFT_LIST_MAX) } : {}) };
         text = this.questionText(draft, "model", this.modelOptions(draft, ids));
         break;
       }
@@ -407,7 +487,7 @@ export class MatrixDrafts {
    * `!create [arg]`: the task to create, or why it cannot be, with the question of the field at fault open. The caller
    * removes the draft in the transaction that stores the task.
    */
-  taskBody(roomId: string, arg: string, record: (tx: Tx) => void): { body: CreateTaskBody } | { error: RichText } {
+  taskBody(roomId: string, arg: string, record: (tx: Tx) => void): { body: CreateTaskBody; model?: Block } | { error: RichText } {
     const defaults = this.defaults;
     if (!defaults) return { error: line(NO_TASK_SETTINGS) };
     const draft = this.get(roomId);
@@ -419,23 +499,30 @@ export class MatrixDrafts {
     }
     const problems = this.problems(draft);
     if (problems.length > 0) return { error: this.refusal(roomId, draft, problems, record) };
-    // With another manager model the task no longer follows the profile: its limits stay, its name would be wrong.
+    // As stored now; `problems` has refused a deleted one.
+    const profile = draft.profile && this.profiles().find((p) => p.id === draft.profile!.id);
+    // With another manager model the task no longer follows the config's profile: its limits stay, its name would be wrong.
     const { modelPolicy } = defaults;
+    const models = profile
+      ? taskModelsOf(profile)
+      : {
+          managerModels: { ...defaults.managerModels, model: draft.model },
+          ...(modelPolicy ? { modelPolicy: draft.model === defaults.managerModels.model ? modelPolicy : { ...modelPolicy, profile: undefined } } : {}),
+        };
     const parsed = CreateTaskBody.safeParse({
       title: draft.title,
       message: isVisible(draft.description) ? draft.description : draft.title,
       settings: {
         ...defaults,
         repos: draft.repos,
-        managerModels: { ...defaults.managerModels, model: draft.model },
-        ...(modelPolicy ? { modelPolicy: draft.model === defaults.managerModels.model ? modelPolicy : { ...modelPolicy, profile: undefined } } : {}),
+        ...models,
         merge: draft.merge,
         interventions: draft.interventions,
         autoMergeFinal: draft.autoMergeFinal,
         maxParallelRuns: draft.maxParallelRuns,
       },
     });
-    if (parsed.success) return { body: parsed.data };
+    if (parsed.success) return { body: parsed.data, model: profile && this.describeProfile(profile) };
     return {
       error: this.refusal(
         roomId,
@@ -536,25 +623,61 @@ export class MatrixDrafts {
     return { set: { repos } };
   }
 
+  private changeProfile(draft: DraftState, value: string, profiles: ModelProfileRow[]): Change {
+    const refuse = (why: Line, listed = profiles): Change => ({ error: why, profiles: listed });
+    const choose = ({ id, name }: ModelProfileRow): Change => ({ set: { profile: { id, name } } });
+    const needle = profileKey(value);
+    const lower = needle.toLowerCase();
+    // As with models: the name as written wins over one that differs in case.
+    const exact = profiles.filter((p) => profileKey(p.name) === needle);
+    const same = exact.length === 1 ? exact : profiles.filter((p) => profileKey(p.name).toLowerCase() === lower);
+    if (/^\d+$/.test(value)) {
+      const noNumber: Line = [`The list has no number ${safe(value, NAME_SHOWN)}.`];
+      // Without a shown list of profiles the number meant something else, also next to a profile of that name.
+      if (!draft.profileList) return refuse(noNumber);
+      const id = draft.profileList[Number(value) - 1];
+      if (id !== undefined) {
+        const listed = profiles.find((p) => p.id === id);
+        return listed ? choose(listed) : refuse([`The profile with number ${safe(value, NAME_SHOWN)} was deleted.`]);
+      }
+      // A name of digits; no partial match, or a wrong number would pick a profile like "GPT-4".
+      if (same.length === 0) return refuse(noNumber);
+    }
+    if (same.length === 0) {
+      // Part of a name must not turn a model id, or a reply to a list of models, into a profile.
+      if (this.modelIds().some((id) => id.toLowerCase() === lower)) return refuse([`${quoted(value)} is a model. ${PROFILES_ARE_CHOSEN}`]);
+      if (!draft.profileList) return refuse([`No profile is named ${quoted(value)}. ${PROFILES_ARE_CHOSEN} Choose one from this list.`]);
+    }
+    const matches = same.length > 0 ? same : profiles.filter((p) => profileKey(p.name).toLowerCase().includes(lower));
+    if (needle !== "" && matches.length === 1) return choose(matches[0]!);
+    if (needle === "" || matches.length === 0) return refuse([`No profile is named like ${quoted(value)}. ${PROFILES_ARE_CHOSEN}`]);
+    return refuse([`${quoted(value)} fits several profiles; choose one by its number.`], matches);
+  }
+
   private changeModel(draft: DraftState, value: string): Change {
+    const profiles = this.profiles();
+    if (profiles.length > 0) return this.changeProfile(draft, value, profiles);
+    // The reply was meant for a list of profiles: never read it as a model.
+    if (draft.profileList) return { error: ["There are no model profiles anymore, so choose a model."] };
+    const set = (model: string): Change => ({ set: { model, profile: undefined } });
     const ids = this.modelIds();
-    if (ids.includes(value)) return { set: { model: value } };
+    if (ids.includes(value)) return set(value);
     const refuse = (why: Line, models: string[]): Change => ({ error: why, models });
     const noModels = "No online runner lists models right now";
     if (/^\d+$/.test(value)) {
       const id = draft.modelList?.[Number(value) - 1];
-      if (id !== undefined && (ids.length === 0 || ids.includes(id))) return { set: { model: id } };
+      if (id !== undefined && (ids.length === 0 || ids.includes(id))) return set(id);
       if (ids.length === 0) return { error: [`${noModels}, so there is no number ${safe(value, NAME_SHOWN)}. Send the exact id of a model.`] };
       return refuse(id === undefined ? [`The list has no number ${safe(value, NAME_SHOWN)}.`] : ["No online runner offers ", nameCode(id), " anymore."], ids);
     }
     if (ids.length === 0) {
       if (/\s/.test(value) || value.length > NAME_SHOWN) return { error: [`${noModels}, and ${quoted(value)} is not a model id. Send the exact id.`] };
-      return { set: { model: value } };
+      return set(value);
     }
     const needle = value.toLowerCase();
     const same = ids.filter((id) => id.toLowerCase() === needle);
     const matches = same.length === 1 ? same : ids.filter((id) => id.toLowerCase().includes(needle));
-    if (matches.length === 1) return { set: { model: matches[0]! } };
+    if (matches.length === 1) return set(matches[0]!);
     return matches.length === 0
       ? refuse([`No online runner offers a model like ${quoted(value)}.`], ids)
       : refuse([`${quoted(value)} fits several models.`], matches);
@@ -608,6 +731,10 @@ export class MatrixDrafts {
       const text = this.repoError(repo);
       if (text !== null) problems.push({ field: "repo", text });
     }
+    const { profile } = draft;
+    if (profile && !this.profiles().some((p) => p.id === profile.id)) {
+      problems.push({ field: "model", text: [`the profile ${quoted(profile.name)} was deleted.`] });
+    }
     return problems;
   }
 
@@ -615,7 +742,8 @@ export class MatrixDrafts {
 
   /** All fields with their numbers and values, what is wrong with them, and how to go on. */
   private reviewText(draft: DraftState): RichText {
-    const others = this.defaults?.managerModels;
+    // A profile replaces the config's models.
+    const others = draft.profile ? undefined : this.defaults?.managerModels;
     const roles = [...(others?.smolModel === undefined ? [] : [["smol", others.smolModel]]), ...Object.entries(others?.modelRoles ?? {})];
     const problems = this.problems(draft);
     return [
@@ -635,7 +763,7 @@ export class MatrixDrafts {
   }
 
   /** One question; `options`: what can be chosen and how to reply. */
-  private questionText(draft: DraftState, field: Field, options: Block): RichText {
+  private questionText(draft: DraftState, field: Field, options: Block, meaning = MEANING[field]): RichText {
     const now: Block = field === "merge" || field === "answers" || field === "automerge" ? [[CHOICES[field].find((c) => c.is(draft))!.word]] : this.valueText(draft, field);
     const missing = field === "title" && draft.title === "";
     const controls: Line[] = [];
@@ -647,7 +775,7 @@ export class MatrixDrafts {
     if (!missing) controls.push([code("!create"), draft.toReview ? " creates the task" : " creates the task now, without more questions"]);
     controls.push([code("!discard"), " drops the draft"]);
     return [
-      [[{ bold: `${numberOf(field)}/${FIELDS.length} · ${labelOf(field)}` }], [MEANING[field]], ...labelled("Now", now)],
+      [[{ bold: `${numberOf(field)}/${FIELDS.length} · ${labelOf(field)}` }], [meaning], ...labelled("Now", now)],
       options,
       [controls.flatMap((c, i) => (i === 0 ? c : [" · ", ...c]))],
     ];
@@ -674,6 +802,11 @@ export class MatrixDrafts {
         return [[`${draft.repos.length} repositories`], ["• ", ...first!, " (the manager reads this one)"], ...more.map((r): Line => ["• ", ...r])];
       }
       case "model": {
+        if (draft.profile) {
+          const { id, name } = draft.profile;
+          const profile = this.profiles().find((p) => p.id === id);
+          return profile ? this.describeProfile(profile) : [[`profile ${quoted(name)} – deleted`]];
+        }
         const models = this.modelIds();
         const note =
           models.length === 0
@@ -738,11 +871,23 @@ export class MatrixDrafts {
     ];
   }
 
+  private profileOptions(draft: DraftState, profiles: ModelProfileRow[]): Block {
+    const shown = profiles.slice(0, DRAFT_LIST_MAX);
+    return [
+      ...shown.map((p, i): Line => [
+        `${i + 1}. ${safe(p.name, NAME_SHOWN)}${p.isDefault ? " (default)" : ""}${p.id === draft.profile?.id ? " (current)" : ""} – `,
+        ...purposeLines(p).flatMap((l, j) => (j === 0 ? l : [", ", ...l])),
+      ]),
+      ...(profiles.length > shown.length ? [[`… and ${profiles.length - shown.length} more; a part of the name finds them.`]] : []),
+      ["Reply with a number, a name or a unique part of one. Profiles are managed on the web Settings page."],
+    ];
+  }
+
   private modelOptions(draft: DraftState, ids: string[]): Block {
     if (ids.length === 0) return [["No online runner lists models right now. Reply with the exact id of a model; it is not checked."]];
     const shown = ids.slice(0, DRAFT_LIST_MAX);
     return [
-      ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), id === draft.model ? " (current)" : ""]),
+      ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), draft.profile === undefined && id === draft.model ? " (current)" : ""]),
       ...(ids.length > shown.length ? [[`… and ${ids.length - shown.length} more; a part of the id finds them.`]] : []),
       ["Reply with a number, an id or a unique part of one."],
     ];
