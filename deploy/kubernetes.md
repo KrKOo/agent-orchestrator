@@ -158,6 +158,19 @@ API server versions where WebSocket exec authorizes as `get`. No other resource 
 
 ## Hardening
 
+Sandbox processes run under `orch-guard`, a seccomp launcher in the sandbox image, on top of `RuntimeDefault`. It refuses
+the syscalls that profile forbids, plus `ptrace` and `process_vm_readv`/`process_vm_writev`, which the profile allows. The
+kernel then takes the guard's refusal instead of the runtime's, so an agent's attempt causes no seccomp audit entry and no
+AppArmor denial, and does not reach the `sys_enter` tracepoint. A monitor that hooks `sys_exit` (some eBPF agents) may
+still see the failed call. The guard needs no node setup. Debuggers, `strace` and LeakSanitizer
+(`ASAN_OPTIONS=detect_leaks=0`) do not work under it, in any sandbox, Docker ones included.
+
+- Update both the sandbox image (`sandboxImage`) and the runner: the runner starts every process through the guard, and
+  the image contains it. With an older image a run continues, and its log says that forbidden syscalls are not blocked.
+- Rebuild custom images built `FROM orch/sandbox-omp`. Other images can copy the static binary:
+  `COPY --from=orch/sandbox-omp:latest /usr/local/bin/orch-guard /usr/local/bin/orch-guard`.
+- An image for another architecture than its node's (emulation) cannot install the filter, and its runs fail.
+
 Restrict ingress to the runner pod to the runner's own egress pods (`orch.role=egress`,
 `app.kubernetes.io/managed-by=orch-runner`, `orch.runner=<runnerId>`) on the MCP and gateway ports; the chart's
 `runner-networkpolicy.yaml` does exactly that. Sandbox pods need no rule: their policy lets them reach only their

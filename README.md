@@ -137,6 +137,11 @@ inherit it). After updating a runner to this version, rebuild the images with `b
 `orch/sandbox-omp` builds have no `/home/agent` and fail at sandbox start, with the entrypoint's error in the run.
 Custom images not built from `orch/sandbox-omp` need `RUN mkdir -m 1777 /home/agent`.
 
+Every process in a sandbox runs under the image's `orch-guard`, which blocks the syscalls Kubernetes' `RuntimeDefault`
+profile forbids, and `ptrace`: `strace`, `gdb` and LeakSanitizer do not work. It needs both an updated runner and rebuilt
+images; with an image without it, the run log says that forbidden syscalls are not blocked. Details:
+[`deploy/kubernetes.md`](deploy/kubernetes.md#hardening).
+
 ## CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request, on pushes to `main` and on manual

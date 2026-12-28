@@ -87,11 +87,33 @@ RUN mkdir -m 1777 /home/agent
 COPY sandbox-guide.md /opt/orch/AGENTS.md
 COPY --chmod=755 orch-entry.sh /usr/local/bin/orch-entry
 
+# The seccomp launcher every process of a run is started through. Static, so custom images can copy it.
+COPY orch-guard.c /tmp/orch-guard.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -s -o /usr/local/bin/orch-guard /tmp/orch-guard.c && rm /tmp/orch-guard.c
+
+# Installed tools that only make syscalls the guard blocks explain that instead of failing with a bare EPERM. Diverted,
+# so a package upgrade in a derived image does not bring them back; the originals are dropped. Tools that are not
+# installed get no stub, since programs probe for some of them.
+COPY --chmod=755 blocked-tool.sh /usr/local/lib/orch/blocked-tool
+RUN mkdir -p /usr/lib/orch/diverted \
+ && for bin in /usr/bin/unshare /usr/bin/nsenter /usr/sbin/chroot /usr/bin/mount /usr/bin/umount /usr/sbin/pivot_root \
+      /usr/sbin/switch_root /usr/sbin/swapon /usr/sbin/swapoff /usr/bin/dmesg; do \
+      [ -e "$bin" ] || continue; \
+      diverted="/usr/lib/orch/diverted/${bin##*/}"; \
+      dpkg-divert --local --rename --divert "$diverted" --add "$bin" \
+        && rm "$diverted" && ln -s /usr/local/lib/orch/blocked-tool "$bin" || exit 1; \
+    done
+
 # Fail the build on a broken pin: every tool must run as an arbitrary non-root uid against the read-only installs,
 # behind the real entrypoint (which seeds the Rust home). Offline, so mise and rustup cannot quietly auto-install a
-# copy into the throwaway home instead (`RUN --network=none` would need BuildKit).
-RUN setpriv --reuid=4242 --regid=4242 --clear-groups env HOME=/tmp/check RUSTUP_HOME=/tmp/check/.rustup \
-      MISE_OFFLINE=1 RUSTUP_AUTO_INSTALL=0 orch-entry sh -euc ' \
+# copy into the throwaway home instead (`RUN --network=none` would need BuildKit). The tools run under the guard as in a
+# run, except in an emulated build (BuildKit sets both ARGs, and they differ): emulators cannot install the filter.
+ARG BUILDARCH
+ARG TARGETARCH
+RUN guard=/usr/local/bin/orch-guard \
+ && if [ "$BUILDARCH" != "$TARGETARCH" ]; then echo "emulated build: orch-guard is not checked" >&2; guard=; fi \
+ && setpriv --reuid=4242 --regid=4242 --clear-groups env HOME=/tmp/check RUSTUP_HOME=/tmp/check/.rustup \
+      MISE_OFFLINE=1 RUSTUP_AUTO_INSTALL=0 $guard orch-entry sh -euc ' \
       mise --version; node -v; npm -v; corepack --version; bun -v; \
       python3 -V; python3 -m pip --version; uv -V; go version; \
       cargo -V; rustc -V; cargo clippy -V; rustfmt -V; cargo binstall -V; rustup show active-toolchain; \
@@ -100,5 +122,20 @@ RUN setpriv --reuid=4242 --regid=4242 --clear-groups env HOME=/tmp/check RUSTUP_
  && rm -rf /tmp/check \
  && test -z "$(ls -A /home/agent)"
 
-ENTRYPOINT ["/usr/local/bin/orch-entry"]
+# Real denials, checked only here: Docker's default profile allows ptrace and process_vm_readv, so those two prove our
+# filter. All four calls are harmless should they get through.
+RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+      setpriv --reuid=4242 --regid=4242 --clear-groups /usr/local/bin/orch-guard /usr/bin/python3 -c 'import ctypes; \
+libc = ctypes.CDLL(None, use_errno=True); \
+calls = {"ptrace": (0, 0, 0, 0), "process_vm_readv": (0, 0, 0, 0, 0, 0), "unshare": (0,), "setns": (-1, 0)}; \
+got = {name: (getattr(libc, name)(*args), ctypes.get_errno()) for name, args in calls.items()}; \
+assert all(result == (-1, 1) for result in got.values()), got'; \
+    fi \
+ && for tool in unshare nsenter chroot mount umount; do \
+      code=0; "$tool" 2>/dev/null || code=$?; \
+      [ "$code" = 126 ] || { echo "$tool is not stubbed (exit $code)" >&2; exit 1; }; \
+    done
+
+# The guard outermost: it covers the entrypoint too and leaves no process of its own.
+ENTRYPOINT ["/usr/local/bin/orch-guard", "/usr/local/bin/orch-entry"]
 CMD ["sleep", "infinity"]
