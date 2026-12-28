@@ -9,13 +9,16 @@ import { chatSession, InterventionComposer, InterventionStart } from "../compone
 import { KindIcon, StatusIcon } from "../components/icons";
 import { HarnessModelPickers } from "../components/ModelPickers";
 import { PermissionPanel } from "../components/PermissionPanel";
+import { RunModelList } from "../components/RunModelList";
 import { RunParameters } from "../components/RunParameters";
 import { StepInput } from "../components/StepInput";
+import { StepModels } from "../components/StepModels";
 import { KIND_LABEL } from "../components/StepPanel";
 import { SubagentTranscript } from "../components/Subagents";
 import { StepResult, Transcript } from "../components/Transcript";
 import { useToast } from "../components/Toast";
 import { branchUrl, isGitea, pullNumber, pullUrl, repoUrl, workspaceLabel } from "../gitHost";
+import { runModels } from "../runModels";
 import { runParameters } from "../runParameters";
 import { applyRunEvents, emptyStep, initialRunViewState, type LogLine, type SubagentView, unreportedGateMessage } from "../runState";
 import { pendingRequest } from "../runRequests";
@@ -574,6 +577,7 @@ function RunViewInner({ runId }: { runId: string }) {
                         <span className="step-id">{s.id}</span>
                         {row?.startedAt && <span className="muted">{formatDuration(row.startedAt, row.finishedAt)}</span>}
                       </span>
+                      <StepModels step={s} harness={run.definition.harness} />
                     </span>
                   </button>
                   {loop && (
@@ -653,6 +657,7 @@ function RunViewInner({ runId }: { runId: string }) {
                   <h3>{selectedDef.name}</h3>
                   <span className="step-id">{selectedDef.id}</span>
                   <span className="muted small step-header-kind">{KIND_LABEL[selectedDef.kind]}</span>
+                  <StepModels step={selectedDef} harness={run.definition.harness} />
                   <span className="grow" />
                   <button type="button" className="btn small" title="Go to what this step was given" onClick={showInput}>
                     Input
@@ -957,22 +962,12 @@ function RunModels({ run, status }: { run: RunDetail["run"]; status: RunStatus }
     },
     onError: (err) => toast(errorMessage(err), { kind: "error" }),
   });
-  const roles: [string, string][] = [
-    ["default", saved.model],
-    ["smol", saved.smolModel ?? saved.model],
-    ...Object.entries(saved.modelRoles ?? {}),
-  ];
   return (
     <div className="detail-row">
       <span className="detail-label">Models</span>
       {draft === null ? (
         <div className="run-models">
-          {roles.map(([role, model]) => (
-            <div key={role} className="row gap-tight">
-              <span className="muted">{role}</span>
-              <span className="mono">{model}</span>
-            </div>
-          ))}
+          <RunModelList models={runModels(saved)} />
           {status !== "succeeded" && (
             <div>
               <button type="button" className="btn small" onClick={() => setDraft(saved)}>

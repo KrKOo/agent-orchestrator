@@ -652,5 +652,5 @@ test("manager tools start no run on a copy that is not ready", async () => {
   gate.open();
   await deps.copies.idle();
   await expect(tool({ name: "start_run", args: { flowId: "missing" } })).rejects.toThrow(/failed: <untrusted_pr_text>/);
-  expect(await tool({ name: "start_run", args: { flowId: "copy" } })).toEqual({ runId: expect.any(String) });
+  expect(await tool({ name: "start_run", args: { flowId: "copy" } })).toMatchObject({ runId: expect.any(String) });
 });

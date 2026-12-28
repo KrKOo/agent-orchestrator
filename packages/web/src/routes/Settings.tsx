@@ -1,10 +1,11 @@
-// Settings: access tokens for the server's MCP endpoint. Creation lives in a modal; the token is shown once there,
+// Settings: the user's model profiles, and access tokens for the server's MCP endpoint. Creation lives in a modal; the token is shown once there,
 // already filled into the connection snippets. With auth mode `none` the endpoint is open, so there is nothing to create.
 import { type CreateMcpTokenResponse, MCP_TOKEN_NAME_MAX, type McpTokenRow } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
+import { ModelProfiles } from "../components/ModelProfiles";
 import { useToast } from "../components/Toast";
 import { claudeCodeCommand, mcpEndpoint, mcpJsonConfig } from "../mcpSnippets";
 import { CopyField, CopySnippet, EmptyState, Modal, PageHeader, RelativeTime, Skeleton, useConfirm, useNow, usePageTitle } from "../ui";
@@ -19,6 +20,7 @@ export function Settings() {
   return (
     <div className="page">
       <PageHeader title="Settings" />
+      <ModelProfiles />
       <section>
         <h3>MCP access</h3>
         <div className="settings-intro">

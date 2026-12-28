@@ -1,6 +1,7 @@
 // The stored documents tool results are cut from. A cut marker names one of these sources, and `read_text` loads it
 // again the same way, so both see the same value as long as it is unchanged.
-import type { RunDetail } from "@orch/protocol";
+import { type ModelProfileRow, type RunDetail, taskModelsOf } from "@orch/protocol";
+import { getModelProfile } from "../model-profile-ops";
 import { runEventsAfter, runDetail } from "../run-queries";
 import { getFlow } from "../flow-ops";
 import { handoffPatch, HandoffError, taskHandoff } from "../handoff";
@@ -21,6 +22,7 @@ export const SOURCES = {
   handoff: (taskId: string, upstream: string) => path("tasks", taskId, "handoff", upstream),
   patch: (taskId: string, upstream: string) => path("tasks", taskId, "patch", upstream),
   runner: (id: string) => path("runners", id),
+  modelProfile: (id: string) => path("model-profiles", id),
   catalog: "catalog",
 };
 
@@ -56,6 +58,11 @@ export function taskDocument({ deps }: UserToolContext, id: string) {
   const task = deps.tasks.get(id);
   if (!task) throw new UserToolError("Task not found");
   return taskRow(task);
+}
+
+/** A profile of the caller, with what a task takes from it. */
+export function modelProfileDocument(profile: ModelProfileRow) {
+  return { ...profile, taskModels: taskModelsOf(profile) };
 }
 
 export function catalogDocument({ deps }: UserToolContext) {
@@ -108,6 +115,8 @@ export async function loadDocument(ctx: UserToolContext, source: string): Promis
         return (await patchDocument(ctx, id, name)).patch;
       case "runners":
         return listRunners(deps).find((r) => r.id === id);
+      case "model-profiles":
+        return modelProfileDocument(unwrap(getModelProfile(deps, ctx.user?.id ?? null, id)).profile);
       case "catalog":
         return catalogDocument(ctx);
       default:

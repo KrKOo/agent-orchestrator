@@ -38,7 +38,11 @@ export class HarnessModelState {
   /** Role models the ACP process read at start, and its session's live main model; null without a process. */
   private process: { roles: Map<string, string>; default: string } | null = null;
 
-  constructor(initial: HarnessModels) {
+  /** `strict`: the run's `AssignedRun.strictModels`, which the config files are written with. */
+  constructor(
+    initial: HarnessModels,
+    private readonly strict = false,
+  ) {
     this.current = initial;
   }
 
@@ -47,8 +51,8 @@ export class HarnessModelState {
    * works towards (read once, since `current` may move on while it awaits).
    */
   plan(offered: (id: string) => boolean, target: HarnessModels = this.current): ModelPlan {
-    const want = harnessRoleModels(target);
-    const files = this.files !== null && (this.filesStale || !sameRoles(harnessRoleModels(this.files), want));
+    const want = harnessRoleModels(target, this.strict);
+    const files = this.files !== null && (this.filesStale || !sameRoles(harnessRoleModels(this.files, this.strict), want));
     if (!this.process) return { files, restart: false };
     const otherRoles = !sameRoles(this.process.roles, want, "default");
     const defaultChanged = this.process.default !== target.model;
@@ -78,6 +82,6 @@ export class HarnessModelState {
    */
   processStarted(sessionModel: string | undefined): void {
     const loaded = this.files ?? this.current;
-    this.process = { roles: harnessRoleModels(loaded), default: sessionModel ?? loaded.model };
+    this.process = { roles: harnessRoleModels(loaded, this.strict), default: sessionModel ?? loaded.model };
   }
 }

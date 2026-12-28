@@ -4,6 +4,7 @@ import {
   copyKey,
   type GiteaInfo,
   integrationKey,
+  type RunRow,
   storedIntegrationKey,
   TASK_MESSAGE_MAX,
   type TaskMessage,
@@ -18,8 +19,10 @@ import { Link, useParams } from "react-router";
 import { api, errorMessage } from "../api";
 import { LongText } from "../components/LongText";
 import { TakeToGitHub } from "../components/TakeToGitHub";
+import { TaskModelFacts } from "../components/TaskModelFacts";
 import { useToast } from "../components/Toast";
 import { githubRepoUrl, pullUrl, repoUrl } from "../gitHost";
+import { modelsSummary, modelsTitle, runModels } from "../runModels";
 import { applyTaskItems, childRuns, childRunsOf, initialTaskState, managerTail, type TaskState } from "../taskState";
 import {
   Collapsible,
@@ -205,6 +208,16 @@ function RepoEntry({
         </button>
       )}
     </li>
+  );
+}
+
+/** The run's models on one line; all of them in the tooltip. */
+function RunModelsLine({ run }: { run: RunRow }) {
+  const models = runModels(run.definition.harness);
+  return (
+    <div className="task-run-models muted small" title={modelsTitle(models)}>
+      {modelsSummary(models)}
+    </div>
   );
 }
 
@@ -424,6 +437,7 @@ function TaskViewInner({ taskId }: { taskId: string }) {
                     <Link to={`/runs/${r.id}`}>
                       <StatusChip status={r.status} /> {r.name ?? r.flowName}
                     </Link>
+                    <RunModelsLine run={r} />
                     {r.interventionHandler === "manager" && <span className="tag">handled by manager</span>}
                     {r.error && <div className="cell-error small" title={r.error}>{r.error}</div>}
                   </li>
@@ -442,9 +456,8 @@ function TaskViewInner({ taskId }: { taskId: string }) {
               <dd>{task.settings.autoMergeFinal ? "yes" : "no"}</dd>
               <dt>Max parallel runs</dt>
               <dd>{task.settings.maxParallelRuns}</dd>
-              <dt>Manager model</dt>
-              <dd className="mono">{task.settings.managerModels.model}</dd>
             </dl>
+            <TaskModelFacts task={task} onChanged={() => void detail.refetch()} />
           </section>
           <section>
             <h4>Repositories</h4>

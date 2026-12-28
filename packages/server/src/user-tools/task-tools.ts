@@ -57,7 +57,7 @@ export const TASK_TOOLS = [
   }),
   defineTool({
     name: "create_task",
-    description: "Create a task: a chat with a manager agent that plans the work and starts runs for it. The manager starts on the first message.",
+    description: "Create a task: a chat with a manager agent that plans the work and starts runs for it. The manager starts on the first message. To use a model profile, put the fields of its taskModels (list_model_profiles) into settings.",
     webMethods: ["createTask"],
     complete: ["settings"],
     args: CreateTaskBody,
@@ -66,11 +66,11 @@ export const TASK_TOOLS = [
   defineTool({
     name: "update_task",
     description:
-      "Rename a task, replace its settings, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full.",
+      "Rename a task, replace its settings, change only its models, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full. models switches the model profile: pass taskModels of list_model_profiles.",
     // Archiving a task or marking it done stops its manager.
     destructive: true,
     webMethods: ["updateTask"],
-    complete: ["settings"],
+    complete: ["settings", "models"],
     args: UpdateTaskBody.extend({ taskId: TaskId }),
     run: ({ deps }, { taskId, ...body }) => {
       const task = deps.tasks.update(taskId, body);

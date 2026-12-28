@@ -1,6 +1,7 @@
 import { type HarnessModels, type ModelEntry, MODEL_ROLE_BINDING_PREFIX, MODEL_ROLE_LABELS } from "@orch/protocol";
 import { Plus, X } from "lucide-react";
 import type { ReactNode } from "react";
+import { poolWith } from "../modelProfiles";
 
 /** Model ids grouped by provider for an `<optgroup>` select. */
 function groupByProvider(models: ModelEntry[]): [string, ModelEntry[]][] {
@@ -69,10 +70,74 @@ export function ModelSelect({
           )}
         </>
       ) : (
-        <input className="mono" value={value} onChange={(e) => onChange(e.target.value)} placeholder="provider/model" />
+        <input className="mono" value={value} onChange={(e) => onChange(e.target.value)} placeholder={emptyLabel === undefined ? "provider/model" : `${emptyLabel}, or provider/model`} />
       )}
       {extra}
     </label>
+  );
+}
+
+/**
+ * Picks several models: the runners' models as checkboxes, plus ids added by hand (also ones no longer advertised).
+ * `typed` is the text of the "add" field; the parent holds it, so that saving does not lose an id not added yet.
+ */
+export function ModelListPicker({
+  value,
+  models,
+  typed,
+  onType,
+  onChange,
+}: {
+  value: string[];
+  models: ModelEntry[];
+  typed: string;
+  onType: (text: string) => void;
+  onChange: (ids: string[]) => void;
+}) {
+  const others = value.filter((id) => !models.some((m) => m.id === id)).map((id) => ({ id, name: id }));
+  const add = () => {
+    if (typed.trim() === "") return;
+    onChange(poolWith(value, typed));
+    onType("");
+  };
+  return (
+    <div className="model-list">
+      <div className="model-list-options">
+        {[...groupByProvider(models), ...(others.length > 0 ? [["not offered right now", others] as const] : [])].map(([group, entries]) => (
+          <div key={group} role="group" aria-label={group}>
+            <div className="small muted">{group}</div>
+            {entries.map((m) => (
+              <label key={m.id} className="check">
+                <input
+                  type="checkbox"
+                  checked={value.includes(m.id)}
+                  onChange={(e) => onChange(e.target.checked ? [...value, m.id] : value.filter((id) => id !== m.id))}
+                />
+                {modelLabel(m)}
+              </label>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="row gap">
+        <input
+          className="mono grow"
+          aria-label="Add a model by its id"
+          placeholder="provider/model"
+          value={typed}
+          onChange={(e) => onType(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter adds the model; it must not submit the surrounding form.
+            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            add();
+          }}
+        />
+        <button type="button" className="btn small" disabled={typed.trim() === ""} onClick={add}>
+          Add
+        </button>
+      </div>
+    </div>
   );
 }
 

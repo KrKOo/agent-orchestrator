@@ -94,6 +94,12 @@ export const AssignedRun = z.object({
   /** Workspace and push overrides of task child runs (see `RunOverrides`). */
   overrides: RunOverrides.optional(),
   /**
+   * The run's task has a model policy: the harness must not choose models of its own, neither for an unset review role
+   * (`modelRoles.slow`, which then uses `model`) nor when one of the run's models fails. Stripped by older runners, which
+   * leave both to the harness.
+   */
+  strictModels: z.boolean().optional(),
+  /**
    * Last `run.pushed` of the run: what it left on its own branch. A retry from step 0 may land on a runner without
    * the previous attempt's run dir, and needs the sha as the lease for replacing that branch.
    */

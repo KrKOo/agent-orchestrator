@@ -5,6 +5,7 @@ import { Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, errorMessage } from "../api";
+import { shortModel } from "../runModels";
 import { RUNS_TABS, filterStatuses, parseRunsFilter, runsFilterSearch, type RunsFilter, type RunsTab } from "../runsFilter";
 import {
   EmptyState,
@@ -206,6 +207,10 @@ export function Runs() {
                         {r.flowName}
                       </Link>{" "}
                       <span className="muted">v{r.flowVersion}</span>
+                      <span className="muted">
+                        {" "}
+                        · {shortModel(r.definition.harness.model)}
+                      </span>
                       {r.taskId && (
                         <Link to={`/tasks/${r.taskId}`} className="cell-task" title="Part of a task — its manager started this run">
                           {" "}

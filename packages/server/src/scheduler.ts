@@ -6,7 +6,7 @@ import { schema } from "./db";
 import { DEFAULT_MAX_CONCURRENT_PER_REPO } from "./config";
 import type { RunService } from "./runs";
 
-const { runs, runSteps, runners } = schema;
+const { runs, runSteps, runners, tasks } = schema;
 
 /** A runner counts as online while connected and seen within this window. */
 export const ONLINE_WINDOW_MS = 45_000;
@@ -257,6 +257,10 @@ export class Scheduler {
               .all()
               .map((s) => ({ stepId: s.stepId, output: s.output ?? "", ...(s.structured === null ? {} : { structured: s.structured }) }))
           : undefined;
+      const settings =
+        run.role === "worker" && run.taskId !== null
+          ? db.select({ settings: tasks.settings }).from(tasks).where(eq(tasks.id, run.taskId)).get()?.settings
+          : undefined;
       const sent = hub.sendToRunner(target.id, {
         t: "job.assign",
         run: {
@@ -269,6 +273,7 @@ export class Scheduler {
           ...(prior !== undefined ? { seqFrom: this.runService.maxSeq(run.id) + 1 } : {}),
           ...(run.role === "manager" && run.taskId !== null && context !== null ? { manager: { taskId: run.taskId, context } } : {}),
           ...(run.role === "worker" && run.overrides !== null ? { overrides: run.overrides } : {}),
+          ...(settings?.modelPolicy !== undefined ? { strictModels: true } : {}),
           ...(run.pushedHead !== null ? { pushedHead: run.pushedHead } : {}),
           // Agent naming happens on the runner (it owns the model gateway) before step 1; retried
           // runs re-include it only while the name is still missing — first `run.name` wins.

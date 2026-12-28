@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type { TaskRepo } from "@orch/protocol";
+import type { ModelProfileBody, TaskRepo } from "@orch/protocol";
 import { eq, like } from "drizzle-orm";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixService } from "../src/matrix";
 import { DRAFT_LIST_MAX, DRAFT_TTL_MS } from "../src/matrix-draft";
+import { createModelProfile, deleteModelProfile, setDefaultModelProfile, updateModelProfile } from "../src/model-profile-ops";
 import { addTask, caps, connectRunner } from "./helpers";
 import { ALICE, ROOM, setup } from "./matrix-helpers";
 
@@ -131,6 +132,22 @@ describe("Matrix task drafts", () => {
     const [task] = deps.tasks.list(false);
     expect(task!.settings).toEqual(deps.config.matrix!.taskSettings!);
     expect(deps.tasks.messages(task!.id)[0]!.text).toBe("It fails.\nSee the logs.");
+  });
+
+  test("a model policy of the config stays; its profile name only while the manager model is the profile's", async () => {
+    const limits = { implementation: "openai/impl", review: null, light: null, pool: [MODEL] };
+    const modelPolicy = { profile: { id: "1", name: "Daily" }, ...limits };
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy } });
+    offerModels(deps, [MODEL, "openai/gpt-5"]);
+    await say("!new Keep it");
+    await say("!create");
+    expect(deps.tasks.list(false).find((t) => t.title === "Keep it")!.settings.modelPolicy).toEqual(modelPolicy);
+    await openReview(say);
+    await edit(say, "model", "openai/gpt-5");
+    await say("!create");
+    const { settings } = deps.tasks.list(false).find((t) => t.title === "X")!;
+    expect(settings.managerModels.model).toBe("openai/gpt-5");
+    expect(settings.modelPolicy).toEqual(limits);
   });
 
   test("!skip keeps every default but not a missing title; !create asks for that too", async () => {
@@ -805,5 +822,280 @@ describe("draft errors and durability", () => {
     expect(stored(deps)).toBeUndefined();
     // The shortcut's text is the new task's first message, and not also one to its manager.
     expect(deps.tasks.list(true).map((t) => deps.tasks.messages(t.id).map((m) => m.text))).toEqual(body === "!discard" ? [] : [[body]]);
+  });
+});
+
+describe("model profiles", () => {
+  const RULES = { implementation: null, review: null, light: null, pool: null };
+  const add = (deps: AppDeps, name: string, over: Partial<ModelProfileBody> = {}, owner: string | null = null) =>
+    createModelProfile(deps, owner, { name, managerModel: `p/${name.toLowerCase().replaceAll(" ", "-")}`, ...RULES, ...over });
+  const chosen = (deps: AppDeps) => (stored(deps)!.profile as { name: string } | undefined)?.name;
+  const only = (deps: AppDeps) => {
+    const all = deps.tasks.list(true);
+    expect(all).toHaveLength(1);
+    return all[0]!;
+  };
+
+  test("the default is preselected, !skip keeps it, and the task takes its models", async () => {
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy: { ...RULES, implementation: "p/config" } } });
+    add(deps, "Other");
+    const daily = add(deps, "Daily", { review: "p/rev", pool: ["p/a"] });
+    setDefaultModelProfile(deps, null, daily.id);
+    offerModels(deps, ["p/daily", "p/a"]);
+    const list = await openAt(say, "model");
+    expect(list).toContain("1. Other – manager p/other, implementation: manager picks");
+    expect(list).toContain("2. Daily (default) (current) – manager p/daily");
+    expect(list).toContain("review p/rev");
+    const [next] = await say("!skip");
+    expect(next).toContain("5/8 · Merge");
+    for (let i = 0; i < 3; i++) await say("!skip");
+    const [review] = await say("!skip");
+    for (const part of ['4. Model: profile "Daily"', "• manager p/daily", "• implementation: manager picks", "• review p/rev", "• light subtasks: manager picks", "picks from: p/a, p/rev", "No online runner offers p/rev"]) {
+      expect(review).toContain(part);
+    }
+    expect(review).not.toMatch(/\b(smol|slow|plan)\b/);
+    const [created] = await say("!create");
+    expect(created).toContain('Model: profile "Daily"');
+    const { settings } = only(deps);
+    expect(settings.managerModels).toEqual({ model: "p/daily" });
+    expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, review: "p/rev", pool: ["p/a"] });
+  });
+
+  test("picked by number, exact name or unique part; ambiguous, unknown and model ids are refused", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const ids = ["Fast and cheap", "Fast", "Careful", "Twin", "Twin", "Case", "case"].map((name) => add(deps, name).id);
+    const chosenId = () => (stored(deps)!.profile as { id: string }).id;
+    offerModels(deps, [MODEL]);
+    await openReview(say);
+    await edit(say, "model", "3");
+    expect(chosen(deps)).toBe("Careful");
+    await edit(say, "model", "FAST");
+    expect(chosen(deps)).toBe("Fast");
+    await edit(say, "model", "cheap");
+    expect(chosen(deps)).toBe("Fast and cheap");
+    // As written wins over another case; neither as written is ambiguous.
+    await edit(say, "model", "case");
+    expect(chosenId()).toBe(ids[6]!);
+    await edit(say, "model", "Case");
+    expect(chosenId()).toBe(ids[5]!);
+    expect(await edit(say, "model", "CASE")).toContain("fits several profiles");
+    await say("!skip");
+
+    const ambiguous = await edit(say, "model", "as");
+    expect(ambiguous).toContain("fits several profiles");
+    expect(ambiguous.match(/^\d+\. [^–]+/gm)).toEqual(["1. Fast and cheap (default) ", "2. Fast ", "3. Case (current) ", "4. case "]);
+    // Numbers are those of the narrowed list.
+    await say("2");
+    expect(chosen(deps)).toBe("Fast");
+    expect(await edit(say, "model", "Twin")).toContain("fits several profiles");
+    await say("2");
+    expect(chosenId()).toBe(ids[4]!);
+    for (const bad of [MODEL, "nope", "9"]) {
+      const reply = bad === MODEL ? await edit(say, "model", bad) : (await say(bad))[0]!;
+      expect(reply).toContain("Not changed");
+      expect(reply).toContain("7. case");
+      if (bad !== "9") expect(reply).toContain("managed on the web Settings page");
+    }
+    expect(chosenId()).toBe(ids[4]!);
+  });
+
+  test("a reply to a list of models picks a profile only by its full name", async () => {
+    const { deps, say } = setup({ taskSettings });
+    offerModels(deps, ["openai/gpt-5"]);
+    await openAt(say, "model");
+    add(deps, "Other");
+    add(deps, "GPT-5 cheap");
+    const [stale] = await say("gpt-5");
+    expect(stale).toContain("Not changed");
+    expect(stale).toContain("2. GPT-5 cheap");
+    expect(chosen(deps)).toBeUndefined();
+    // Now the profiles were shown.
+    await say("gpt-5");
+    expect(chosen(deps)).toBe("GPT-5 cheap");
+
+    await say("!discard");
+    for (const profile of deps.db.select().from(schema.modelProfiles).all()) deleteModelProfile(deps, null, profile.id);
+    await openAt(say, "model");
+    add(deps, "Other");
+    add(deps, "Careful");
+    await say("careful");
+    expect(chosen(deps)).toBe("Careful");
+  });
+
+  test("a number sent to a list of models is not a profile's name", async () => {
+    const { deps, say } = setup({ taskSettings });
+    offerModels(deps, ["a/1", "b/2"]);
+    await openAt(say, "model");
+    add(deps, "Zero");
+    add(deps, "1");
+    const [reply] = await say("1");
+    expect(reply).toContain("no number 1");
+    expect(reply).toContain("2. 1 – ");
+    expect(chosen(deps)).toBeUndefined();
+    // Now it means the list of profiles.
+    await say("1");
+    expect(chosen(deps)).toBe("Zero");
+  });
+
+  test("a name is copied back as shown, without the marks that reorder text", async () => {
+    const { deps, say, sent } = setup({ taskSettings });
+    add(deps, "Other");
+    add(deps, "Fast\u200e x");
+    await openAt(say, "model");
+    const shown = /^2\. (.+?) – /m.exec(sent.at(-1)!.body)![1]!;
+    expect(shown).toBe("Fast x");
+    await say(shown);
+    expect(chosen(deps)).toBe("Fast\u200e x");
+  });
+
+  test("a model id is refused unless a profile has exactly that name", async () => {
+    const { deps, say } = setup({ taskSettings });
+    offerModels(deps, ["openai/gpt-5"]);
+    add(deps, "Daily");
+    const similar = add(deps, "openai/gpt-5 cheap");
+    await openReview(say);
+    const reply = await edit(say, "model", "OpenAI/GPT-5");
+    expect(reply).toContain("is a model");
+    expect(reply).toContain("managed on the web Settings page");
+    expect(chosen(deps)).toBe("Daily");
+    updateModelProfile(deps, null, similar.id, { ...RULES, name: "openai/gpt-5", managerModel: "p/m" });
+    await say("openai/gpt-5");
+    expect(chosen(deps)).toBe("openai/gpt-5");
+  });
+
+  test("a number means the list as last shown", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const first = add(deps, "One");
+    add(deps, "Two");
+    await openAt(say, "model");
+    deleteModelProfile(deps, null, first.id);
+    expect((await say("1"))[0]).toContain("number 1 was deleted");
+    // The repeated question showed the new list.
+    add(deps, "Three");
+    await say("1");
+    expect(chosen(deps)).toBe("Two");
+  });
+
+  test("!create takes the profile as stored then; a deleted one creates nothing", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const keep = add(deps, "Keep");
+    const gone = add(deps, "Gone");
+    await openAt(say, "model");
+    await say("Gone");
+    deleteModelProfile(deps, null, gone.id);
+    const [refused] = await say("!create");
+    expect(refused).toContain("not created");
+    expect(refused).toContain('the profile "Gone" was deleted');
+    expect(refused).toContain("4/8 · Model");
+    expect(deps.tasks.list(true)).toHaveLength(0);
+    // Left as it is, it stays refused.
+    expect((await say("!skip"))[0]).not.toContain("Ready to create");
+    await say("!create");
+    expect(deps.tasks.list(true)).toHaveLength(0);
+    await say("Keep");
+    updateModelProfile(deps, null, keep.id, { ...RULES, name: "Renamed", managerModel: "p/new", implementation: "p/impl" });
+    await say("!skip");
+    await say("!create");
+    const { settings } = only(deps);
+    expect(settings.managerModels).toEqual({ model: "p/new" });
+    expect(settings.modelPolicy).toMatchObject({ profile: { name: "Renamed" }, implementation: "p/impl" });
+  });
+
+  test("when all profiles are deleted, a reply to their list is not taken as a model", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const gone = add(deps, "Gone");
+    await openAt(say, "model");
+    deleteModelProfile(deps, null, gone.id);
+    expect((await say("Gone"))[0]).toContain("no model profiles anymore");
+    offerModels(deps, [MODEL, "p/single"]);
+    // The draft still holds the deleted profile, so no model is the current one.
+    const [refused] = await say("!create");
+    expect(refused).toContain(`1. ${MODEL}`);
+    expect(refused).not.toContain("(current)");
+    await say("p/single");
+    await say("!create");
+    const { settings } = only(deps);
+    expect(settings.managerModels.model).toBe("p/single");
+    expect(settings.modelPolicy).toBeUndefined();
+  });
+
+  test.each([
+    ["none", {}, null, "password"],
+    ["password", { auth: { mode: "password", username: "admin", password: "correct horse battery", sessionSecret: "s".repeat(32) } }, "password", null],
+    [
+      "github",
+      {
+        publicUrl: "https://orch.example.com",
+        auth: { mode: "github", allowedLogins: ["alice"], sessionSecret: "s".repeat(32) },
+        github: { kind: "app", appId: 1, privateKeyPath: "/nonexistent.pem", clientId: "cid", clientSecret: "csecret", webhookSecret: "whsec" },
+      },
+      null,
+      "1001",
+    ],
+  ])("with auth %s only the profiles of the task's owner are offered", async (mode, config, owner, other) => {
+    const { deps, say } = setup({ taskSettings }, config, { configured: false, tokenFor: async () => "x" });
+    expect(deps.config.auth.mode).toBe(mode as "none");
+    add(deps, "Theirs", {}, other);
+    add(deps, "Mine", {}, owner);
+    const list = await openAt(say, "model");
+    expect(list).toContain("1. Mine (default)");
+    expect(list).not.toContain("Theirs");
+    for (const name of ["Theirs", "2"]) {
+      const [reply] = await say(name);
+      expect(reply).toContain("Not changed");
+      expect(reply).not.toContain("p/theirs");
+    }
+  });
+
+  test("a draft stored without a profile keeps its model until the question is answered", async () => {
+    const { deps, say } = setup({ taskSettings });
+    await say("!new Old");
+    add(deps, "Daily");
+    await say("!create");
+    expect(only(deps).settings.managerModels).toEqual(taskSettings.managerModels);
+    expect(only(deps).settings.modelPolicy).toBeUndefined();
+
+    await say("!new X");
+    const { profile: _, ...old } = stored(deps)!;
+    putDraft(deps, JSON.stringify({ ...old, question: "model", modelList: ["p/listed"] }));
+    // A number right after the upgrade means the list of models shown before it, never a profile.
+    expect((await say("1"))[0]).toContain("Not changed");
+    expect(chosen(deps)).toBeUndefined();
+    expect((await say("!new"))[0]).toContain(`Now: ${MODEL}`);
+    // The old list of models means nothing anymore.
+    expect((await say("2"))[0]).toContain("no number 2");
+    await say("1");
+    expect(chosen(deps)).toBe("Daily");
+  });
+
+  test("without profiles the plain-text shortcut takes the config's settings, its model policy included", async () => {
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy: { ...RULES, implementation: "p/config" } } });
+    await say("Add dark mode");
+    expect(only(deps).settings).toEqual(deps.config.matrix!.taskSettings!);
+    expect(only(deps).settings.modelPolicy).toEqual({ ...RULES, implementation: "p/config" });
+  });
+
+  test("the plain-text shortcut takes the default profile", async () => {
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy: { ...RULES, implementation: "p/config" } } });
+    const daily = add(deps, "Daily", { light: "p/light" });
+    const [reply] = await say("Add dark mode");
+    expect(reply).toContain('Model: profile "Daily"');
+    const { settings } = only(deps);
+    expect(settings.managerModels).toEqual({ model: "p/daily", smolModel: "p/light" });
+    expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, light: "p/light" });
+  });
+
+  test("profile names cannot mention anyone or make links, and can be copied back", async () => {
+    const { deps, say, sent } = setup({ taskSettings });
+    add(deps, "@room http://x.io", { managerModel: "p/m" });
+    add(deps, "Other");
+    await openAt(say, "model");
+    const shown = sent.at(-1)!.body;
+    expect(shown).not.toContain("@room");
+    expect(shown).not.toContain("http://x.io");
+    await say("Other");
+    await say("!back");
+    await say(/^1\. (.+?) \(default\)/m.exec(shown)![1]!);
+    expect(chosen(deps)).toBe("@room http://x.io");
   });
 });
