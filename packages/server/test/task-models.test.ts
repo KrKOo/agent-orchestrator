@@ -1196,8 +1196,8 @@ describe("task model profile switch on a live manager", () => {
     const call = client(deps);
     const { taskId, managerRunId, link, nextRpc } = await liveTask(deps, call);
     const before = deps.tasks.get(taskId)!.settings;
-    const first = modelsOf("First");
-    const second = modelsOf("Second");
+    const first = modelsOf("First", { managerModel: "p/first", light: null });
+    const second = modelsOf("Second", { managerModel: "p/second", light: null });
 
     // Calling the shared service directly avoids HTTP body-parsing microtasks: the second call is queued at once.
     const pendingFirst = deps.tasks.updateTask(taskId, { models: first });
