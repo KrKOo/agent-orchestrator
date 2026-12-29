@@ -6,13 +6,14 @@
 // helpers of the listings (`matrix-view.ts`): prose goes through `safe`; values and commands the user may copy are code,
 // which shows them unchanged.
 import {
-  allowedModels,
+  allowedModelsForPurpose,
   copyUpstream,
   CreateTaskBody,
-  managerPicks,
   MODEL_PURPOSES,
+  type ModelGuidanceEntry,
   type ModelProfileRow,
   sameRepo,
+  sharedPoolChoices,
   TASK_MESSAGE_MAX,
   TASK_REPOS_MAX,
   TASK_TITLE_MAX,
@@ -46,6 +47,8 @@ export const DRAFT_LIST_MAX = 30;
 const DESCRIPTION_SHOWN = 300;
 const NAME_SHOWN = 200;
 const PROBLEM_SHOWN = 500;
+/** Characters of model ids one list shows, besides `DRAFT_LIST_MAX` entries, so a line stays well within message limits. */
+const ID_LIST_SHOWN = 400;
 
 export const NO_TASK_SETTINGS = "Tasks cannot be created from Matrix: the server config sets no matrix.taskSettings.";
 const NO_DRAFT = line("No draft is open in this room (one is dropped after 24 hours without a change). Send ", code("!new [title]"), " to open one.");
@@ -219,33 +222,87 @@ function repoName(repo: TaskRepo): Span {
 /** A profile name, stored or copied from a reply, as replies show it (`safe`), without the invisible breaks. */
 const profileKey = (name: string): string => clip(name.replaceAll("\u200b", ""), NAME_SHOWN);
 
-/** The manager's model and, per purpose, the fixed model or who picks it. */
+/** The manager's model and, per purpose, the fixed model or who picks it (with its own group when set). */
 function purposeLines(profile: ModelProfileRow): Line[] {
   return [
     ["manager ", nameCode(profile.managerModel)],
     ...MODEL_PURPOSES.map((p): Line => {
       const model = profile[p.key];
-      return model === null ? [`${p.label.toLowerCase()}: manager picks`] : [`${p.label.toLowerCase()} `, nameCode(model)];
+      if (model !== null) return [`${p.label.toLowerCase()} `, nameCode(model)];
+      const pool = profile[p.poolKey];
+      if (pool === undefined) return [`${p.label.toLowerCase()}: manager picks`];
+      return pool === null
+        ? [`${p.label.toLowerCase()}: manager picks any model`]
+        : [`${p.label.toLowerCase()}: manager picks from `, ...idList(pool)];
     }),
   ];
 }
 
-/** `ids` as code, at most `DRAFT_LIST_MAX` of them. */
+/** `ids` as code, at most `DRAFT_LIST_MAX` of them and about `ID_LIST_SHOWN` characters; the rest is counted. */
 function idList(ids: string[]): Line {
-  const more = ids.length - DRAFT_LIST_MAX;
-  return [...ids.slice(0, DRAFT_LIST_MAX).flatMap((id, i) => (i === 0 ? [nameCode(id)] : [", ", nameCode(id)])), ...(more > 0 ? [` and ${more} more`] : [])];
+  const spans: Line = [];
+  let shown = 0;
+  let chars = 0;
+  for (const id of ids.slice(0, DRAFT_LIST_MAX)) {
+    const length = clip(id, NAME_SHOWN).length;
+    const separator = shown === 0 ? 0 : 2;
+    if (shown > 0 && chars + separator + length > ID_LIST_SHOWN) break;
+    if (shown > 0) spans.push(", ");
+    spans.push(nameCode(id));
+    chars += separator + length;
+    shown++;
+  }
+  const more = ids.length - shown;
+  if (more > 0) spans.push(` and ${more} more`);
+  return spans;
+}
+
+/** One model's user guidance, safely rendered and bounded. */
+function guidanceLine(g: ModelGuidanceEntry): Line {
+  const parts = [
+    ...(g.speed ? [`speed: ${g.speed}`] : []),
+    ...(g.capability ? [`capability: ${g.capability}`] : []),
+    ...(g.bestUse ? [`best use: ${g.bestUse}`] : []),
+  ];
+  return [nameCode(g.model), ...(parts.length > 0 ? [" – ", safe(parts.join("; "), DESCRIPTION_SHOWN)] : [])];
+}
+
+/** A profile's inherited shared-pool candidates, when an open purpose uses them. */
+function sharedLine(profile: ModelProfileRow): Line[] {
+  const shared = sharedPoolChoices(profile);
+  return shared === undefined ? [] : [["the manager picks from: ", ...(shared === null ? ["any model"] : idList(shared))]];
+}
+
+/** A profile's user guidance lines, at most `DRAFT_LIST_MAX` entries, each text bounded. */
+function guidanceLines(profile: ModelProfileRow): Line[] {
+  const entries = profile.modelGuidance ?? [];
+  if (entries.length === 0) return [];
+  const shown = entries.slice(0, DRAFT_LIST_MAX);
+  const more = entries.length - shown.length;
+  return [
+    ["• guidance (user observations, not live measurements):"],
+    ...shown.map((g): Line => ["  ", ...guidanceLine(g)]),
+    ...(more > 0 ? [[`  … and ${more} more`]] : []),
+  ];
 }
 
 /** A profile's name and models; `offered`: the models of the online runners, for a hint about others. */
 function profileBlock(profile: ModelProfileRow, offered: string[]): Block {
-  // The pool and the fixed models, as the policy enforces it; null: any model.
-  const allowed = allowedModels(profile);
-  const named = new Set([profile.managerModel, ...MODEL_PURPOSES.flatMap((p) => profile[p.key] ?? []), ...(allowed ?? [])]);
+  // Effective choices per open purpose and fixed models; guidance models are named too for the offline hint.
+  const named = new Set([
+    profile.managerModel,
+    ...MODEL_PURPOSES.flatMap((p) => {
+      const model = profile[p.key];
+      return model !== null ? [model] : (allowedModelsForPurpose(profile, p.key) ?? []);
+    }),
+    ...(profile.modelGuidance ?? []).map((g) => g.model),
+  ]);
   const missing = [...named].filter((id) => !offered.includes(id));
   return [
     [`profile ${quoted(profile.name)}`],
     ...purposeLines(profile).map((l): Line => ["• ", ...l]),
-    ...(managerPicks(profile) ? [["• the manager picks from: ", ...(allowed === null ? ["any model"] : idList(allowed))]] : []),
+    ...sharedLine(profile).map((l): Line => ["• ", ...l]),
+    ...guidanceLines(profile),
     ...(offered.length === 0
       ? [["(Not checked: no online runner lists models.)"]]
       : missing.length > 0
@@ -874,9 +931,12 @@ export class MatrixDrafts {
   private profileOptions(draft: DraftState, profiles: ModelProfileRow[]): Block {
     const shown = profiles.slice(0, DRAFT_LIST_MAX);
     return [
-      ...shown.map((p, i): Line => [
-        `${i + 1}. ${safe(p.name, NAME_SHOWN)}${p.isDefault ? " (default)" : ""}${p.id === draft.profile?.id ? " (current)" : ""} – `,
-        ...purposeLines(p).flatMap((l, j) => (j === 0 ? l : [", ", ...l])),
+      ...shown.flatMap((p, i): Line[] => [
+        [
+          `${i + 1}. ${safe(p.name, NAME_SHOWN)}${p.isDefault ? " (default)" : ""}${p.id === draft.profile?.id ? " (current)" : ""} – `,
+          ...purposeLines(p).flatMap((l, j) => (j === 0 ? l : [", ", ...l])),
+        ],
+        ...[...sharedLine(p), ...guidanceLines(p)].map((l): Line => ["  ", ...l]),
       ]),
       ...(profiles.length > shown.length ? [[`… and ${profiles.length - shown.length} more; a part of the name finds them.`]] : []),
       ["Reply with a number, a name or a unique part of one. Profiles are managed on the web Settings page."],

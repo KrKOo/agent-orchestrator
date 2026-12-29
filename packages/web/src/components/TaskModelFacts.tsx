@@ -3,14 +3,14 @@ import { MODEL_PURPOSES, taskModelsOf, type ModelProfileRow, type TaskRow } from
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
-import { EMPTY_PROFILE, MANAGER_PICKS, namedModels, poolText, profileSummary, selectedProfile } from "../modelProfiles";
+import { EMPTY_PROFILE, guidanceText, MANAGER_PICKS, namedModels, profileSummary, sharedPoolText, selectedProfile } from "../modelProfiles";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "./ModelProfileEditor";
 import { useToast } from "./Toast";
 
 export function TaskModelFacts({ task, onChanged }: { task: TaskRow; onChanged: () => void }) {
   const { managerModels, modelPolicy } = task.settings;
   const [switching, setSwitching] = useState(false);
-  const pool = modelPolicy && poolText(modelPolicy);
+  const shared = modelPolicy && sharedPoolText(modelPolicy);
   return (
     <>
       <dl className="task-facts small">
@@ -19,17 +19,43 @@ export function TaskModelFacts({ task, onChanged }: { task: TaskRow; onChanged: 
         <dt>Manager model</dt>
         <dd className="mono">{managerModels.model}</dd>
         {modelPolicy &&
-          MODEL_PURPOSES.map(({ key, label }) => (
-            <div key={key} className="task-fact-row">
-              <dt>{label}</dt>
-              <dd className={modelPolicy[key] === null ? undefined : "mono"}>{modelPolicy[key] ?? MANAGER_PICKS}</dd>
-            </div>
-          ))}
-        {pool && (
+          MODEL_PURPOSES.map(({ key, label, poolKey }) => {
+            const fixed = modelPolicy[key];
+            const own = modelPolicy[poolKey];
+            const value =
+              fixed !== null
+                ? fixed
+                : own === undefined
+                  ? `${MANAGER_PICKS} (shared pool)`
+                  : own === null
+                    ? `${MANAGER_PICKS} (any model)`
+                    : `${MANAGER_PICKS} from ${own.join(", ")}`;
+            return (
+              <div key={key} className="task-fact-row">
+                <dt>{label}</dt>
+                <dd className={fixed === null ? undefined : "mono"}>{value}</dd>
+              </div>
+            );
+          })}
+        {shared && (
           <>
             <dt>Manager picks from</dt>
-            <dd className={modelPolicy.pool === null ? undefined : "mono"}>{pool}</dd>
+            <dd className={modelPolicy.pool === null ? undefined : "mono"}>{shared}</dd>
           </>
+        )}
+        {(modelPolicy?.modelGuidance?.length ?? 0) > 0 && (
+          <div className="task-fact-row">
+            <dt>Guidance</dt>
+            <dd>
+              <ul className="profile-guidance">
+                {modelPolicy!.modelGuidance!.map((g) => (
+                  <li key={g.model}>
+                    <code>{g.model}</code>: {guidanceText(g)}
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </div>
         )}
       </dl>
       {modelPolicy && <UnavailableModels models={namedModels(managerModels, modelPolicy)} />}
@@ -79,6 +105,15 @@ function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: (
             </select>
           </label>
           <p className="small muted profile-summary">{profileSummary(selected)}</p>
+          {(selected.modelGuidance?.length ?? 0) > 0 && (
+            <ul className="small muted profile-guidance">
+              {selected.modelGuidance!.map((g) => (
+                <li key={g.model}>
+                  <code>{g.model}</code>: {guidanceText(g)}
+                </li>
+              ))}
+            </ul>
+          )}
           <UnavailableModels models={namedModels(taskModelsOf(selected).managerModels, selected)} />
           <p className="small muted">
             Applies to new runs and retries by the manager; runs already started keep their models. The manager's own model

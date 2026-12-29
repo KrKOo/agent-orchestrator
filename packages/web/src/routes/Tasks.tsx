@@ -10,7 +10,7 @@ import { PathPicker } from "../components/PathPicker";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "../components/ModelProfileEditor";
 import { useToast } from "../components/Toast";
 import { taskRepoLabel, withCopy, withRepoHost } from "../gitHost";
-import { EMPTY_PROFILE, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
+import { EMPTY_PROFILE, guidanceText, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
 import { reduceGitHubUrl } from "../upstream";
 
@@ -283,6 +283,15 @@ function NewTask({ onClose }: { onClose: () => void }) {
                   Manage profiles
                 </Link>
               </p>
+              {(profile.modelGuidance?.length ?? 0) > 0 && (
+                <ul className="small muted profile-guidance">
+                  {profile.modelGuidance!.map((g) => (
+                    <li key={g.model}>
+                      <code>{g.model}</code>: {guidanceText(g)}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <UnavailableModels models={namedModels(taskModelsOf(profile).managerModels, profile)} />
             </>
           ) : (

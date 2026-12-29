@@ -167,6 +167,23 @@ describe("arguments", () => {
     expect(await ok("validate_flow", { definition: typo })).toEqual({ valid: false, errors: ["sandbox.memoryMB: unknown field"] });
     const settings = { ...SETTINGS, repos: [{ github: "acme/app", localpath: "/x" }] };
     expect(await fails("create_task", { title: "t", message: "m", settings })).toContain("settings.repos.0.localpath: unknown field");
+
+    // Fields of another union branch are stripped by that branch, so they must still be reported.
+    const crossBranch = {
+      ...flowDef(),
+      inputs: [{ key: "note", label: "Note", type: "text", options: [{ value: "a" }] }],
+      workspace: { kind: "local_path", path: "/Users/me/Documents/repo", repo: "acme/app" },
+      steps: [{ id: "impl", name: "Implement", kind: "prompt", prompt: "do it", command: "review" }],
+    };
+    for (const field of ["inputs.0.options", "workspace.repo", "steps.0.command"]) {
+      expect(await fails("create_flow", { definition: crossBranch })).toContain(`${field}: unknown field`);
+      expect(await fails("update_flow", { flowId: flow.id, definition: crossBranch })).toContain(`${field}: unknown field`);
+    }
+    const validated = await ok("validate_flow", { definition: crossBranch });
+    expect(validated).toEqual({
+      valid: false,
+      errors: ["inputs.0.options: unknown field", "workspace.repo: unknown field", "steps.0.command: unknown field"],
+    });
   });
 
   test("refinements survive the strict schemas", async () => {
@@ -240,6 +257,87 @@ describe("model profiles", () => {
     expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, pool: [] })).toContain("pool: ");
     expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, light: `${CUT_MARK}` })).toContain("light: contains a cut marker");
     expect(await fails("update_task", { taskId: created.id, models: { managerModels: { model: CUT_MARK } } })).toContain("models: contains a cut marker");
+  });
+
+  test("role pools and guidance are copied into taskModels and treated as complete configuration", async () => {
+    const { deps, ok, fails } = setup();
+    const profile = await ok("create_model_profile", {
+      name: "Guided",
+      managerModel: "p/m",
+      implementation: null,
+      review: null,
+      light: null,
+      pool: ["p/shared"],
+      implementationPool: ["p/i1", "p/i2"],
+      reviewPool: null,
+      lightPool: ["p/l1"],
+      modelGuidance: [{ model: "p/i1", speed: " fast ", capability: " strong ", bestUse: " small edits " }],
+    });
+    expect(profile.taskModels).toEqual({
+      managerModels: { model: "p/m" },
+      modelPolicy: {
+        profile: { id: profile.id, name: "Guided" },
+        implementation: null,
+        review: null,
+        light: null,
+        pool: ["p/shared"],
+        implementationPool: ["p/i1", "p/i2"],
+        reviewPool: null,
+        lightPool: ["p/l1"],
+        modelGuidance: [{ model: "p/i1", speed: "fast", capability: "strong", bestUse: "small edits" }],
+      },
+    });
+    const base = { name: "x", managerModel: "p/m", ...RULES };
+    for (const [field, extra] of [
+      ["implementationPool", { implementationPool: [CUT_MARK] }],
+      ["reviewPool", { reviewPool: [CUT_MARK] }],
+      ["lightPool", { lightPool: [CUT_MARK] }],
+      ["modelGuidance", { modelGuidance: [{ model: "p/a", speed: CUT_MARK }] }],
+    ] as const) {
+      expect(await fails("create_model_profile", { ...base, ...extra })).toContain(`${field}: contains a cut marker`);
+      expect(await fails("update_model_profile", { profileId: profile.id, ...base, ...extra })).toContain(`${field}: contains a cut marker`);
+    }
+    expect(await fails("create_model_profile", { ...base, reviewPool: [] })).toContain("reviewPool: ");
+
+    const blankNote = await ok("create_model_profile", {
+      ...base,
+      name: "Blank note",
+      modelGuidance: [{ model: "p/a", speed: "", capability: " strong ", bestUse: "  " }],
+    });
+    expect(blankNote.taskModels.modelPolicy.modelGuidance).toEqual([{ model: "p/a", capability: "strong" }]);
+    expect(
+      await fails("create_model_profile", { ...base, name: "Typo", modelGuidance: [{ model: "p/a", speed: "fast", typo: "x" }] }),
+    ).toContain("modelGuidance.0.typo: unknown field");
+    const created = await ok("create_task", {
+      title: "t",
+      message: "m",
+      settings: {
+        repos: SETTINGS.repos,
+        managerModels: { model: "p/m" },
+        modelPolicy: {
+          implementation: null,
+          review: null,
+          light: null,
+          pool: null,
+          modelGuidance: [{ model: "p/a", speed: "", capability: "strong" }],
+        },
+      },
+    });
+    expect(created.settings.modelPolicy.modelGuidance).toEqual([{ model: "p/a", capability: "strong" }]);
+    const updated = await ok("update_task", {
+      taskId: created.id,
+      models: {
+        managerModels: { model: "p/m" },
+        modelPolicy: {
+          implementation: null,
+          review: null,
+          light: null,
+          pool: null,
+          modelGuidance: [{ model: "p/b", speed: "fast", bestUse: "" }],
+        },
+      },
+    });
+    expect(updated.settings.modelPolicy.modelGuidance).toEqual([{ model: "p/b", speed: "fast" }]);
   });
 
   test("a long profile is cut, and only its owner reads the rest", async () => {
