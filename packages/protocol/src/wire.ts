@@ -23,6 +23,8 @@ import { ManagerContext, ManagerToolCall, RunOverrides, TaskMessage } from "./ta
  * 15: manager tool `update_flow`, and `repo`/`host` of `start_run` (an older runner offers neither: it registers the
  *     tools and drops unknown arguments by its own schemas, so the manager's prompt would name a tool it lacks).
  * 16: `step.input` events (an older server drops the whole `job.events` batch carrying one).
+ *    `AssignedRun.taskAttachments` (below) is additive and needs no bump: an older runner drops the unknown key and
+ *    offers no attachment tools, an older server never sends it.
  */
 export const WIRE_PROTOCOL = 16;
 
@@ -104,6 +106,12 @@ export const AssignedRun = z.object({
    * the previous attempt's run dir, and needs the sha as the lease for replacing that branch.
    */
   pushedHead: PushedHead.optional(),
+  /**
+   * The run's task has attachments: the runner offers `list_task_attachments` and `download_task_attachment` on
+   * the run's MCP server (manager and child runs alike). Absent: no such tools, as before. Only ever `true`, so
+   * a literal: nothing but the flag travels with the assignment, the runner fetches metadata and bytes itself.
+   */
+  taskAttachments: z.literal(true).optional(),
 });
 export type AssignedRun = z.infer<typeof AssignedRun>;
 

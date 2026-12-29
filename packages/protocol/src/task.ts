@@ -295,6 +295,29 @@ export type TaskMessage = z.infer<typeof TaskMessage>;
 export const ManagerContext = z.object({ taskId: z.string(), title: z.string(), brief: z.string() });
 export type ManagerContext = z.infer<typeof ManagerContext>;
 
+/** An attachment's id: a ULID (opaque to the agent; never a name or a path). */
+export const ATTACHMENT_ID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+/** Longest original file name the server accepts; the runner refuses anything longer. */
+export const ATTACHMENT_NAME_MAX = 255;
+/** Most attachments one listing returns; the runner refuses a longer one. */
+export const ATTACHMENTS_MAX = 1000;
+
+/**
+ * Metadata of one task attachment, as the server stores it: bytes live outside the database, the task messages and
+ * the prompts, so this never carries content. `name` is the user's original file name, untrusted data (it is shown
+ * to the agent as text and never used as a path: the runner stores the bytes under the opaque `id`).
+ */
+export const TaskAttachment = z.object({
+  id: z.string().regex(ATTACHMENT_ID_RE),
+  name: z.string().min(1).max(ATTACHMENT_NAME_MAX),
+  size: z.number().int().min(0),
+});
+export type TaskAttachment = z.infer<typeof TaskAttachment>;
+
+/** `GET /runner/runs/:runId/attachments`: the run's task's attachments. */
+export const TaskAttachmentsResponse = z.object({ attachments: z.array(TaskAttachment).max(ATTACHMENTS_MAX) });
+export type TaskAttachmentsResponse = z.infer<typeof TaskAttachmentsResponse>;
+
 /**
  * Per-run workspace and push overrides the server sets on task child runs; flow definitions stay unchanged.
  * Only valid for owner runs with a `local_path` workspace (the branch fields need worktree isolation) or a

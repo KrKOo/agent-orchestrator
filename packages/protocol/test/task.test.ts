@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  ATTACHMENT_ID_RE,
+  ATTACHMENT_NAME_MAX,
+  ATTACHMENTS_MAX,
   AssignedRun,
+  TaskAttachment,
+  TaskAttachmentsResponse,
   copyUpstream,
   integrationBranch,
   integrationKey,
@@ -231,5 +236,57 @@ describe("wire v7", () => {
       manager: { taskId: "t1", context: { taskId: "t1", title: "T", brief: "state" } },
     });
     expect(run.manager?.context.brief).toBe("state");
+  });
+
+  describe("task attachments", () => {
+    const assigned = {
+      runId: "r1",
+      trust: "owner",
+      definition: {
+        name: "F",
+        workspace: { kind: "local_path", path: "/src/app", isolation: "direct", access: "ro" },
+        harness: { id: "omp", model: "m" },
+        steps: [{ id: "s", name: "S", kind: "prompt", prompt: "p", timeoutSec: 0 }],
+      },
+      inputs: {},
+    };
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    test("AssignedRun.taskAttachments is an optional literal true: absent is the old message, anything but true is refused", () => {
+      // An older server never sends the key: the message parses and the key stays absent (no default to false).
+      const old = AssignedRun.parse(assigned);
+      expect("taskAttachments" in old).toBe(false);
+      expect(old.taskAttachments).toBeUndefined();
+      expect(AssignedRun.safeParse({ ...assigned, taskAttachments: undefined }).success).toBe(true);
+      expect(AssignedRun.parse({ ...assigned, taskAttachments: true }).taskAttachments).toBe(true);
+      for (const bad of [false, "true", 1, null]) {
+        expect(AssignedRun.safeParse({ ...assigned, taskAttachments: bad }).success).toBe(false);
+      }
+    });
+
+    test("TaskAttachment: a Crockford ULID, a name of 1..ATTACHMENT_NAME_MAX characters, a non-negative integer size", () => {
+      expect(ATTACHMENT_ID_RE.test(id)).toBe(true);
+      expect(TaskAttachment.safeParse({ id, name: "a", size: 0 }).success).toBe(true);
+      expect(TaskAttachment.safeParse({ id, name: "x".repeat(ATTACHMENT_NAME_MAX), size: Number.MAX_SAFE_INTEGER }).success).toBe(true);
+      // Anchored: no prefix, suffix or newline around the id.
+      for (const badId of ["", id.toLowerCase(), `${id}x`, `x${id}`, `${id}\n`, "01ARZ3NDEKTSV4RRFFQ69G5FA", "01ARZ3NDEKTSV4RRFFQ69G5FAU"]) {
+        expect(ATTACHMENT_ID_RE.test(badId), badId).toBe(false);
+      }
+      expect(TaskAttachment.safeParse({ id, name: "", size: 1 }).success).toBe(false);
+      expect(TaskAttachment.safeParse({ id, name: "x".repeat(ATTACHMENT_NAME_MAX + 1), size: 1 }).success).toBe(false);
+      for (const badSize of [-1, 1.5, "1", null, Number.POSITIVE_INFINITY]) {
+        expect(TaskAttachment.safeParse({ id, name: "a", size: badSize }).success).toBe(false);
+      }
+    });
+
+    test("TaskAttachmentsResponse: an `attachments` array of at most ATTACHMENTS_MAX entries", () => {
+      const entry = { id, name: "a", size: 0 };
+      expect(TaskAttachmentsResponse.safeParse({ attachments: [] }).success).toBe(true);
+      expect(TaskAttachmentsResponse.safeParse({ attachments: Array.from({ length: ATTACHMENTS_MAX }, () => entry) }).success).toBe(true);
+      expect(TaskAttachmentsResponse.safeParse({ attachments: Array.from({ length: ATTACHMENTS_MAX + 1 }, () => entry) }).success).toBe(false);
+      expect(TaskAttachmentsResponse.safeParse({ attachments: [entry, { id, name: "a", size: -1 }] }).success).toBe(false);
+      expect(TaskAttachmentsResponse.safeParse({}).success).toBe(false);
+      expect(TaskAttachmentsResponse.safeParse([]).success).toBe(false);
+    });
   });
 });

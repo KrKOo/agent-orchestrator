@@ -639,8 +639,17 @@ describe("KubernetesSandboxProvider", () => {
     expect(kube.execs.at(-1)).toEqual({
       pod: RUN_NAME,
       container: "sandbox",
-      argv: [GUARD, "sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", "/work dir", "omp", "acp"],
+      argv: [GUARD, "/bin/sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", "/work dir", "omp", "acp"],
     });
+  });
+
+  test("the cd wrapper's shell is /bin/sh by absolute path: the guard resolves a bare name on the agent's PATH", async () => {
+    const kube = new FakeKube();
+    const sandbox = await provider(kube).create(spec());
+    sandbox.exec(["ls"], "/");
+    // A bare `sh` would be execvp'd on the image PATH, which starts in the agent-writable `~/.local/bin`.
+    const [guard, shell, flag, script] = kube.execs.at(-1)!.argv;
+    expect({ guard, shell, flag, script }).toEqual({ guard: GUARD, shell: "/bin/sh", flag: "-c", script: expect.stringContaining("exec \"$@\"") });
   });
 
   test("an image without the guard is probed once, runs unguarded and says so in the run log", async () => {
@@ -787,7 +796,7 @@ describe("KubectlClient", () => {
     };
     const [out, err, code] = await Promise.all([new Response(proc.stdout).bytes(), new Response(proc.stderr).text(), proc.exited, write()]);
 
-    expect(argvs).toEqual([["kubectl", "exec", "-i", "-n", "orch", RUN_NAME, "-c", "sandbox", "--", "sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", root, "cat"]]);
+    expect(argvs).toEqual([["kubectl", "exec", "-i", "-n", "orch", RUN_NAME, "-c", "sandbox", "--", "/bin/sh", "-c", 'cd -- "$1" || exit 126; shift; exec "$@"', "orch-exec", root, "cat"]]);
     expect({ code, err }).toEqual({ code: 0, err: "" });
     expect(out.length).toBe(payload.length);
     expect(Buffer.from(out).equals(Buffer.from(payload))).toBe(true);

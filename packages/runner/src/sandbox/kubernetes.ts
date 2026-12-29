@@ -635,7 +635,10 @@ class KubernetesSandbox implements Sandbox {
   ) {}
 
   exec(argv: string[], cwd: string): SandboxProcess {
-    return this.client.exec(this.pod, SANDBOX_CONTAINER, [...this.guard, "sh", "-c", EXEC_CD, "orch-exec", cwd, ...argv]);
+    // `/bin/sh` by absolute path: the guard resolves a bare `sh` with execvp on the image's `PATH`, which starts
+    // in the agent's own `~/.local/bin`, so a planted `sh` would wrap this cd step. The command it then execs is
+    // `argv` as given: a caller's bare `sh`/`bash` as `argv[0]` is still resolved on that PATH.
+    return this.client.exec(this.pod, SANDBOX_CONTAINER, [...this.guard, "/bin/sh", "-c", EXEC_CD, "orch-exec", cwd, ...argv]);
   }
 
   /** The config dir is a directory subPath, so the temp+rename in `writeConfigFiles` is atomic in the pod too. */
