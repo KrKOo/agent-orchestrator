@@ -31,7 +31,9 @@ test("a task stored before copies (0011) has none after the migration", () => {
       .run(JSON.stringify(settings));
     old.close();
     const db = createDb(path);
-    expect(taskRow(db.select().from(schema.tasks).get()!)).toMatchObject({ id: "t", settings, copies: {} });
+    const stored = db.select().from(schema.tasks).get()!;
+    expect(taskRow(stored)).toMatchObject({ id: "t", settings, copies: {} });
+    expect(stored.pendingModelSwitches).toEqual([]);
     db.$client.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

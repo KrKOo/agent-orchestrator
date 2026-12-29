@@ -353,37 +353,52 @@ export function setRunHandler(
  * runner's `run.models` event (so a call that timed out or lost the runner after sending still ends up stored).
  * Queued runs pick the stored models up with `job.assign`, failed and cancelled ones on retry.
  */
+export interface SetRunModelsOptions {
+  /** Called once the per-run switch chain starts this request (task-level switches match `run.models` gating). */
+  onStart?: () => void;
+  /** Task update owns this switch; a run-page switch first retires stale unresolved task pending entries. */
+  task?: boolean;
+}
+
 export async function setRunModels(
-  deps: Pick<AppDeps, "db" | "runs" | "hub">,
+  deps: Pick<AppDeps, "db" | "runs" | "hub" | "tasks">,
   runId: string,
   models: HarnessModels,
+  opts: SetRunModelsOptions = {},
 ): Promise<Op<{ run: RunRow }>> {
   const errors = harnessModelErrors(models, "");
   if (errors.length) return { ok: false, status: 400, body: { errors } };
-  const run = deps.runs.get(runId);
-  if (!run) return opFailure(404, "Run not found");
-  if (run.status === "succeeded") return opFailure(409, "Run already finished");
-  if (run.status === "assigned" || run.status === "running" || run.status === "awaiting_input") {
-    const h = holder(deps, runId);
-    if (!h.ok) return h;
-    try {
-      await deps.hub.rpc(h.runnerId, "job.setModels", { runId, models }, SET_MODELS_TIMEOUT_MS);
-    } catch (err) {
-      if (!(err instanceof RpcError)) throw err;
-      if (err.kind === "offline") return opFailure(409, "Runner offline");
-      return opFailure(502, `Runner did not switch models: ${err.message}`);
+  return deps.runs.serializeModelSwitch(runId, async () => {
+    opts.onStart?.();
+    const run = deps.runs.get(runId);
+    if (!run) return opFailure(404, "Run not found");
+    if (run.status === "succeeded") return opFailure(409, "Run already finished");
+    if (!opts.task) deps.tasks.retirePendingManagerSwitches(runId);
+    // A new request, also from the run page, supersedes a task-level refusal of these models: if this RPC times out
+    // and the runner applied it, the authoritative `run.models` event must still be accepted.
+    deps.tasks.clearManagerModelRejection(runId, models);
+    if (run.status === "assigned" || run.status === "running" || run.status === "awaiting_input") {
+      const h = holder(deps, runId);
+      if (!h.ok) return h;
+      try {
+        await deps.hub.rpc(h.runnerId, "job.setModels", { runId, models }, SET_MODELS_TIMEOUT_MS);
+      } catch (err) {
+        if (!(err instanceof RpcError)) throw err;
+        if (err.kind === "offline") return opFailure(409, "Runner offline");
+        return opFailure(502, `Runner did not switch models: ${err.message}`);
+      }
     }
-  }
-  // Fast path for live runs (the `run.models` projection writes the same set); the only write for the others.
-  const definition = deps.runs.get(runId)!.definition;
-  deps.db
-    .update(runs)
-    .set({ definition: { ...definition, harness: { id: definition.harness.id, ...models } } })
-    .where(eq(runs.id, runId))
-    .run();
-  deps.hub.publishRunChange(runId);
-  console.log(`[runs] run ${runId} models switched to ${models.model}`);
-  return { ok: true, run: runRow(deps.runs.get(runId)!) };
+    // Fast path for live runs (the `run.models` projection writes the same set); the only write for the others.
+    const definition = deps.runs.get(runId)!.definition;
+    deps.db
+      .update(runs)
+      .set({ definition: { ...definition, harness: { id: definition.harness.id, ...models } } })
+      .where(eq(runs.id, runId))
+      .run();
+    deps.hub.publishRunChange(runId);
+    console.log(`[runs] run ${runId} models switched to ${models.model}`);
+    return { ok: true, run: runRow(deps.runs.get(runId)!) };
+  });
 }
 
 /** Resolves the live runner holding a non-terminal run, or an op error. */

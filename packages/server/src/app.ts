@@ -30,7 +30,7 @@ import { RunService } from "./runs";
 import { Scheduler } from "./scheduler";
 import { managerContext, startManagerRun, TaskService } from "./tasks";
 import { opErrorMessage } from "./ops";
-import { cancelRun } from "./run-ops";
+import { cancelRun, setRunModels } from "./run-ops";
 import { currentUser, giteaInfo } from "./server-info";
 import { ThemeStore } from "./themes";
 import { registerBrowserWs } from "./ws/browser";
@@ -75,6 +75,12 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
     gitea: config.gitea,
     startManagerRun: (task) => startManagerRun(deps, task),
     startCopy: (taskId, upstream) => deps.copies.start(taskId, upstream),
+    setRunModels: (runId, models, onStart) =>
+      setRunModels({ db, runs, hub, tasks: deps.tasks }, runId, models, { onStart, task: true }),
+  });
+  runs.setModelEventGate((runId, models) => tasks.acceptManagerModelEvent(runId, models));
+  runs.setFinishListener((runId) => {
+    if (runs.get(runId)?.role === "manager") tasks.clearPendingManagerSwitches(runId);
   });
   const manager = new ManagerService(tasks);
   deps.config = config;
@@ -115,6 +121,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
       console.warn(`[tasks] cancel of manager run ${runId} failed: ${opErrorMessage(out)}`);
     }
   });
+  tasks.reconcilePendingModelSwitches();
   // No I/O in the constructor: `main.ts` starts the sync loop.
   deps.matrix = config.matrix ? new MatrixService(deps, opts.matrixFetch ? { fetch: opts.matrixFetch } : {}) : null;
   return deps;

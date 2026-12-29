@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { integrationBranch, type RunEvent, type TaskMessage } from "@orch/protocol";
+import { integrationBranch, type RunEvent, type ServerMessage, type TaskMessage } from "@orch/protocol";
 import { eq } from "drizzle-orm";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { EXCLUDED_WEB_METHODS, runUserTool, USER_TOOLS, userToolJsonSchema, type UserToolContext } from "../src/user-tools";
 import { bounded, CUT_MARK, type Json, RESULT_MAX, textOf, toJson, valueAt, versionOf } from "../src/user-tools/bounded";
-import { addRun, addRunner, addTask, caps, connectRunner, flowDef, testDeps } from "./helpers";
+import { addRun, addRunner, addTask, caps, connectRunner, FakeLink, flowDef, testDeps } from "./helpers";
 
 const USER = { id: "1001", login: "octocat" };
 const SETTINGS = { repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }], managerModels: { model: "m" } };
@@ -78,6 +78,20 @@ function addEvent(deps: AppDeps, runId: string, seq: number, type: RunEvent["typ
 
 function setStep(deps: AppDeps, runId: string, set: Partial<typeof schema.runSteps.$inferInsert>): void {
   deps.db.update(schema.runSteps).set(set).where(eq(schema.runSteps.runId, runId)).run();
+}
+
+/** Resolves with the next `rpc.call` the server sends over `link`. */
+function nextRpc(link: FakeLink): Promise<Extract<ServerMessage, { t: "rpc.call" }>> {
+  const { promise, resolve } = Promise.withResolvers<Extract<ServerMessage, { t: "rpc.call" }>>();
+  const send = link.send.bind(link);
+  link.send = (msg) => {
+    send(msg);
+    if (msg.t === "rpc.call") {
+      link.send = send;
+      resolve(msg);
+    }
+  };
+  return promise;
 }
 
 describe("registry", () => {
@@ -240,6 +254,41 @@ describe("model profiles", () => {
     expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, pool: [] })).toContain("pool: ");
     expect(await fails("create_model_profile", { name: "x", managerModel: "p/m", ...RULES, light: `${CUT_MARK}` })).toContain("light: contains a cut marker");
     expect(await fails("update_task", { taskId: created.id, models: { managerModels: { model: CUT_MARK } } })).toContain("models: contains a cut marker");
+  });
+
+  test("update_task switches a live manager over job.setModels and reports its refusals", async () => {
+    const { deps, ok, fails } = setup();
+    const link = connectRunner(deps, "runner1", caps());
+    const taskId = addTask(deps);
+    const managerRunId = addRun(deps, { taskId, role: "manager", status: "running", runnerId: "runner1" });
+    const next = await ok("create_model_profile", { name: "Next", managerModel: "p/new", ...RULES });
+    const later = await ok("create_model_profile", { name: "Later", managerModel: "p/later", ...RULES });
+    const before = deps.tasks.get(taskId)!.settings;
+    const switchedHarness = { id: "omp", ...next.taskModels.managerModels };
+
+    const sent = nextRpc(link);
+    const pending = ok("update_task", { taskId, models: next.taskModels });
+    const rpc = await sent;
+    expect(rpc).toMatchObject({ method: "job.setModels", params: { runId: managerRunId, models: next.taskModels.managerModels } });
+    expect(deps.tasks.get(taskId)!.settings).toEqual(before);
+    deps.hub.resolveRpc("runner1", rpc.rpcId, { ok: true, result: { applied: "restart" } });
+    const updated = await pending;
+    expect(updated.settings).toEqual({ ...before, ...next.taskModels });
+    expect(deps.tasks.run(managerRunId)!.definition.harness).toEqual(switchedHarness);
+
+    const sentRefused = nextRpc(link);
+    const refused = fails("update_task", { taskId, models: later.taskModels });
+    const rpc2 = await sentRefused;
+    expect(rpc2.method).toBe("job.setModels");
+    deps.hub.resolveRpc("runner1", rpc2.rpcId, { ok: false, error: "no such run" });
+    expect(await refused).toBe("Runner did not switch models: no such run");
+    expect(deps.tasks.get(taskId)!.settings).toEqual(updated.settings);
+    expect(deps.tasks.run(managerRunId)!.definition.harness).toEqual(switchedHarness);
+
+    deps.hub.detachRunner("runner1", link);
+    expect(await fails("update_task", { taskId, models: later.taskModels })).toBe("Runner offline");
+    expect(deps.tasks.get(taskId)!.settings).toEqual(updated.settings);
+    expect(deps.tasks.run(managerRunId)!.definition.harness).toEqual(switchedHarness);
   });
 
   test("a long profile is cut, and only its owner reads the rest", async () => {
