@@ -298,7 +298,7 @@ export const UpdateTaskBody = z.object({
   settings: TaskSettings.optional().describe("Complete new settings; they replace the old ones"),
   /** Applied to the settings as stored then (or to `settings`), so it never undoes a change made meanwhile (`import_repo`). */
   models: TaskModels.optional().describe(
-    "Change only managerModels and modelPolicy (left out: no limits) and keep all other settings; applies to runs started or retried from now on",
+    "Change only managerModels and modelPolicy (left out: no limits) and keep all other settings; a live manager switches models now (or at its next agent turn when its harness must restart), and the policy applies to runs started or retried from now on",
   ),
   status: z.enum(["active", "done", "archived"]).optional().describe("done and archived stop the manager; active reopens the task"),
 });

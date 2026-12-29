@@ -1,6 +1,7 @@
 import {
   branchBlocks,
   conditionBranches,
+  type HarnessModels,
   RETRYABLE_STATUSES,
   TERMINAL_STATUSES,
   type RunEvent,
@@ -29,11 +30,38 @@ export type RetryOutcome =
 /** Persistence + projection of run events, and server-side run state changes. */
 export class RunService {
   private readonly cancelTimers = new Map<string, Timer>();
+  /** Per run: tail of its serialized model switches (task updates and run-page switches share one order). */
+  private readonly modelSwitchChains = new Map<string, Promise<unknown>>();
+  /** Decides whether a `run.models` event may update the stored definition (task-level manager switches gate it). */
+  private modelEventGate: ((runId: string, models: HarnessModels) => boolean) | null = null;
+  /** Called after `finish` marks a run terminal without a `run.status` event (task model-switch cleanup). */
+  private finishListener: ((runId: string) => void) | null = null;
 
   constructor(
     readonly db: Db,
     readonly hub: Hub,
   ) {}
+
+  /** Wired by app.ts so a task-level model switch's RPC outcome, not an early event, owns the manager definition. */
+  setModelEventGate(fn: (runId: string, models: HarnessModels) => boolean): void {
+    this.modelEventGate = fn;
+  }
+
+  /** Wired by app.ts so a manager ended only by `job.finished` drops its pending task model-switch state. */
+  setFinishListener(fn: (runId: string) => void): void {
+    this.finishListener = fn;
+  }
+
+  /** Runs `fn` after every earlier model switch of `runId` settled, so an older RPC cannot overwrite a newer choice. */
+  serializeModelSwitch<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const next = (this.modelSwitchChains.get(runId) ?? Promise.resolve()).then(fn);
+    const tail = next.catch(() => {});
+    this.modelSwitchChains.set(runId, tail);
+    void tail.then(() => {
+      if (this.modelSwitchChains.get(runId) === tail) this.modelSwitchChains.delete(runId);
+    });
+    return next;
+  }
 
   get(runId: string): RunRecord | undefined {
     return this.db.select().from(runs).where(eq(runs.id, runId)).get();
@@ -116,6 +144,7 @@ export class RunService {
     const err = error ?? (final === status ? undefined : `runner finished with non-terminal status ${status}`);
     this.db.transaction((tx) => this.markTerminal(tx, run, final, Date.now(), err));
     this.hub.publishRunChange(runId);
+    this.finishListener?.(runId);
   }
 
   /**
@@ -292,6 +321,9 @@ export class RunService {
         // The runner's record of a switch it applied: the stored models follow even when the API call that asked for
         // it timed out or lost the runner after sending. Replaces the whole set, so replays and duplicates are no-ops.
         // A finished run keeps its models: a late or replayed event must not undo a switch saved for its retry.
+        // A task-level switch gates this while its RPC is in flight and for models of a failed switch: the RPC outcome
+        // writes the definition on success, and an error leaves the previous definition unchanged.
+        if (this.modelEventGate && !this.modelEventGate(ev.runId, ev.payload.models)) return;
         const run = tx.select({ definition: runs.definition, status: runs.status }).from(runs).where(eq(runs.id, ev.runId)).get();
         if (!run || isTerminal(run.status)) return;
         const harness = { id: run.definition.harness.id, ...ev.payload.models };

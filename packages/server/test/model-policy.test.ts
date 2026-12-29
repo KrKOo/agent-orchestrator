@@ -417,11 +417,25 @@ describe("what the manager is told", () => {
     const { switchTo, notes } = setup();
     switchTo({ ...FIXED, profile: { id: "1", name: "Strict" } });
     expect(notes()).toHaveLength(1);
+    expect(notes()[0]).not.toContain("The manager's models switch now");
+    expect(notes()[0]).toContain("The manager's models stay as they are");
+    expect(notes()[0]).toContain("child runs already started keep their models");
     expect(notes()[0]).toContain("implementation (`harness.model`, input `model` of the built-in flows): p/impl");
     switchTo({ ...FIXED, profile: { id: "1", name: "Renamed" } });
     expect(notes()).toHaveLength(1);
     switchTo(undefined);
     expect(notes()[1]).toContain("There is no model policy anymore");
+  });
+
+  test("a synchronous model update stores settings without claiming a live manager switch", () => {
+    const { deps, managerRunId, switchTo, notes } = setup();
+    const beforeHarness = deps.tasks.run(managerRunId)!.definition.harness;
+    switchTo({ ...FIXED, profile: { id: "1", name: "Moved" } }, { model: "p/manager2" });
+    expect(deps.tasks.run(managerRunId)!.definition.harness).toEqual(beforeHarness);
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0]).toContain("The manager's models stay as they are");
+    expect(notes()[0]).not.toContain("The manager's models switch now");
+    expect(notes()[0]).toContain("child runs already started keep their models");
   });
 
   test("nobody is woken: no note for a closed task, and none without a manager that has its brief", () => {
@@ -475,7 +489,9 @@ describe("what the manager is told", () => {
   );
 
   test("PATCH models keeps every other setting as stored, and settings replace the policy too", async () => {
-    const { deps, taskId } = setup();
+    const { deps, taskId, managerRunId } = setup();
+    // This test is about storing settings, not the live switch: end the manager so no runner RPC is needed.
+    deps.db.update(schema.runs).set({ status: "succeeded" }).where(eq(schema.runs.id, managerRunId)).run();
     const app = createApp(deps);
     const patch = async (body: unknown) => {
       const res = await app.request(`/api/tasks/${taskId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

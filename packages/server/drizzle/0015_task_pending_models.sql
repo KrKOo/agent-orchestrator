@@ -1,0 +1,1 @@
+ALTER TABLE `tasks` ADD `pending_model_switches` text DEFAULT '[]' NOT NULL;

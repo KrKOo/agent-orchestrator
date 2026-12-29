@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import type { AppDeps } from "../deps";
 import { HandoffError, handoffPatch, taskHandoff } from "../handoff";
 import { TaskError } from "../tasks";
-import { issueMessages, liftIdleTimeout, readJson } from "./util";
+import { issueMessages, liftIdleTimeout, opError, readJson } from "./util";
 
 export function taskRoutes(deps: AppDeps): Hono {
   const app = new Hono();
@@ -36,9 +36,11 @@ export function taskRoutes(deps: AppDeps): Hono {
     if (!body.ok) return body.response;
     const parsed = UpdateTaskBody.safeParse(body.value);
     if (!parsed.success) return c.json({ errors: issueMessages(parsed.error.issues) }, 400);
+    // The live manager switch can wait for a runner RPC longer than Bun's default idle timeout.
+    liftIdleTimeout(c);
     try {
-      const task = deps.tasks.update(c.req.param("id")!, parsed.data);
-      return task ? c.json(task) : c.json({ error: "Task not found" }, 404);
+      const out = await deps.tasks.updateTask(c.req.param("id")!, parsed.data);
+      return out.ok ? c.json(out.task) : opError(c, out);
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       return c.json({ error: err.message }, 400);
