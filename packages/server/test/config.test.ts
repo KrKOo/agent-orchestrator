@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MODEL_GUIDANCE_MAX } from "@orch/protocol";
 import { loadServerConfig, parseServerConfig } from "../src/config";
 
 let root: string;
@@ -139,6 +140,18 @@ describe("matrix config", () => {
       allowNetworkModes: ["gateway_only", "allowlist"],
       maxParallelRuns: 3,
     });
+  });
+
+  test("bounds model guidance in matrix.taskSettings", () => {
+    const base = { repos: [{ github: "o/r" }], managerModels: { model: "anthropic/claude-sonnet-4-5" } };
+    const rules = { implementation: null, review: null, light: null, pool: null };
+    const guidance = Array.from({ length: MODEL_GUIDANCE_MAX + 1 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+    expect(() =>
+      parseServerConfig(
+        { matrix: { ...MATRIX, taskSettings: { ...base, modelPolicy: { ...rules, modelGuidance: guidance } } } },
+        "/",
+      ),
+    ).toThrow(/matrix\.taskSettings\.modelPolicy\.modelGuidance: at most 50 entries/);
   });
 });
 

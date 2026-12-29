@@ -1,5 +1,5 @@
 // Tasks: a chat with a manager agent that plans work and drives child runs. List + "New task" form.
-import type { GiteaInfo, RepoHost, TaskRepo, TaskSettings } from "@orch/protocol";
+import type { GiteaInfo, RepoHost, TaskModels, TaskRepo, TaskSettings } from "@orch/protocol";
 import { TASK_MESSAGE_MAX, TASK_TITLE_MAX, taskModelsOf } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessagesSquare, Plus, Trash2 } from "lucide-react";
@@ -7,10 +7,11 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ApiRequestError, api, errorMessage } from "../api";
 import { PathPicker } from "../components/PathPicker";
+import { guidanceQuery } from "../components/ModelGuidanceEditor";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "../components/ModelProfileEditor";
 import { useToast } from "../components/Toast";
 import { taskRepoLabel, withCopy, withRepoHost } from "../gitHost";
-import { EMPTY_PROFILE, guidanceText, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
+import { EMPTY_PROFILE, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
 import { reduceGitHubUrl } from "../upstream";
 
@@ -126,6 +127,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const toast = useToast();
   const navigate = useNavigate();
   const profiles = useQuery(profilesQuery);
+  const guidance = useQuery(guidanceQuery);
   const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea });
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
@@ -134,9 +136,10 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const [profileId, setProfileId] = useState<string | null>(null);
   const [creatingProfile, setCreatingProfile] = useState(false);
   const profile = selectedProfile(profiles.data ?? [], profileId);
+  const profileModels = profile && guidance.data !== undefined ? taskModelsOf(profile, guidance.data) : undefined;
   const [errors, setErrors] = useState<string[]>([]);
   const create = useMutation({
-    mutationFn: (models: ReturnType<typeof taskModelsOf>) =>
+    mutationFn: (models: TaskModels) =>
       api.createTask({ title: title.trim(), message, settings: { ...settings, ...models } }),
     onSuccess: (task) => {
       qc.invalidateQueries({ queryKey: ["tasks"] });
@@ -153,7 +156,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
     },
   });
   const noRepos = settings.repos.some((r) => r.github.trim() === "");
-  const canCreate = title.trim() !== "" && message.trim() !== "" && !noRepos;
+  const canCreate = title.trim() !== "" && message.trim() !== "" && !noRepos && guidance.data !== undefined;
 
   return (
     <div className="task-new">
@@ -175,7 +178,8 @@ function NewTask({ onClose }: { onClose: () => void }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (canCreate && profile && !create.isPending) create.mutate(taskModelsOf(profile));
+          const sharedGuidance = guidance.data;
+          if (canCreate && profile && sharedGuidance && !create.isPending) create.mutate(taskModelsOf(profile, sharedGuidance));
         }}
       >
         <label className="field">
@@ -283,16 +287,12 @@ function NewTask({ onClose }: { onClose: () => void }) {
                   Manage profiles
                 </Link>
               </p>
-              {(profile.modelGuidance?.length ?? 0) > 0 && (
-                <ul className="small muted profile-guidance">
-                  {profile.modelGuidance!.map((g) => (
-                    <li key={g.model}>
-                      <code>{g.model}</code>: {guidanceText(g)}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <UnavailableModels models={namedModels(taskModelsOf(profile).managerModels, profile)} />
+              {profileModels && <UnavailableModels models={namedModels(profileModels.managerModels, profileModels.modelPolicy)} />}
+              {guidance.isPending ? (
+                <p className="small muted">Loading model guidance…</p>
+              ) : guidance.error ? (
+                <p className="error">{errorMessage(guidance.error)}</p>
+              ) : null}
             </>
           ) : (
             <>
@@ -320,7 +320,7 @@ function NewTask({ onClose }: { onClose: () => void }) {
           </p>
         )}
         <div className="row gap">
-          <button type="submit" className="btn primary" disabled={!canCreate || !profile || create.isPending}>
+          <button type="submit" className="btn primary" disabled={!canCreate || !profile || guidance.data === undefined || create.isPending}>
             {create.isPending ? "Creating…" : "Create task"}
           </button>
         </div>

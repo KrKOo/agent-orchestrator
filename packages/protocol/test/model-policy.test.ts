@@ -4,6 +4,8 @@ import {
   allowedModelsForPurpose,
   inheritsSharedPool,
   MODEL_GUIDANCE_MAX,
+  ModelGuidance,
+  ModelGuidanceList,
   ModelPolicy,
   ModelProfileBody,
   purposeChoices,
@@ -14,6 +16,8 @@ import {
 } from "../src";
 
 const OPEN = { implementation: null, review: null, light: null, pool: null };
+/** Oversized test snapshot size; production validates snapshots by exact-match rules, not a count cap. */
+const OVERSIZED_GUIDANCE_COUNT = 500;
 const FIXED = { implementation: "p/impl", review: "p/review", light: "p/light" };
 
 describe("allowedModels", () => {
@@ -106,27 +110,17 @@ test("explicit empty groups error on that role field; fixed or unused groups are
 });
 
 test("model guidance trims and bounds notes, omits blank optional fields, and rejects bad entries", () => {
-  const parsed = ModelProfileBody.parse({
-    name: "Daily",
-    managerModel: "p/m",
-    ...OPEN,
-    modelGuidance: [
-      { model: " p/a ", speed: " fast ", bestUse: " light edits " },
-      { model: "p/b", capability: "strong" },
-    ],
-  });
-  expect(parsed.modelGuidance).toEqual([
+  const parsed = ModelGuidance.parse([
+    { model: " p/a ", speed: " fast ", bestUse: " light edits " },
+    { model: "p/b", capability: "strong" },
+  ]);
+  expect(parsed).toEqual([
     { model: "p/a", speed: "fast", bestUse: "light edits" },
     { model: "p/b", capability: "strong" },
   ]);
-  expect(
-    ModelProfileBody.parse({
-      name: "Daily",
-      managerModel: "p/m",
-      ...OPEN,
-      modelGuidance: [{ model: "p/a", speed: "", capability: " strong ", bestUse: "  " }],
-    }).modelGuidance,
-  ).toEqual([{ model: "p/a", capability: "strong" }]);
+  expect(ModelGuidance.parse([{ model: "p/a", speed: "", capability: " strong ", bestUse: "  " }])).toEqual([
+    { model: "p/a", capability: "strong" },
+  ]);
 
   for (const guidance of [
     [{ model: "", speed: "fast" }],
@@ -147,15 +141,35 @@ test("model guidance trims and bounds notes, omits blank optional fields, and re
     ],
     [{ model: "p/a", speed: "x".repeat(121) }],
   ]) {
-    expect(ModelProfileBody.safeParse({ name: "x", managerModel: "p/m", ...OPEN, modelGuidance: guidance }).success).toBe(false);
+    expect(ModelGuidance.safeParse(guidance).success).toBe(false);
   }
-  expect(ModelProfileBody.safeParse({ name: "x", managerModel: "p/m", ...OPEN, modelGuidance: [] }).success).toBe(true);
+  expect(ModelGuidance.safeParse([]).success).toBe(true);
+  expect(ModelGuidance.safeParse(Array.from({ length: MODEL_GUIDANCE_MAX }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }))).success).toBe(true);
+  // Profiles no longer accept per-profile guidance; task policy snapshots still read legacy copies.
+  expect(ModelProfileBody.safeParse({ name: "x", managerModel: "p/m", ...OPEN, modelGuidance: [] }).success).toBe(false);
+  expect(ModelPolicy.safeParse({ ...OPEN, modelGuidance: [{ model: "p/a", speed: "fast" }] }).success).toBe(true);
+});
+
+test("guidance lists keep migrated guidance above the global write limit", () => {
+  const migrated = Array.from({ length: MODEL_GUIDANCE_MAX + 4 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+  expect(ModelGuidance.safeParse(migrated).success).toBe(false);
+  expect(ModelGuidanceList.safeParse(migrated).success).toBe(true);
+  expect(ModelPolicy.safeParse({ ...OPEN, modelGuidance: migrated }).success).toBe(true);
+  const profile = { id: "1", name: "Daily", managerModel: "p/m", ...OPEN, ...FIXED };
+  const snap = taskModelsOf(profile, migrated);
+  expect(snap.modelPolicy.modelGuidance).toEqual(migrated);
+  expect(TaskSettings.parse({ repos: [{ github: "acme/app" }], ...snap }).modelPolicy?.modelGuidance).toEqual(migrated);
+  expect(UpdateTaskBody.parse({ models: snap }).models?.modelPolicy?.modelGuidance).toEqual(migrated);
+  expect(ModelPolicy.safeParse({ ...OPEN, modelGuidance: [{ model: "p/a", speed: "fast" }, { model: "p/a", capability: "strong" }] }).success).toBe(false);
+
+  // Schema parsing is not capped so migrated global guidance can be attached; request boundaries apply the
+  // MODEL_GUIDANCE_MAX context check (server task-guidance tests cover both allowed and rejected writes).
+  const oversized = Array.from({ length: OVERSIZED_GUIDANCE_COUNT + 1 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+  expect(ModelGuidanceList.safeParse(oversized).success).toBe(true);
+  expect(ModelPolicy.safeParse({ ...OPEN, modelGuidance: oversized }).success).toBe(true);
   expect(
-    ModelProfileBody.safeParse({
-      name: "x",
-      managerModel: "p/m",
-      ...OPEN,
-      modelGuidance: Array.from({ length: MODEL_GUIDANCE_MAX }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })),
+    UpdateTaskBody.safeParse({
+      models: { ...snap, modelPolicy: { ...snap.modelPolicy, modelGuidance: oversized } },
     }).success,
   ).toBe(true);
 });
@@ -196,9 +210,9 @@ test("taskModelsOf gives a snapshot that settings and a models patch accept and 
     implementationPool: ["p/impl1", "p/impl2"],
     reviewPool: null,
     lightPool: ["p/light"],
-    modelGuidance: [{ model: "p/a", speed: "fast" }],
   };
-  const snap = taskModelsOf(full);
+  const guidance = [{ model: "p/a", speed: "fast" }];
+  const snap = taskModelsOf(full, guidance);
   expect(snap.modelPolicy).toEqual({
     profile: { id: "1", name: "Daily" },
     implementation: null,
@@ -212,4 +226,8 @@ test("taskModelsOf gives a snapshot that settings and a models patch accept and 
   });
   expect(TaskSettings.parse({ repos: [{ github: "acme/app" }], ...snap })).toMatchObject(snap);
   expect(UpdateTaskBody.parse({ models: snap })).toEqual({ models: snap });
+  // A legacy profile object's obsolete modelGuidance is not copied; only the explicit global guidance is.
+  const legacy = { ...full, modelGuidance: [{ model: "p/legacy", speed: "old" }] };
+  expect(taskModelsOf(legacy).modelPolicy).not.toHaveProperty("modelGuidance");
+  expect(taskModelsOf(legacy, guidance).modelPolicy.modelGuidance).toEqual(guidance);
 });

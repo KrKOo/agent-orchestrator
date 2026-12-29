@@ -425,7 +425,7 @@ function effectiveHarnessModels(spec: HarnessModels): Map<string, string> {
 }
 
 /** Whether two sets of harness models give every role the same effective model. */
-function sameHarnessModels(a: HarnessModels, b: HarnessModels): boolean {
+export function sameHarnessModels(a: HarnessModels, b: HarnessModels): boolean {
   const rolesA = effectiveHarnessModels(a);
   const rolesB = effectiveHarnessModels(b);
   const roles = new Set([...rolesA.keys(), ...rolesB.keys()]);

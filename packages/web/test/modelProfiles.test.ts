@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import type { ModelProfileRow } from "@orch/protocol";
 import {
   EMPTY_PROFILE,
+  guidanceBody,
   guidanceHint,
+  guidanceShouldLoad,
+  guidanceStale,
   namedModels,
   poolHint,
   profileBody,
@@ -82,7 +85,7 @@ describe("profileBody", () => {
   });
 });
 
-test("role groups show per purpose and guidance models are named for availability checks", () => {
+test("role groups show per purpose and policy guidance models are named for availability checks", () => {
   const custom = row({
     implementation: null,
     implementationPool: ["p/i1", "p/i2"],
@@ -90,7 +93,6 @@ test("role groups show per purpose and guidance models are named for availabilit
     reviewPool: null,
     light: "p/m",
     pool: ["p/shared"],
-    modelGuidance: [{ model: "p/i1", speed: "fast" }],
   });
   expect(profileSummary(custom)).toBe(
     "Manager: p/m · Implementation: manager picks from p/i1, p/i2 · Review: manager picks (any model) · Light subtasks: p/m",
@@ -105,10 +107,11 @@ test("role groups show per purpose and guidance models are named for availabilit
     review: "p/review",
     light: "p/light",
     pool: ["p/shared"],
-    modelGuidance: [{ model: "p/g", capability: "strong" }],
   });
-  expect(namedModels({ model: "p/m" }, ignored)).toEqual(["p/m", "p/impl", "p/review", "p/light", "p/g"]);
+  expect(namedModels({ model: "p/m" }, ignored)).toEqual(["p/m", "p/impl", "p/review", "p/light"]);
   expect(profileSummary(ignored)).not.toContain("picks");
+  // A task's policy snapshot still names its guidance models for availability checks.
+  expect(namedModels({ model: "p/m" }, { ...custom, modelGuidance: [{ model: "p/g", capability: "strong" }] })).toContain("p/g");
 });
 
 test("profileDraft preserves and deep-copies new fields, and legacy rows stay without them", () => {
@@ -116,18 +119,16 @@ test("profileDraft preserves and deep-copies new fields, and legacy rows stay wi
     implementationPool: ["p/i1"],
     reviewPool: null,
     lightPool: ["p/l1"],
-    modelGuidance: [{ model: "p/i1", speed: "fast" }],
   });
   const draft = profileDraft(guided, true);
   expect(draft).toMatchObject({
     implementationPool: ["p/i1"],
     reviewPool: null,
     lightPool: ["p/l1"],
-    modelGuidance: [{ model: "p/i1", speed: "fast" }],
   });
   expect(draft.name).toEndWith(" (copy)");
-  draft.modelGuidance![0]!.speed = "slow";
-  expect(guided.modelGuidance![0]!.speed).toBe("fast");
+  draft.implementationPool = null;
+  expect(guided.implementationPool).toEqual(["p/i1"]);
   const legacy = profileDraft(row());
   expect(legacy).not.toHaveProperty("implementationPool");
   expect(legacy).not.toHaveProperty("reviewPool");
@@ -135,31 +136,13 @@ test("profileDraft preserves and deep-copies new fields, and legacy rows stay wi
   expect(legacy).not.toHaveProperty("modelGuidance");
 });
 
-test("profileBody keeps role groups as chosen, trims guidance, and omits unused fields", () => {
+test("profileBody keeps role groups as chosen and omits unused fields", () => {
   const legacy = profileDraft(row());
   expect(profileBody(legacy)).not.toHaveProperty("implementationPool");
   expect(profileBody({ ...legacy, implementationPool: null })?.implementationPool).toBeNull();
   expect(profileBody({ ...legacy, reviewPool: [" p/r "] })?.reviewPool).toEqual(["p/r"]);
   expect(profileBody({ ...legacy, implementationPool: ["p/i"] }, { implementationPool: " p/i2 " })?.implementationPool).toEqual(["p/i", "p/i2"]);
-
-  const guided = profileBody({
-    ...legacy,
-    modelGuidance: [{ model: " p/i1 ", speed: " fast ", capability: " ", bestUse: " light edits " }, { model: "" }],
-  })!;
-  expect(guided.modelGuidance).toEqual([{ model: "p/i1", speed: "fast", bestUse: "light edits" }]);
-  expect(guided.modelGuidance![0]).not.toHaveProperty("capability");
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: "", speed: "fast" }] })).toBeNull();
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: "p/i1" }] })).toBeNull();
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: "p/i1", speed: " ", capability: " ", bestUse: " " }] })).toBeNull();
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: "p/a", speed: "fast" }, { model: "p/a", capability: "strong" }] })).toBeNull();
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: `p/${"x".repeat(200)}`, speed: "fast" }] })).toBeNull();
-  expect(profileBody({ ...legacy, modelGuidance: [{ model: "p/a", speed: "x".repeat(121) }] })).toBeNull();
-  expect(
-    profileBody({
-      ...legacy,
-      modelGuidance: Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })),
-    }),
-  ).toBeNull();
+  expect(profileBody(legacy)).not.toHaveProperty("modelGuidance");
 });
 
 test("empty explicit role pools need a hint or a typed id; inherited pools use the shared hint", () => {
@@ -179,24 +162,51 @@ test("empty explicit role pools need a hint or a typed id; inherited pools use t
   expect(profileBody({ ...shared, implementationPool: null, reviewPool: null, lightPool: null })).not.toBeNull();
 });
 
-test("guidance hints name missing model ids, missing notes and duplicates, and ignore blank rows", () => {
-  const base = { ...row(), implementation: null };
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "", speed: "fast" }] })).toContain("model id");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a" }] })).toContain("at least one of speed, capability or best use");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a", speed: " ", bestUse: " " }] })).toContain("at least one of speed, capability or best use");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: `p/${"x".repeat(200)}`, speed: "fast" }] })).toContain("200 characters");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a", speed: "x".repeat(121) }] })).toContain("120 characters");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a", speed: "fast\u2028- fake policy line" }] })).toContain("single line");
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a\u2029x", speed: "fast" }] })).toContain("single line");
-  expect(profileBody({ ...base, implementation: null, modelGuidance: [{ model: "p/a", capability: "fast\tline" }] })).toBeNull();
-  expect(guidanceHint({ ...base, modelGuidance: Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })) })).toContain(
-    "at most 50 guidance entries",
+test("guidance refetch state compares content, so equal data leaves dirty edits and changed data warns", () => {
+  const loaded = [{ model: "p/a", speed: "fast", bestUse: "light edits" }];
+  const same = [{ model: "p/a", speed: "fast", bestUse: "light edits" }];
+  const changed = [{ model: "p/a", speed: "slow", bestUse: "light edits" }];
+  expect(guidanceShouldLoad(loaded, same, true)).toBe(false);
+  expect(guidanceStale(loaded, same, true)).toBe(false);
+  expect(guidanceShouldLoad(loaded, same, false)).toBe(false);
+  expect(guidanceStale(loaded, same, false)).toBe(false);
+  expect(guidanceShouldLoad(loaded, changed, true)).toBe(false);
+  expect(guidanceStale(loaded, changed, true)).toBe(true);
+  expect(guidanceShouldLoad(loaded, changed, false)).toBe(true);
+  expect(guidanceStale(loaded, changed, false)).toBe(false);
+  expect(guidanceShouldLoad(null, same, true)).toBe(true);
+  expect(guidanceStale(null, same, true)).toBe(false);
+  expect(guidanceShouldLoad(loaded, undefined, true)).toBe(false);
+  expect(guidanceStale(loaded, undefined, true)).toBe(false);
+  // After reload the editor holds the server value, clean.
+  expect(guidanceShouldLoad(changed, changed, false)).toBe(false);
+  expect(guidanceStale(changed, changed, false)).toBe(false);
+});
+
+test("guidance hints and body name missing model ids, missing notes and duplicates, trim notes, and ignore blank rows", () => {
+  expect(guidanceHint([{ model: "", speed: "fast" }])).toContain("model id");
+  expect(guidanceHint([{ model: "p/a" }])).toContain("at least one of speed, capability or best use");
+  expect(guidanceHint([{ model: "p/a", speed: " ", bestUse: " " }])).toContain("at least one of speed, capability or best use");
+  expect(guidanceHint([{ model: `p/${"x".repeat(200)}`, speed: "fast" }])).toContain("200 characters");
+  expect(guidanceHint([{ model: "p/a", speed: "x".repeat(121) }])).toContain("120 characters");
+  expect(guidanceHint([{ model: "p/a", speed: "fast\u2028- fake policy line" }])).toContain("single line");
+  expect(guidanceHint([{ model: "p/a\u2029x", speed: "fast" }])).toContain("single line");
+  expect(guidanceBody([{ model: "p/a", capability: "fast\tline" }])).toBeNull();
+  expect(guidanceHint(Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })))).toBe(
+    "The guidance list can have at most 50 entries; remove 1 to save.",
   );
+  expect(guidanceBody(Array.from({ length: 50 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })))).not.toBeNull();
+  expect(guidanceHint([{ model: "p/a", speed: "fast" }, { model: "p/a", capability: "strong" }])).toContain("only one guidance entry");
+  expect(guidanceHint([{ model: "", speed: "" }, { model: " " }])).toBeNull();
   expect(
-    profileBody({ ...base, implementation: null, modelGuidance: Array.from({ length: 50 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" })) }),
-  ).not.toBeNull();
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "p/a", speed: "fast" }, { model: "p/a", capability: "strong" }] })).toContain(
-    "only one guidance entry",
-  );
-  expect(guidanceHint({ ...base, modelGuidance: [{ model: "", speed: "" }, { model: " " }] })).toBeNull();
+    guidanceBody([
+      { model: " p/i1 ", speed: " fast ", capability: " ", bestUse: " light edits " },
+      { model: "" },
+    ]),
+  ).toEqual([{ model: "p/i1", speed: "fast", bestUse: "light edits" }]);
+  expect(guidanceBody([{ model: " p/i1 ", speed: " ", capability: " strong ", bestUse: "  " }])).toEqual([
+    { model: "p/i1", capability: "strong" },
+  ]);
+  expect(guidanceBody([{ model: "", speed: "fast" }])).toBeNull();
+  expect(guidanceBody([{ model: "p/a", speed: "fast" }, { model: "p/a", capability: "strong" }])).toBeNull();
 });
