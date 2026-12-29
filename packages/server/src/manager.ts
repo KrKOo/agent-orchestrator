@@ -313,6 +313,12 @@ export class ManagerService {
           this.onManagerTerminal(task, run, status, ev.payload.error);
         return;
       }
+      case "run.models": {
+        if (!this.tasks.acceptManagerModelEvent(run.id, ev.payload.models)) return;
+        this.tasks.publish(task.id, { t: "run", run: runRow(this.tasks.run(run.id) ?? run) });
+        this.tasks.noteManagerModelsApplied(run.id, ev.payload.models);
+        return;
+      }
       case "acp.update": {
         // Live transcript of the task's current manager run for the task stream; never replayed.
         this.tasks.publish(task.id, { t: "manager", event: ev });
@@ -334,6 +340,7 @@ export class ManagerService {
 
   private onManagerTerminal(task: TaskRecord, run: RunRecord, status: "succeeded" | "failed" | "cancelled", error?: string): void {
     const closing = this.tasks.takeClosingStop(run.id);
+    this.tasks.clearPendingManagerSwitches(run.id);
     if (status === "succeeded") {
       // Idle exit: respawn while items remain unconsumed; `ensureManager` no-ops otherwise.
       const fresh = this.tasks.get(task.id);

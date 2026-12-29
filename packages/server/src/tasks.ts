@@ -26,6 +26,7 @@ import {
   type TaskEventKind,
   type TaskIntegration,
   type TaskMessage,
+  type TaskModels,
   type TaskRepo,
   type TaskRow,
   type TaskScratchRepo,
@@ -39,14 +40,16 @@ import { taskRepoWorkspace } from "./builtin-flows";
 import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
 import { schema, type Db, type Tx } from "./db";
+import type { PendingTaskModelSwitch } from "./db/schema";
 import { copyRepoName, GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/workspace";
 import { modelPolicyBrief } from "./model-policy";
+import { type Op, opErrorMessage, opFailure } from "./ops";
 import { isTerminal } from "./runs";
 import { runRow, taskMessageRow, taskRow } from "./rows";
 import type { AppDeps } from "./deps";
 import type { Hub } from "./hub";
 
-const { tasks, taskMessages, runs, runSteps } = schema;
+const { tasks, taskMessages, runs, runSteps, runEvents } = schema;
 
 /** Id of the built-in manager flow; its definition is built per task, never stored in `flows`. */
 export const MANAGER_FLOW_ID = "builtin:manager";
@@ -398,11 +401,82 @@ function isPolicyNote(message: TaskMessage): boolean {
   return message.role === "event" && message.event === "note" && message.text.startsWith(POLICY_NOTE);
 }
 
+type ManagerModelNoteMode = "switched" | "unchanged" | "started";
+
 /** Tells the manager that the task's model policy is now `text` (`modelPolicyBrief`; empty: there is none anymore). */
-function policyChangedText(text: string): string {
-  return `${POLICY_NOTE} That applies to runs you start or retry from now on; runs already started keep their models. No answer is needed unless it changes your plan.\n${
+function policyChangedText(text: string, mode: ManagerModelNoteMode): string {
+  const live =
+    mode === "switched"
+      ? "The manager's models switch now, or at its next agent turn when its harness must restart."
+      : mode === "unchanged"
+        ? "The manager's models stay as they are."
+        : "The manager uses the task's current models from its start; a later model change switches it now, or at its next agent turn when its harness must restart.";
+  return `${POLICY_NOTE} ${live} The policy applies to runs you start or retry from now on; child runs already started keep their models. No answer is needed unless it changes your plan.\n${
     text || NO_POLICY
   }`;
+}
+
+/** Effective role → model map, matching the runner's `harnessRoleModels` (`smolModel` falls back to `model`). */
+function effectiveHarnessModels(spec: HarnessModels): Map<string, string> {
+  const roles = new Map<string, string>(Object.entries(spec.modelRoles ?? {}));
+  roles.set("default", spec.model);
+  roles.set("smol", spec.smolModel ?? spec.modelRoles?.smol ?? spec.model);
+  return roles;
+}
+
+/** Whether two sets of harness models give every role the same effective model. */
+function sameHarnessModels(a: HarnessModels, b: HarnessModels): boolean {
+  const rolesA = effectiveHarnessModels(a);
+  const rolesB = effectiveHarnessModels(b);
+  const roles = new Set([...rolesA.keys(), ...rolesB.keys()]);
+  for (const role of roles) if (rolesA.get(role) !== rolesB.get(role)) return false;
+  return true;
+}
+
+/** Whether two task model policies are the same snapshot. */
+function sameModelPolicy(a: TaskSettings["modelPolicy"], b: TaskSettings["modelPolicy"]): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (a.profile?.id !== b.profile?.id || a.profile?.name !== b.profile?.name) return false;
+  if (a.implementation !== b.implementation || a.review !== b.review || a.light !== b.light) return false;
+  if (a.pool === b.pool) return true;
+  if (!a.pool || !b.pool || a.pool.length !== b.pool.length) return false;
+  return a.pool.every((model, i) => model === b.pool![i]);
+}
+
+/** Whether two task settings carry the same model fields. */
+function sameTaskModels(a: Pick<TaskSettings, "managerModels" | "modelPolicy">, b: Pick<TaskSettings, "managerModels" | "modelPolicy">): boolean {
+  return sameHarnessModels(a.managerModels, b.managerModels) && sameModelPolicy(a.modelPolicy, b.modelPolicy);
+}
+
+/** The task model fields of `settings`, omitting an unset policy (`TaskModels` leaves it out too). */
+function taskModelsWithPolicy(managerModels: HarnessModels, modelPolicy: TaskSettings["modelPolicy"]): TaskModels {
+  return modelPolicy === undefined ? { managerModels } : { managerModels, modelPolicy };
+}
+
+/** The task model fields of `settings`, omitting an unset policy (`TaskModels` leaves it out too). */
+function taskModelsFrom(settings: Pick<TaskSettings, "managerModels" | "modelPolicy">): TaskModels {
+  return taskModelsWithPolicy(settings.managerModels, settings.modelPolicy);
+}
+
+/** Whether two sets of task models are the same snapshot. */
+function sameTaskModelsOf(a: TaskModels, b: TaskModels): boolean {
+  return sameHarnessModels(a.managerModels, b.managerModels) && sameModelPolicy(a.modelPolicy, b.modelPolicy);
+}
+
+/** A `run.models` event matched against the pending entries present when it arrived. */
+interface ModelConfirmation {
+  runId: string;
+  models: HarnessModels;
+  entryIds: string[];
+}
+
+/** A task model switch whose RPC is in flight (in memory only: the persisted pending entry survives a restart). */
+interface InFlightModelSwitch {
+  runId: string;
+  models: HarnessModels;
+  /** Set once the per-run switch chain actually starts this RPC; while queued behind another switch it gates nothing. */
+  started: boolean;
 }
 
 /**
@@ -512,6 +586,8 @@ export interface TaskServiceDeps {
   startManagerRun: (task: TaskRecord) => void;
   /** Works on the `copying` record of `upstream`; a no-op while that is already going on (`CopyService.start`). */
   startCopy: (taskId: string, upstream: string) => void;
+  /** Switches a run's models through `run-ops.setRunModels` (wired by app.ts to avoid a cycle). */
+  setRunModels: (runId: string, models: HarnessModels, onStart?: () => void) => Promise<Op<{ run: RunRow }>>;
 }
 
 /** Chat log + manager-run bookkeeping; also the in-memory task stream fan-out. */
@@ -522,6 +598,12 @@ export class TaskService {
   private cancelRun: (runId: string) => void = () => {};
   /** Per task: the tail of the child-run start chain (`serializeChildStart`). */
   private readonly childStarts = new Map<string, Promise<unknown>>();
+  /** Per task: the tail of the model-updating task updates (`serializeTaskUpdate`). */
+  private readonly taskUpdates = new Map<string, Promise<unknown>>();
+  /** In-flight task model switches by persisted switch id; their matching `run.models` events wait for the RPC. */
+  private readonly inFlightModelSwitches = new Map<string, InFlightModelSwitch>();
+  /** Models of failed task switches per manager run: late or replayed `run.models` events for them are ignored. */
+  private readonly rejectedManagerModels = new Map<string, HarnessModels[]>();
   /**
    * Manager runs `stopManager` cancelled because their task was finished or archived, until their end is handled. A
    * runner-held run only ends once the runner confirms, and the user may reopen the task (or message it) meanwhile:
@@ -543,6 +625,47 @@ export class TaskService {
 
   get hub(): Hub {
     return this.deps.hub;
+  }
+
+  /**
+   * Whether a manager run's `run.models` event may update its stored definition and the task stream. The models of a
+   * task-level switch whose RPC is in flight are held back, and failed task switches reject their models: the task
+   * update's RPC outcome owns those, and any error leaves the previous definition unchanged.
+   */
+  acceptManagerModelEvent(runId: string, models: HarnessModels): boolean {
+    if (this.isManagerModelSwitchInFlight(runId, models)) return false;
+    return !this.rejectedManagerModels.get(runId)?.some((rejected) => sameHarnessModels(rejected, models));
+  }
+
+  /** Gates only the models of a task-level switch whose RPC is in flight; a run-page switch's event passes. */
+  private isManagerModelSwitchInFlight(runId: string, models: HarnessModels): boolean {
+    for (const state of this.inFlightModelSwitches.values()) {
+      if (state.started && state.runId === runId && sameHarnessModels(state.models, models)) return true;
+    }
+    return false;
+  }
+
+  /** Keeps a definite refusal of `models` for a live manager run (until it ends or that choice is accepted later). */
+  private rejectManagerModels(runId: string, models: HarnessModels): void {
+    const run = this.run(runId);
+    if (!run || isTerminal(run.status)) return;
+    const list = this.rejectedManagerModels.get(runId) ?? [];
+    if (!list.some((entry) => sameHarnessModels(entry, models))) list.push(models);
+    this.rejectedManagerModels.set(runId, list);
+  }
+
+  /** Stops rejecting `models` for `runId` once that choice is accepted or its run already has it. */
+  private allowManagerModels(runId: string, models: HarnessModels): void {
+    const list = this.rejectedManagerModels.get(runId);
+    if (!list) return;
+    const remaining = list.filter((entry) => !sameHarnessModels(entry, models));
+    if (remaining.length === 0) this.rejectedManagerModels.delete(runId);
+    else this.rejectedManagerModels.set(runId, remaining);
+  }
+
+  /** A new switch request (from any API, also the run page) supersedes an earlier refusal of the same models. */
+  clearManagerModelRejection(runId: string, models: HarnessModels): void {
+    this.allowManagerModels(runId, models);
   }
 
   get(id: string): TaskRecord | undefined {
@@ -666,6 +789,7 @@ export class TaskService {
       copies,
       inboxAckedSeq: 0,
       managerRunId: null,
+      pendingModelSwitches: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -684,19 +808,13 @@ export class TaskService {
   }
 
   /**
-   * Renames, replaces settings or sets the status; `done`/`archived` also cancel the live manager run, and
-   * reopening (`active`) delivers what arrived meanwhile and retries failed copies. New settings must yield a valid
-   * manager definition; on an open task they start copies of new upstreams, but retry none. Replacing a first repository
-   * whose copy failed reactivates the task. `models` replaces only the models, on the settings stored now. A live
-   * manager is told when that changes the model policy; any other one reads it in its brief, or behind an older note it
-   * has not read yet.
+   * Validates `body` against task `task` and returns the columns to write and the settings the task will have.
+   * Nothing is written: `updateTask` runs it before switching a live manager run's models.
    */
-  update(id: string, body: UpdateTaskBody): TaskRow | null {
-    const task = this.get(id);
-    if (!task) return null;
+  private planUpdate(task: TaskRecord, body: UpdateTaskBody): { set: Partial<typeof tasks.$inferInsert>; settings: TaskSettings } {
     const set: Partial<typeof tasks.$inferInsert> = { updatedAt: Date.now() };
     if (body.settings !== undefined) {
-      const { settings, copies } = normalizeRepos(body.settings, id, task.copies, this.deps.gitea, (repo) => this.isReadyCopy(repo));
+      const { settings, copies } = normalizeRepos(body.settings, task.id, task.copies, this.deps.gitea, (repo) => this.isReadyCopy(repo));
       managerDefinition({ ...task, settings });
       set.settings = settings;
       set.copies = copies;
@@ -713,6 +831,32 @@ export class TaskService {
     }
     if (body.title !== undefined) set.title = body.title;
     if (body.status !== undefined) set.status = body.status;
+    return { set, settings: (set.settings ?? task.settings) as TaskSettings };
+  }
+
+  /**
+   * Renames, replaces settings or sets the status; `done`/`archived` also cancel the live manager run, and
+   * reopening (`active`) delivers what arrived meanwhile and retries failed copies. New settings must yield a valid
+   * manager definition; on an open task they start copies of new upstreams, but retry none. Replacing a first repository
+   * whose copy failed reactivates the task. `models` replaces only the models, on the settings stored now. A live
+   * manager is told when that changes the model policy; any other one reads it in its brief, or behind an older note it
+   * has not read yet. Synchronous storage only: the user-facing `updateTask` also switches a live manager run.
+   */
+  update(id: string, body: UpdateTaskBody): TaskRow | null {
+    const task = this.get(id);
+    if (!task) return null;
+    return taskRow(this.commitUpdate(task, body, this.planUpdate(task, body).set));
+  }
+
+  /** Writes a validated update and its side effects; `task` is the row `set` was planned against. */
+  private commitUpdate(
+    task: TaskRecord,
+    body: UpdateTaskBody,
+    set: Partial<typeof tasks.$inferInsert>,
+    opts: { switchedRunIds?: Set<string> } = {},
+  ): TaskRecord {
+    const id = task.id;
+    const liveBefore = this.liveManagerRun(task);
     let updated = (this.deps.db.update(tasks).set(set).where(eq(tasks.id, id)).returning().get() ?? this.get(id)) as TaskRecord;
     this.publishTask(updated);
     // A finished or archived task has no manager anymore; cancelling a terminal run is a no-op.
@@ -731,10 +875,422 @@ export class TaskService {
       // The next manager reads its brief first and then the inbox: an unread note about an older policy would be the
       // last word. The new one is only stored behind it, since a changed policy alone starts no manager.
       if (live || this.inbox(id).some(isPolicyNote)) {
-        this.append({ taskId: id, role: "event", event: "note", text: policyChangedText(policy) }, { deliver: live });
+        const managerModelsChanged = !sameHarnessModels(updated.settings.managerModels, task.settings.managerModels);
+        const liveRun = this.liveManagerRun(this.get(id) ?? updated);
+        let mode: ManagerModelNoteMode;
+        if (
+          !liveRun ||
+          !OPEN_TASK_STATUSES.some((status) => status === updated.status) ||
+          liveRun.status === "queued" ||
+          this.closingStops.has(liveRun.id) ||
+          liveBefore?.id !== liveRun.id
+        )
+          mode = managerModelsChanged ? "started" : "unchanged";
+        else if (opts.switchedRunIds?.has(liveRun.id)) mode = "switched";
+        else mode = "unchanged";
+        this.append({ taskId: id, role: "event", event: "note", text: policyChangedText(policy, mode) }, { deliver: live });
       }
     }
-    return taskRow(updated);
+    return updated;
+  }
+
+  /**
+   * The user-facing task update (`PATCH /api/tasks/:id`, `update_task`): validates before switching the task's live
+   * manager run (queued runs take the models into their stored definition), then writes the task and its model-policy
+   * note only after the runner accepted the switch. Any refusal or offline/timeout error saves nothing, leaves the
+   * manager definition unchanged, and ignores late or replayed `run.models` events for the rejected models. Updates
+   * of one task are serialized, so an older slow switch cannot overwrite a newer choice; caller-side errors like
+   * invalid settings still throw `TaskError`. If the manager is replaced while its switch is pending, the
+   * replacement is switched too before the task update commits.
+   */
+  updateTask(id: string, body: UpdateTaskBody): Promise<Op<{ task: TaskRow }>> {
+    const apply = async (): Promise<Op<{ task: TaskRow }>> => {
+      const task = this.get(id);
+      if (!task) return opFailure(404, "Task not found");
+      const plan = this.planUpdate(task, body);
+      const taskModelsChanged = body.models !== undefined || !sameTaskModels(plan.settings, task.settings);
+      const switchedLiveRunIds = new Set<string>();
+      const addedPendingIds: string[] = [];
+      const failSwitch = (runId: string, models: HarnessModels) => {
+        this.rejectManagerModels(runId, models);
+        this.removePendingModelSwitches(id, addedPendingIds);
+        addedPendingIds.length = 0;
+      };
+      try {
+        if (taskModelsChanged) {
+          const switchedRuns = new Set<string>();
+          for (;;) {
+            const latest = this.get(id);
+            if (!latest) return opFailure(404, "Task not found");
+            const nextPlan = this.planUpdate(latest, body);
+            const status = (nextPlan.set.status ?? latest.status) as TaskRecord["status"];
+            if (!OPEN_TASK_STATUSES.some((open) => open === status)) break;
+            const manager = this.liveManagerRun(latest);
+            if (!manager || this.closingStops.has(manager.id) || switchedRuns.has(manager.id)) break;
+            const target = taskModelsFrom(nextPlan.settings);
+            if (sameHarnessModels(manager.definition.harness, target.managerModels)) {
+              this.allowManagerModels(manager.id, target.managerModels);
+              switchedRuns.add(manager.id);
+              continue;
+            }
+            const pending: PendingTaskModelSwitch = {
+              id: ulid(),
+              runId: manager.id,
+              models: target,
+              before: taskModelsFrom(latest.settings),
+              sinceSeq: this.lastRunSeq(manager.id),
+              body,
+            };
+            this.addPendingModelSwitch(id, pending);
+            addedPendingIds.push(pending.id);
+            const state: InFlightModelSwitch = {
+              runId: manager.id,
+              models: target.managerModels,
+              started: false,
+            };
+            this.inFlightModelSwitches.set(pending.id, state);
+            let switched: Op<{ run: RunRow }>;
+            try {
+              switched = await this.deps.setRunModels(manager.id, target.managerModels, () => {
+                state.started = true;
+              });
+            } catch (err) {
+              failSwitch(manager.id, target.managerModels);
+              throw err;
+            }
+            if (!switched.ok) {
+              // The manager ended while this switch waited behind another switch on the run. Re-read the task so
+              // the update commits without a live manager or switches its replacement instead of failing.
+              if (switched.status === 409 && opErrorMessage(switched) === "Run already finished") {
+                this.removePendingModelSwitch(id, pending.id);
+                this.inFlightModelSwitches.delete(pending.id);
+                const addedAt = addedPendingIds.indexOf(pending.id);
+                if (addedAt >= 0) addedPendingIds.splice(addedAt, 1);
+                switchedRuns.add(manager.id);
+                continue;
+              }
+              failSwitch(manager.id, target.managerModels);
+              return switched;
+            }
+            this.inFlightModelSwitches.delete(pending.id);
+            this.allowManagerModels(manager.id, target.managerModels);
+            switchedRuns.add(manager.id);
+            if (manager.status !== "queued") switchedLiveRunIds.add(manager.id);
+          }
+        }
+        const latest = this.get(id);
+        if (!latest) {
+          this.removePendingModelSwitches(id, addedPendingIds);
+          return opFailure(404, "Task not found");
+        }
+        const finalPlan = this.planUpdate(latest, body);
+        const clearedIds = taskModelsChanged ? latest.pendingModelSwitches.map((entry) => entry.id) : [];
+        const targetModels = taskModelsFrom(finalPlan.settings).managerModels;
+        const superseded = taskModelsChanged
+          ? latest.pendingModelSwitches.filter((entry) => !sameHarnessModels(entry.models.managerModels, targetModels))
+          : [];
+        if (taskModelsChanged) finalPlan.set.pendingModelSwitches = [];
+        const updated = this.commitUpdate(latest, body, finalPlan.set, { switchedRunIds: switchedLiveRunIds });
+        for (const entry of superseded) this.rejectManagerModels(entry.runId, entry.models.managerModels);
+        for (const entryId of clearedIds) this.inFlightModelSwitches.delete(entryId);
+        return { ok: true, task: taskRow(updated) };
+      } catch (err) {
+        this.removePendingModelSwitches(id, addedPendingIds);
+        throw err;
+      }
+    };
+    // Only updates that may change the task models wait behind an earlier model-switch RPC; a title or status update
+    // must still rename, stop or reopen the task at once while that RPC is pending.
+    return body.models !== undefined || body.settings !== undefined ? this.serializeTaskUpdate(id, apply) : apply();
+  }
+
+  /**
+   * Reconciles persisted pending model switches after a server restart: a switch the runner already applied (its
+   * `run.models` projection or a gated event survived) updates the task and definition, also on a terminal run;
+   * unreached entries of finished/queued/missing runs are dropped, and live entries whose run still holds the old
+   * models stay for replay. Ambiguous policy entries resolve their shared manager models while preserving the task's
+   * current policy, so reconciliation terminates.
+   */
+  reconcilePendingModelSwitches(): void {
+    const pending = this.deps.db.select().from(tasks).all().filter((task) => task.pendingModelSwitches.length > 0);
+    for (const task of pending) {
+      for (const entry of [...task.pendingModelSwitches]) {
+        const current = this.get(task.id);
+        if (!current?.pendingModelSwitches.some((candidate) => candidate.id === entry.id)) continue;
+        const run = this.run(entry.runId);
+        if (!run) {
+          this.removePendingModelSwitch(task.id, entry.id);
+          continue;
+        }
+        const applied = this.confirmedPendingModels(entry, run);
+        if (applied) {
+          try {
+            this.confirmManagerModels(task.id, entry.runId, applied);
+          } catch (err) {
+            console.error(`[tasks] reconciling task ${task.id} model switch failed:`, err);
+            this.removePendingModelSwitch(task.id, entry.id);
+            continue;
+          }
+          const latestRun = this.run(entry.runId);
+          if (latestRun && !sameHarnessModels(latestRun.definition.harness, applied)) {
+            this.writeRunModels(entry.runId, applied);
+          }
+          continue;
+        }
+        // A terminal or queued run with no applied evidence never switched the runner for this entry.
+        if (isTerminal(run.status) || run.status === "queued") this.removePendingModelSwitch(task.id, entry.id);
+      }
+    }
+  }
+
+  /** Models proving `entry` was applied on `run`: its stored definition or a matching stored `run.models` event. */
+  private confirmedPendingModels(entry: PendingTaskModelSwitch, run: RunRecord): HarnessModels | undefined {
+    if (sameHarnessModels(run.definition.harness, entry.models.managerModels)) return entry.models.managerModels;
+    return this.storedAppliedModels(entry);
+  }
+
+  /** Confirms pending switches of `runId` that match `models`, applying the task model fields they carried. */
+  private confirmManagerModels(taskId: string, runId: string, models: HarnessModels): void {
+    const current = this.get(taskId);
+    if (!current) return;
+    const matches = current.pendingModelSwitches.filter(
+      (entry) => entry.runId === runId && sameHarnessModels(entry.models.managerModels, models),
+    );
+    if (matches.length === 0) return;
+    this.reconcileTaskModelConfirmation(taskId, {
+      runId,
+      models,
+      entryIds: matches.map((entry) => entry.id),
+    });
+  }
+
+  /** Highest stored event seq of a run; a pending switch records it to tell later `run.models` events apart. */
+  private lastRunSeq(runId: string): number {
+    const last = this.deps.db
+      .select({ seq: runEvents.seq })
+      .from(runEvents)
+      .where(eq(runEvents.runId, runId))
+      .orderBy(desc(runEvents.seq))
+      .limit(1)
+      .get();
+    return last?.seq ?? 0;
+  }
+
+  /** Models of a stored `run.models` event after `entry` was sent that confirm the runner applied its switch. */
+  private storedAppliedModels(entry: PendingTaskModelSwitch): HarnessModels | undefined {
+    const rows = this.deps.db
+      .select({ payload: runEvents.payload })
+      .from(runEvents)
+      .where(
+        and(
+          eq(runEvents.runId, entry.runId),
+          eq(runEvents.type, "run.models"),
+          gt(runEvents.seq, entry.sinceSeq ?? 0),
+        ),
+      )
+      .orderBy(asc(runEvents.seq))
+      .all();
+    for (const row of rows) {
+      const models = (row.payload as { models?: HarnessModels } | null)?.models;
+      if (models && sameHarnessModels(models, entry.models.managerModels)) return models;
+    }
+    return undefined;
+  }
+
+  /** Writes models confirmed by a gated `run.models` event into the run definition and publishes the change. */
+  private writeRunModels(runId: string, models: HarnessModels): void {
+    const run = this.run(runId);
+    if (!run) return;
+    const definition = { ...run.definition, harness: { id: run.definition.harness.id, ...models } };
+    this.deps.db.update(runs).set({ definition }).where(eq(runs.id, runId)).run();
+    this.deps.hub.publishRunChange(runId);
+  }
+
+  /**
+   * A manager run's `run.models` event: reconcile a pending task switch left by a crash or restart once the runner
+   * applied it. While another task update is in flight, confirmation waits for that serialized update; an event of an
+   * in-flight switch is held back by `acceptManagerModelEvent`.
+   */
+  noteManagerModelsApplied(runId: string, models: HarnessModels): void {
+    if (!this.acceptManagerModelEvent(runId, models)) return;
+    const run = this.run(runId);
+    if (!run) return;
+    const task = run.taskId ? this.get(run.taskId) : undefined;
+    if (!task) return;
+    const matches = task.pendingModelSwitches.filter(
+      (entry) => entry.runId === runId && sameHarnessModels(entry.models.managerModels, models),
+    );
+    if (matches.length === 0) return;
+    // A terminal run's event is not projected by RunService, but it still confirms the model switch.
+    if (!sameHarnessModels(run.definition.harness, models)) this.writeRunModels(runId, models);
+    const confirmation: ModelConfirmation = { runId, models, entryIds: matches.map((entry) => entry.id) };
+    if (!this.taskUpdates.has(task.id)) {
+      this.reconcileTaskModelConfirmation(task.id, confirmation);
+      return;
+    }
+    void this.serializeTaskUpdate<unknown>(task.id, async () => {
+      this.reconcileTaskModelConfirmation(task.id, confirmation);
+    }).catch((err) => {
+      console.error(`[tasks] reconciling task ${task.id} model switch failed:`, err);
+    });
+  }
+
+  /**
+   * Clears a terminal manager run's rejections and unresolved pending switches. An in-flight switch is kept until its
+   * RPC settles (the task update either switches the replacement and commits, or removes it).
+   */
+  clearPendingManagerSwitches(runId: string): void {
+    this.rejectedManagerModels.delete(runId);
+    const run = this.run(runId);
+    if (!run?.taskId) return;
+    const task = this.get(run.taskId);
+    if (!task) return;
+    for (const entry of [...task.pendingModelSwitches]) {
+      if (entry.runId !== runId || this.inFlightModelSwitches.has(entry.id)) continue;
+      this.removePendingModelSwitch(task.id, entry.id);
+    }
+  }
+
+  /**
+   * Drops unresolved task model switches of `runId` when a switch from outside task reconciliation takes over. An
+   * in-flight task update keeps owning its entry; stale entries left by a crash or refusal must not be confirmed by the
+   * new switch's `run.models` event.
+   */
+  retirePendingManagerSwitches(runId: string): void {
+    const run = this.run(runId);
+    if (!run?.taskId) return;
+    const task = this.get(run.taskId);
+    if (!task) return;
+    for (const entry of [...task.pendingModelSwitches]) {
+      if (entry.runId !== runId || this.inFlightModelSwitches.has(entry.id)) continue;
+      this.removePendingModelSwitch(task.id, entry.id);
+    }
+  }
+
+  private addPendingModelSwitch(taskId: string, pending: PendingTaskModelSwitch): void {
+    this.updatePendingModelSwitches(taskId, (entries) => [...entries, pending]);
+  }
+
+  private removePendingModelSwitch(taskId: string, pendingId: string): void {
+    this.removePendingModelSwitches(taskId, [pendingId]);
+  }
+
+  private removePendingModelSwitches(taskId: string, pendingIds: string[]): void {
+    if (pendingIds.length === 0) return;
+    const ids = new Set(pendingIds);
+    for (const id of pendingIds) this.inFlightModelSwitches.delete(id);
+    this.updatePendingModelSwitches(taskId, (entries) => {
+      const remaining = entries.filter((entry) => !ids.has(entry.id));
+      return remaining.length === entries.length ? entries : remaining;
+    });
+  }
+
+  private updatePendingModelSwitches(
+    taskId: string,
+    update: (entries: PendingTaskModelSwitch[]) => PendingTaskModelSwitch[],
+  ): void {
+    const task = this.get(taskId);
+    if (!task) return;
+    const next = update(task.pendingModelSwitches);
+    if (next === task.pendingModelSwitches) return;
+    this.deps.db.update(tasks).set({ pendingModelSwitches: next }).where(eq(tasks.id, taskId)).run();
+  }
+
+  /**
+   * Reconciles `run.models` confirmation for pending switches matching the event. The event carries only manager
+   * models; if matching pending switches disagree on `modelPolicy`, only those manager models are applied and the
+   * current task policy is preserved. A newer task manager-model choice still wins.
+   */
+  private reconcileTaskModelConfirmation(taskId: string, confirmation: ModelConfirmation): void {
+    const task = this.get(taskId);
+    if (!task) return;
+    const entryIds = new Set(confirmation.entryIds);
+    const matches = task.pendingModelSwitches.filter(
+      (entry) =>
+        entryIds.has(entry.id) &&
+        entry.runId === confirmation.runId &&
+        sameHarnessModels(entry.models.managerModels, confirmation.models),
+    );
+    if (matches.length === 0) return;
+    const newestIndex = Math.max(
+      ...task.pendingModelSwitches.map((entry, index) => (matches.includes(entry) ? index : -1)),
+    );
+    const newest = task.pendingModelSwitches[newestIndex]!;
+    const target = newest.models;
+    const unambiguous = matches.every((entry) => sameTaskModelsOf(entry.models, target));
+    const oldModels = taskModelsFrom(task.settings);
+    let nextModels = oldModels;
+    if (unambiguous) {
+      if (sameTaskModelsOf(oldModels, newest.before)) nextModels = target;
+      else if (sameHarnessModels(task.settings.managerModels, newest.before.managerModels)) {
+        nextModels = taskModelsWithPolicy(target.managerModels, task.settings.modelPolicy);
+      }
+    } else if (sameHarnessModels(task.settings.managerModels, newest.before.managerModels)) {
+      nextModels = taskModelsWithPolicy(confirmation.models, task.settings.modelPolicy);
+    }
+    const taskUnchanged = sameTaskModelsOf(oldModels, newest.before);
+    const extraFields =
+      newest.body !== undefined &&
+      (newest.body.title !== undefined || newest.body.settings !== undefined || newest.body.status !== undefined);
+    // A combined request is all-or-nothing: if the task changed meanwhile, keep the pending entry unresolved.
+    if (extraFields && !taskUnchanged) return;
+    const apply = !sameTaskModelsOf(nextModels, oldModels) || extraFields;
+    // Validate the planned update before mutating pending entries or the replacement manager's definition, so a stale
+    // persisted body that no longer validates leaves the existing state untouched.
+    let pendingUpdate: { body: UpdateTaskBody; set: Partial<typeof tasks.$inferInsert> } | undefined;
+    if (apply) {
+      const body: UpdateTaskBody =
+        newest.body === undefined ? { models: nextModels } : { ...newest.body, models: nextModels };
+      const planned = this.planUpdate(task, body);
+      // A replacement manager started from the old settings during a crash must receive the new models too.
+      const live = this.liveManagerRun(task);
+      if (live && live.id !== confirmation.runId) {
+        if (live.status === "queued") {
+          if (!sameHarnessModels(live.definition.harness, nextModels.managerModels)) {
+            this.writeRunModels(live.id, nextModels.managerModels);
+          }
+        } else if (!sameHarnessModels(live.definition.harness, nextModels.managerModels)) {
+          // Its runner must take the switch over RPC; keep the pending entry unresolved instead of diverging.
+          return;
+        }
+      }
+      pendingUpdate = { body, set: planned.set };
+    }
+    // A confirmation of the newest matched switch also makes every older pending switch of that run obsolete,
+    // so an older queued event cannot overwrite this confirmed choice later.
+    const removed = task.pendingModelSwitches.filter(
+      (entry, index) => entry.runId === confirmation.runId && index <= newestIndex,
+    );
+    const removedIds = new Set(removed.map((entry) => entry.id));
+    for (const entry of removed) {
+      if (!sameHarnessModels(entry.models.managerModels, confirmation.models)) {
+        this.rejectManagerModels(entry.runId, entry.models.managerModels);
+      }
+    }
+    for (const id of removedIds) this.inFlightModelSwitches.delete(id);
+    const remaining = task.pendingModelSwitches
+      .filter((entry) => !removedIds.has(entry.id))
+      .map((entry) => (apply && sameTaskModelsOf(entry.before, oldModels) ? { ...entry, before: nextModels } : entry));
+    if (pendingUpdate) {
+      pendingUpdate.set.pendingModelSwitches = remaining;
+      this.commitUpdate(task, pendingUpdate.body, pendingUpdate.set, { switchedRunIds: new Set([confirmation.runId]) });
+    } else {
+      this.updatePendingModelSwitches(taskId, () => remaining);
+    }
+  }
+
+  /**
+   * Runs `fn` after every earlier task update of `taskId` settled, so a slower `job.setModels` RPC of an older
+   * profile choice cannot overwrite a newer choice's manager run definition or task settings.
+   */
+  private serializeTaskUpdate<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const next = (this.taskUpdates.get(taskId) ?? Promise.resolve()).then(fn);
+    const tail = next.catch(() => {});
+    this.taskUpdates.set(taskId, tail);
+    void tail.then(() => {
+      if (this.taskUpdates.get(taskId) === tail) this.taskUpdates.delete(taskId);
+    });
+    return next;
   }
 
   /**

@@ -338,8 +338,9 @@ The server enforces this on every run the manager starts or retries: fixed model
 a model that is not allowed is refused. Runs you start or retry yourself, and models you switch on a run, are not limited.
 
 A task keeps a copy of the profile, so editing or deleting the profile changes no task. "Switch profile" on the task page
-applies another one, or the latest version of the same one, to new runs and retries; the manager's own model changes with its
-next session. Over the API, `/api/model-profiles` manages your profiles, and a task takes
+applies another one, or the latest version of the same one, to new runs and retries and switches the live manager now (at its
+next agent turn when its harness must restart); child runs already started keep their models. Over the API, `/api/model-profiles`
+manages your profiles, and a task takes
 `managerModels` and `modelPolicy` in its settings (`PATCH /api/tasks/:id` with `models` changes only these two). Without
 `modelPolicy` there are no limits.
 

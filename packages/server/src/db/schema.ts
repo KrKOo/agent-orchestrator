@@ -12,9 +12,11 @@ import type {
   TaskCopies,
   TaskEventKind,
   TaskIntegration,
+  TaskModels,
   TaskScratchRepo,
   TaskSettings,
   TaskStatus,
+  UpdateTaskBody,
   WorkspaceInfo,
 } from "@orch/protocol";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
@@ -182,6 +184,20 @@ export const webhookDeliveries = sqliteTable("webhook_deliveries", {
   receivedAt: integer("received_at").notNull(),
 });
 
+/** A manager model switch persisted while its RPC is pending, so a restart can reconcile the run and task settings. */
+export interface PendingTaskModelSwitch {
+  id: string;
+  runId: string;
+  /** Task model fields to apply if the runner applied the switch before the crash. */
+  models: TaskModels;
+  /** Task model fields before the request; a newer successful update wins over an older late event. */
+  before: TaskModels;
+  /** Highest stored event seq when the request was sent: a matching `run.models` after it is this switch's. */
+  sinceSeq?: number;
+  /** The full update when the request combined models with other fields, applied atomically on reconciliation. */
+  body?: UpdateTaskBody;
+}
+
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
@@ -198,6 +214,8 @@ export const tasks = sqliteTable("tasks", {
   inboxAckedSeq: integer("inbox_acked_seq").notNull().default(0),
   /** Current (or last) manager run. */
   managerRunId: text("manager_run_id"),
+  /** Task model switches whose RPC was pending at a crash, persisted so startup can reconcile them. */
+  pendingModelSwitches: text("pending_model_switches", { mode: "json" }).$type<PendingTaskModelSwitch[]>().notNull().default([]),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

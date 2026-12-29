@@ -5,7 +5,7 @@ import { openQuestion } from "../tasks";
 import { RESULT_MAX } from "./bounded";
 import { patchDocument, show, SOURCES, taskDocument } from "./documents";
 import { runSummary } from "./run-tools";
-import { AFTER_TEXT, defineTool, page, ROW_ROOM, rowsAfter, UserToolError } from "./tool";
+import { AFTER_TEXT, defineTool, page, ROW_ROOM, rowsAfter, unwrap, UserToolError } from "./tool";
 
 const TaskId = z.string().min(1).describe("Task id");
 const Upstream = z.string().min(1).describe('GitHub repository the task works on through a copy, "owner/name" (upstream in the task\'s settings)');
@@ -66,17 +66,13 @@ export const TASK_TOOLS = [
   defineTool({
     name: "update_task",
     description:
-      "Rename a task, replace its settings, change only its models, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full. models switches the model profile: pass taskModels of list_model_profiles.",
+      "Rename a task, replace its settings, change only its models, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full. models switches the model profile: pass taskModels of list_model_profiles; a live manager switches now (or at its next agent turn when its harness must restart), while child runs already started keep their models.",
     // Archiving a task or marking it done stops its manager.
     destructive: true,
     webMethods: ["updateTask"],
     complete: ["settings", "models"],
     args: UpdateTaskBody.extend({ taskId: TaskId }),
-    run: ({ deps }, { taskId, ...body }) => {
-      const task = deps.tasks.update(taskId, body);
-      if (!task) throw new UserToolError("Task not found");
-      return showTask(task);
-    },
+    run: async ({ deps }, { taskId, ...body }) => showTask(unwrap(await deps.tasks.updateTask(taskId, body)).task),
   }),
   defineTool({
     name: "post_task_message",

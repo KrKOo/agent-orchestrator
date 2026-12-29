@@ -58,7 +58,10 @@ function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: (
       onChanged();
       onClose();
     },
-    onError: (err) => toast(`Switch failed: ${errorMessage(err)}`, { kind: "error" }),
+    onError: (err) => {
+      toast(`Switch failed: ${errorMessage(err)}`, { kind: "error" });
+      onChanged();
+    },
   });
   return (
     <div className="task-switch-profile">
@@ -81,8 +84,9 @@ function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: (
           <p className="small muted profile-summary">{profileSummary(selected)}</p>
           <UnavailableModels models={namedModels(taskModelsOf(selected).managerModels, selected)} />
           <p className="small muted">
-            Applies to new runs and retries by the manager; runs already started keep their models. The manager's own model
-            changes with its next session. Applying the same profile again takes over its latest version.
+            Applies to runs the manager starts or retries, and switches the live manager now (at its next agent turn when its
+            harness must restart); child runs already started keep their models. Applying the same profile again takes over its
+            latest version.
           </p>
         </>
       ) : (
