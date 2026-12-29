@@ -333,9 +333,15 @@ Task settings (New task form, or `PATCH /api/tasks/:id`):
 
 **Model profiles.** A profile, made under Settings, says which models a task uses. You pick one when you create a task; your
 default one is preselected. It names the manager's model and, for each of implementation, review and light subtasks, either
-a fixed model or "Manager picks". Where the manager picks, it may use any model or only those you list, plus the fixed ones.
-The server enforces this on every run the manager starts or retries: fixed models win over flows and inputs, and a run with
-a model that is not allowed is refused. Runs you start or retry yourself, and models you switch on a run, are not limited.
+a fixed model or "Manager picks". Where the manager picks, it may use any model, only the models of that purpose's own
+group, or the shared pool (the default for profiles that do not set a purpose group; it includes the fixed models).
+The server enforces each purpose's candidates separately on every run the manager starts or retries: fixed models win over
+flows and inputs, and a run with a model that is not allowed for its purpose (including an unset review or light model that
+falls back to the main model) is refused. Runs you start or retry yourself, and models you switch on a run, are not limited.
+
+A profile can also carry optional **model guidance**: per model, your own observations of speed/latency, capability/quality
+and best use/trade-offs. The manager sees these in its brief and in `list_flows`; they are user observations, not live
+benchmark data, and missing guidance means unknown (the manager must not infer speed or quality from a model's name or size).
 
 A task keeps a copy of the profile, so editing or deleting the profile changes no task. "Switch profile" on the task page
 applies another one, or the latest version of the same one, to new runs and retries and switches the live manager now (at its
@@ -370,7 +376,7 @@ The manager's tools (`repo` arguments take a `host` when the name alone is ambig
 
 | Tool | What it does |
 |---|---|
-| `list_flows`, `get_flow` | Read the flows in the task's scope and the built-in ones (`get_flow` takes their ids too); `list_flows` also returns the available `models` the task's model policy allows |
+| `list_flows`, `get_flow` | Read the flows in the task's scope and the built-in ones (`get_flow` takes their ids too); `list_flows` also returns the available `models` the task's model policy allows, and with a policy its per-purpose choices and user model guidance in `modelPolicy` |
 | `validate_flow`, `create_flow`, `update_flow` | Check a definition; save a new flow for the task or replace one the task created |
 | `start_run`, `list_runs`, `get_run`, `cancel_run`, `retry_run` | Start and follow child runs of the task; `start_run` takes `repo`/`host` for built-in flows only, `get_run` returns submitted results in `structured`. Model policies apply |
 | `respond_intervention`, `respond_permission` | Answer the requests of runs the manager handles |
@@ -533,8 +539,9 @@ Bot: Created task "Fix the login" …
   | `parallel` | 1 to 20 runs at the same time; the number is the value |
 
 **Model profiles in Matrix.** When the owner of the new task has [model profiles](#tasks-manager-agent), the
-`model` question offers those instead of single models, each with its manager model and its fixed models or "manager
-picks". Your default profile is preselected, so `!skip` keeps it; a single model id is not accepted. When you created your
+`model` question offers those instead of single models, each with its manager model, its fixed models or "manager
+picks" (including its per-purpose and inherited shared candidate groups) and its model guidance. Your default profile is
+preselected, so `!skip` keeps it; a single model id is not accepted. When you created your
 first profile while a list of models was open, the bot takes only a full profile name and shows the profiles. Profiles are made
 and changed on the web Settings page. An exact name wins over a partial one ("fast" picks "Fast", not "Fast and cheap"),
 and one typed with its capitals over one that differs only in them; profiles with the same name can only be picked by

@@ -5,6 +5,7 @@ import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixService } from "../src/matrix";
 import { DRAFT_LIST_MAX, DRAFT_TTL_MS } from "../src/matrix-draft";
+import { CHUNK_MAX, CONTENT_MAX_BYTES } from "../src/matrix-format";
 import { createModelProfile, deleteModelProfile, setDefaultModelProfile, updateModelProfile } from "../src/model-profile-ops";
 import { addTask, caps, connectRunner } from "./helpers";
 import { ALICE, ROOM, setup } from "./matrix-helpers";
@@ -135,7 +136,16 @@ describe("Matrix task drafts", () => {
   });
 
   test("a model policy of the config stays; its profile name only while the manager model is the profile's", async () => {
-    const limits = { implementation: "openai/impl", review: null, light: null, pool: [MODEL] };
+    const limits = {
+      implementation: "openai/impl",
+      review: null,
+      light: null,
+      pool: [MODEL],
+      implementationPool: ["openai/ignored"],
+      reviewPool: null,
+      lightPool: ["anthropic/haiku"],
+      modelGuidance: [{ model: MODEL, speed: "fast", capability: "strong", bestUse: "everyday work" }],
+    };
     const modelPolicy = { profile: { id: "1", name: "Daily" }, ...limits };
     const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy } });
     offerModels(deps, [MODEL, "openai/gpt-5"]);
@@ -859,6 +869,110 @@ describe("model profiles", () => {
     const { settings } = only(deps);
     expect(settings.managerModels).toEqual({ model: "p/daily" });
     expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, review: "p/rev", pool: ["p/a"] });
+  });
+
+  test("role groups and user guidance show safely and are copied into the task snapshot", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const note = `@room http://x.io ${"x".repeat(90)}`;
+    const daily = add(deps, "Guided", {
+      implementation: null,
+      review: null,
+      light: null,
+      implementationPool: ["p/i1", "p/i2"],
+      reviewPool: null,
+      lightPool: ["p/l1"],
+      pool: ["p/shared"],
+      modelGuidance: [{ model: "p/i1", speed: "fast", capability: note, bestUse: "small edits" }],
+    });
+    setDefaultModelProfile(deps, null, daily.id);
+    offerModels(deps, ["p/i1", "p/i2", "p/l1", "p/shared", "p/guided"]);
+    const list = await openAt(say, "model");
+    expect(list).toContain("1. Guided (default) (current)");
+    expect(list).toContain("implementation: manager picks from p/i1, p/i2");
+    expect(list).toContain("review: manager picks any model");
+    expect(list).toContain("light subtasks: manager picks from p/l1");
+    expect(list).toContain("guidance (user observations, not live measurements):");
+    expect(list).toContain("speed: fast");
+    expect(list).toContain("best use: small edits");
+    expect(list).not.toContain("@room");
+    expect(list).not.toContain("http://x.io");
+    const [next] = await say("!skip");
+    expect(next).toContain("5/8 · Merge");
+    for (let i = 0; i < 3; i++) await say("!skip");
+    const [review] = await say("!skip");
+    expect(review).toContain('4. Model: profile "Guided"');
+    expect(review).toContain("• implementation: manager picks from p/i1, p/i2");
+    expect(review).toContain("• review: manager picks any model");
+    expect(review).toContain("• light subtasks: manager picks from p/l1");
+    expect(review).toContain("guidance (user observations, not live measurements):");
+    expect(review).toContain("speed: fast");
+    expect(review).toContain("capability: ");
+    expect(review).toContain("best use: small edits");
+    expect(review).not.toContain("@room");
+    expect(review).not.toContain("http://x.io");
+    const [created] = await say("!create");
+    expect(created).toContain('Model: profile "Guided"');
+    const { settings } = only(deps);
+    expect(settings.managerModels).toEqual({ model: "p/guided" });
+    expect(settings.modelPolicy).toEqual({
+      profile: { id: daily.id, name: "Guided" },
+      implementation: null,
+      review: null,
+      light: null,
+      pool: ["p/shared"],
+      implementationPool: ["p/i1", "p/i2"],
+      reviewPool: null,
+      lightPool: ["p/l1"],
+      modelGuidance: [{ model: "p/i1", speed: "fast", capability: note, bestUse: "small edits" }],
+    });
+  });
+
+  test("profile selection shows inherited shared pools and guidance, and bounds long explicit pools", async () => {
+    const { deps, say, sent } = setup({ taskSettings });
+    add(deps, "Shared", {
+      pool: ["p/shared-a", "p/shared-b"],
+      modelGuidance: [{ model: "p/shared-a", speed: "fast", bestUse: "small edits" }],
+    });
+    const long = (prefix: string) => Array.from({ length: DRAFT_LIST_MAX }, (_, i) => `${prefix}${String(i).padStart(2, "0")}-${"x".repeat(180)}`);
+    add(deps, "Huge", {
+      implementationPool: long("p/imp-"),
+      reviewPool: long("p/rev-"),
+      lightPool: long("p/light-"),
+      modelGuidance: [{ model: "p/imp-00-" + "x".repeat(180), speed: "s".repeat(120) }],
+    });
+    const before = sent.length;
+    const list = await openAt(say, "model");
+    expect(list).toContain("1. Shared (default)");
+    expect(list).toContain("the manager picks from: p/shared-a, p/shared-b");
+    expect(list).toContain("speed: fast");
+    expect(list).toContain("best use: small edits");
+    expect(list).toContain("2. Huge");
+    expect(list).toContain("implementation: manager picks from ");
+    expect(list).toContain("and 28 more");
+    for (const chunk of sent.slice(before)) {
+      expect(chunk.body.length).toBeLessThanOrEqual(CHUNK_MAX);
+      expect(Buffer.byteLength(JSON.stringify({ body: chunk.body, formatted_body: chunk.formatted_body }))).toBeLessThanOrEqual(
+        CONTENT_MAX_BYTES,
+      );
+    }
+  });
+
+  test("guidance output is bounded in entries and text length", async () => {
+    const { deps, say } = setup({ taskSettings });
+    add(deps, "Many", {
+      modelGuidance: Array.from({ length: DRAFT_LIST_MAX + 1 }, (_, i) => ({ model: `p/g${i}`, speed: "fast" })),
+    });
+    const long = add(deps, "Long", {
+      modelGuidance: [{ model: "p/long", speed: "s".repeat(120), capability: "c".repeat(120), bestUse: "b".repeat(120) }],
+    });
+    setDefaultModelProfile(deps, null, long.id);
+    const list = await openAt(say, "model");
+    expect(list).toContain("1. Many");
+    expect(list).toContain("… and 1 more");
+    expect(list).not.toContain("p/g30");
+    expect(list).toContain("2. Long");
+    expect(list).toContain("s".repeat(120));
+    expect(list).not.toContain("b".repeat(120));
   });
 
   test("picked by number, exact name or unique part; ambiguous, unknown and model ids are refused", async () => {

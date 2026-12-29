@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cpu, Plus } from "lucide-react";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
-import { EMPTY_PROFILE, namedModels, profileDraft, profileSummary } from "../modelProfiles";
+import { EMPTY_PROFILE, guidanceText, namedModels, profileDraft, profileSummary } from "../modelProfiles";
 import { EmptyState, Skeleton, useConfirm } from "../ui";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "./ModelProfileEditor";
 import { useToast } from "./Toast";
@@ -71,6 +71,15 @@ export function ModelProfiles() {
                 {p.isDefault && <span className="tag">default</span>}
               </div>
               <p className="small muted profile-summary">{profileSummary(p)}</p>
+              {(p.modelGuidance?.length ?? 0) > 0 && (
+                <ul className="small muted profile-guidance">
+                  {p.modelGuidance!.map((g) => (
+                    <li key={g.model}>
+                      <code>{g.model}</code>: {guidanceText(g)}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <UnavailableModels models={namedModels(taskModelsOf(p).managerModels, p)} />
               <div className="row gap wrap">
                 <button type="button" className="btn small" onClick={() => setEditing({ id: p.id, initial: profileDraft(p) })}>

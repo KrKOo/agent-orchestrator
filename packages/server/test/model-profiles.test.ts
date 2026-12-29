@@ -71,6 +71,56 @@ describe("/api/model-profiles", () => {
     expect(await names()).toEqual([]);
   });
 
+  test("role pools and guidance round-trip, validate on their fields, and leave legacy profiles unchanged", async () => {
+    const { call, names } = client(testDeps(), null);
+    const legacy = await call("POST", "", profile("Legacy"));
+    expect(legacy.status).toBe(201);
+    expect(legacy.json).not.toHaveProperty("implementationPool");
+    expect(legacy.json).not.toHaveProperty("modelGuidance");
+
+    const full = {
+      ...profile("Guided", { implementation: null, review: null, light: null }),
+      implementationPool: ["p/i1", "p/i2"],
+      reviewPool: null,
+      lightPool: ["p/l1"],
+      modelGuidance: [{ model: "p/i1", speed: " fast ", capability: "strong", bestUse: "light edits" }],
+    };
+    const created = await call("POST", "", full);
+    expect(created.status).toBe(201);
+    expect(created.json).toMatchObject({
+      ...full,
+      implementationPool: ["p/i1", "p/i2"],
+      reviewPool: null,
+      lightPool: ["p/l1"],
+      modelGuidance: [{ model: "p/i1", speed: "fast", capability: "strong", bestUse: "light edits" }],
+    });
+    expect((await call("PUT", `/${created.json.id}`, { ...full, reviewPool: ["p/r1"] })).json.reviewPool).toEqual(["p/r1"]);
+
+    for (const [body, field] of [
+      [{ ...full, implementationPool: [] }, "implementationPool"],
+      [{ ...full, reviewPool: [] }, "reviewPool"],
+      [{ ...full, lightPool: [] }, "lightPool"],
+      [{ ...full, modelGuidance: [{ model: "p/i1" }] }, "modelGuidance"],
+      [{ ...full, modelGuidance: [{ model: "p/i1", speed: "a\nb" }] }, "modelGuidance"],
+      [
+        {
+          ...full,
+          modelGuidance: [
+            { model: "p/i1", speed: "fast" },
+            { model: "p/i1", capability: "strong" },
+          ],
+        },
+        "modelGuidance",
+      ],
+    ] as const) {
+      const res = await call("POST", "", body);
+      expect([res.status, res.json.errors.some((e: string) => e.startsWith(field))]).toEqual([400, true]);
+    }
+    // An empty explicit group of a fixed purpose is harmless, as is an unused empty shared pool.
+    expect((await call("POST", "", { ...full, implementation: "p/impl", implementationPool: [], pool: [] })).status).toBe(201);
+    expect(await names()).toEqual(["Legacy*", "Guided", "Guided"]);
+  });
+
   test("there is exactly one default while there are any", async () => {
     const { call, create, names } = client(testDeps(), null);
     const [a, b, c] = [await create("a"), await create("b"), await create("c")];
