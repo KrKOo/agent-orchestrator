@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { THEME_COOKIE, type ThemesResponse } from "@orch/protocol";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Hono } from "hono";
 import { createApp } from "../src/app";
 import { parseServerConfig } from "../src/config";
+import { ThemeStore } from "../src/themes";
 import { testDeps } from "./helpers";
 
 let root: string;
@@ -113,6 +114,57 @@ describe("/api/themes", () => {
     const app = createApp(deps);
     expect((await app.request("/api/themes")).status).toBe(401);
     expect(await themeCss(app)).toBe("builtin-light");
+  });
+});
+
+describe("built-in themes", () => {
+  const dir = join(import.meta.dir, "../../web/themes");
+  const css = (name: string) => readFileSync(join(dir, `${name}.css`), "utf8");
+  // Without comments (license links) and the embedded font.
+  const rules = (name: string) => css(name).replace(/\/\*[\s\S]*?\*\//g, "").replace(/base64,[^"]*/g, "");
+
+  test("the shipped themes are listed", () => {
+    expect(new ThemeStore(dir, null).list()).toEqual(["dark", "dos", "gruvbox-dark", "gruvbox-light", "light"]);
+  });
+
+  test("dos uses only solid VGA colors", () => {
+    const vga = "000000 0000aa 00aa00 00aaaa aa0000 aa00aa aa5500 aaaaaa 555555 5555ff 55ff55 55ffff ff5555 ff55ff ffff55 ffffff".split(" ");
+    const used = [...rules("dos").matchAll(/(?:#|%23)([0-9a-f]{3,8})\b/gi)].map((m) => m[1]!.toLowerCase());
+    expect(used.length).toBeGreaterThan(0);
+    expect(used.filter((c) => !vga.includes(c))).toEqual([]);
+    expect(rules("dos")).not.toMatch(/color-mix|rgba?\(|hsla?\(|opacity:\s*0?\.\d/);
+  });
+
+  test("the Gruvbox themes use only official colors and share their rules", () => {
+    const official = (
+      "1d2021 282828 32302f 3c3836 504945 665c54 7c6f64 928374 a89984 bdae93 d5c4a1 ebdbb2 f2e5bc fbf1c7 f9f5d7 " +
+      "cc241d 98971a d79921 458588 b16286 689d6a d65d0e fb4934 b8bb26 fabd2f 83a598 d3869b 8ec07c fe8019 " +
+      "9d0006 79740e b57614 076678 8f3f71 427b58 af3a03"
+    ).split(" ");
+    for (const name of ["gruvbox-dark", "gruvbox-light"]) {
+      const hex = [...rules(name).matchAll(/#([0-9a-f]{3,8})\b/gi)].map((m) => m[1]!.toLowerCase());
+      // Shadows and the backdrop: palette colors with an alpha value.
+      const rgb = [...rules(name).matchAll(/rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/g)].map((m) =>
+        m.slice(1, 4).map((v) => Number(v).toString(16).padStart(2, "0")).join(""),
+      );
+      expect(hex.length).toBeGreaterThan(0);
+      expect(rgb.length).toBeGreaterThan(0);
+      expect([...hex, ...rgb].filter((c) => !official.includes(c))).toEqual([]);
+      expect(rules(name)).not.toMatch(/color-mix|hsla?\(|opacity:\s*0?\.\d/);
+    }
+    // Everything after the variables of `:root`.
+    const shared = (name: string) => css(name).slice(css(name).indexOf("\n}\n"));
+    expect(shared("gruvbox-dark").length).toBeGreaterThan(1000);
+    expect(shared("gruvbox-dark")).toBe(shared("gruvbox-light"));
+  });
+
+  test("no theme loads anything from another host; the embedded font carries its license", () => {
+    for (const name of ["dos", "gruvbox-dark", "gruvbox-light"]) {
+      expect(rules(name)).not.toContain("@import");
+      expect(rules(name).replaceAll('url("data:', "")).not.toContain("url(");
+    }
+    expect(css("dos")).toContain("Copyright 2011, The VT323 Project Authors");
+    expect(css("dos")).toContain("SIL OPEN FONT LICENSE Version 1.1");
   });
 });
 

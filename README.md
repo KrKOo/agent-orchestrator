@@ -974,8 +974,15 @@ GitHub App settings:
 ## Themes
 
 A theme is one plain CSS file, `<name>.css`, that overrides the variables below and may add any other rules.
-Names match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (letters, digits, `-`, `_`; no dots). Built-in themes `light` and `dark`
-(in `packages/web/themes/`) pin the default palette to one mode.
+Names match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (letters, digits, `-`, `_`; no dots).
+
+Built-in themes (in `packages/web/themes/`):
+
+| Theme | Look |
+|---|---|
+| `light`, `dark` | The default palette, pinned to one mode |
+| `gruvbox-dark`, `gruvbox-light` | The [Gruvbox](https://github.com/morhetz/gruvbox) palette, each pinned to its mode; default layout, shapes and fonts, apart from small fixes for narrow screens and forms (chat height, account menu on the icon rail, step panel fields) |
+| `dos` | A text-mode DOS program (Turbo Vision, Norton Commander): the 16 VGA colors, double-line windows, hard shadows and the pixel font VT323, embedded in the file (latin characters; SIL Open Font License 1.1, included there) |
 
 **Adding one:** put the file in `ui.themesDir` and reload the page: it appears in the *Theme* picker (account menu at
 the bottom of the sidebar), with no rebuild or restart. A custom theme replaces a built-in of the same name.

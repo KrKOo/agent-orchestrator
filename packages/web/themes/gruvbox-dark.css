@@ -1,0 +1,343 @@
+/*
+ * Built-in theme: Gruvbox dark, always dark regardless of the OS setting. Official Gruvbox palette only
+ * (https://github.com/morhetz/gruvbox, MIT/X11). Layout, shapes and fonts are the default ones,
+ * apart from small fixes for narrow screens and forms: chat height, account menu on the icon rail, step panel fields.
+ * The base styles tint with color-mix() and opacity; the rules below replace those with solid palette colors, so
+ * only the backdrop, soft shadows and the fades of loading bars and shortened texts still blend.
+ * Bright red is only readable on #1d2021, so panels are darker than the page and errors always sit on it.
+ * Keep the rules below the variables identical in gruvbox-dark.css and gruvbox-light.css.
+ */
+:root {
+  color-scheme: dark;
+  --bg: #282828;
+  --panel: #1d2021;
+  --panel-2: #3c3836;
+  --border: #504945;
+  --text: #ebdbb2;
+  --muted: #bdae93;
+  --accent: #83a598;
+  --accent-text: #1d2021;
+  --danger: #fb4934;
+  --ok: #b8bb26;
+  --warn: #fabd2f;
+  --info: #83a598;
+  --user-bubble: #3c3836;
+  --code-bg: #282828;
+  --on-danger: #1d2021;
+  --overlay: rgb(29 32 33 / 0.7);
+  --shadow: 0 8px 30px rgb(29 32 33 / 0.8);
+  --shadow-sm: 0 1px 3px rgb(29 32 33 / 0.6);
+  --focus-ring: 0 0 0 2px var(--panel), 0 0 0 4px var(--gb-focus);
+  --gb-focus: #fabd2f;
+  --gb-line: #7c6f64;
+  --gb-disabled: #928374;
+  --gb-accent-hover: #8ec07c;
+  --gb-row-hover: #282828;
+  --gb-error-bg: #1d2021;
+  --gb-info-block: #83a598;
+  --gb-ok-block: #b8bb26;
+  --gb-warn-block: #fabd2f;
+  --gb-warn-hover: #d79921;
+  --gb-on-block: #1d2021;
+  --gb-select: #665c54;
+  --gb-select-text: #fbf1c7;
+}
+
+/* Parts the browser would draw in its own colors */
+:root {
+  scrollbar-color: var(--gb-line) var(--panel);
+}
+::selection {
+  color: var(--gb-select-text);
+  background: var(--gb-select);
+}
+::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  background: var(--muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 3l8 8M11 3l-8 8' stroke='black' stroke-width='2'/%3E%3C/svg%3E") center / contain no-repeat;
+  cursor: pointer;
+}
+
+/* Form fields, focus */
+input {
+  accent-color: var(--accent);
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+input,
+select,
+textarea {
+  border-color: var(--gb-line);
+}
+.title-input:not(:hover, :focus) {
+  border-color: transparent;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 2px solid var(--gb-focus);
+  border-color: var(--gb-focus);
+}
+/* Drawn inside the row: its neighbours would cover an outer ring. */
+.list-row-link:focus-visible::after {
+  box-shadow: inset 0 0 0 3px var(--gb-focus);
+}
+.panel-resize:hover,
+.panel-resize:focus-visible {
+  background: var(--gb-focus);
+}
+.markdown hr {
+  height: 0;
+  border: 0;
+  border-top: 2px solid var(--gb-line);
+}
+
+/*
+ * Field rows no wider than the form around them: plain 1fr tracks grow with the longest option of a select, which
+ * made the step panel scroll sideways.
+ */
+.grid2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.grid3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.bind-select {
+  max-width: 100%;
+}
+.side-panel {
+  overflow-wrap: anywhere;
+}
+.side-panel .row {
+  flex-wrap: wrap;
+}
+.side-panel .step-id {
+  white-space: normal;
+}
+.model-role-row .field {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.template-var code {
+  max-width: calc(100% - 8px);
+}
+
+/* Buttons */
+.btn {
+  border-color: var(--gb-line);
+}
+.btn.primary {
+  border-color: var(--accent);
+}
+.btn.primary:hover:not(:disabled),
+.btn.primary:active:not(:disabled) {
+  background: var(--gb-accent-hover);
+  border-color: var(--gb-accent-hover);
+}
+.btn.danger {
+  border-color: var(--danger);
+}
+.btn.danger:hover:not(:disabled),
+.btn.danger:active:not(:disabled),
+.menu-item.danger:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+.btn.danger.solid:hover:not(:disabled) {
+  border-color: var(--text);
+}
+.btn.ghost {
+  border-color: transparent;
+}
+.btn:disabled,
+.btn.primary:disabled,
+.btn.danger:disabled,
+.tabs button:disabled:not(.active) {
+  opacity: 1;
+  background: var(--panel-2);
+  border-color: var(--border);
+  color: var(--gb-disabled);
+}
+.btn.ghost:disabled {
+  background: none;
+  border-color: transparent;
+}
+.icon-btn:disabled,
+.menu-item:disabled {
+  opacity: 1;
+  color: var(--gb-disabled);
+}
+
+/* Chips and tags */
+.chip {
+  color: var(--text);
+}
+.chip-skipped {
+  background: var(--panel-2);
+}
+.chip-running,
+.chip-assigned,
+.chip-tool-in_progress,
+.chip-active,
+.sev-info {
+  background: var(--gb-info-block);
+  color: var(--gb-on-block);
+}
+.chip-succeeded,
+.chip-tool-completed {
+  background: var(--gb-ok-block);
+  color: var(--gb-on-block);
+}
+.chip-failed,
+.chip-tool-failed,
+.sev-error {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+.chip-awaiting_approval,
+.chip-awaiting_input,
+.chip-needs_input,
+.sev-warning,
+.tag.warn,
+.attention-badge {
+  background: var(--gb-warn-block);
+  color: var(--gb-on-block);
+}
+.tag {
+  color: var(--text);
+}
+/* The link color is too weak on the tag's background. */
+.tag a {
+  color: inherit;
+  text-decoration: underline;
+}
+.tag.warn {
+  border-color: var(--gb-warn-block);
+  color: var(--gb-on-block);
+}
+.tag.error-tag {
+  background: var(--gb-error-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.attention-badge:hover {
+  filter: none;
+  background: var(--text);
+  color: var(--panel);
+}
+.step-id,
+.template-ref,
+.tag.branch-tag {
+  background: var(--code-bg);
+  color: var(--accent);
+}
+.tag.branch-tag {
+  border-color: var(--accent);
+}
+/* Green text is too weak on the light backgrounds; the dot beside it carries the color. */
+.runner-state.on {
+  color: var(--text);
+}
+
+/* Errors: the red needs the strongest background of the palette below it to be readable. */
+.error,
+.cell-error,
+.log-err,
+.issues-item-text {
+  background: var(--gb-error-bg);
+}
+.error:not(.pad),
+.issues-item-text {
+  padding: 1px 4px;
+  border-radius: var(--radius-xs);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.error-list,
+.step-error,
+.error-callout {
+  background: var(--gb-error-bg);
+  border-color: var(--danger);
+}
+.error-list {
+  border: 1px solid var(--danger);
+}
+.error-callout .icon-btn:hover {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+/* Warnings: yellow only as a block with dark text on it, or as an edge. */
+.warn-box {
+  color: var(--text);
+  background: var(--panel-2);
+  border-left: 3px solid var(--warn);
+}
+.request-banner {
+  color: var(--gb-on-block);
+  background: var(--gb-warn-block);
+  border-bottom-color: var(--gb-warn-block);
+}
+.request-banner:hover {
+  background: var(--gb-warn-hover);
+}
+.request-panel-head,
+.step-input-cut {
+  color: var(--text);
+}
+.request-panel-head svg {
+  color: var(--warn);
+}
+
+/* Rows and blocks */
+.list-row:hover {
+  background: var(--gb-row-hover);
+}
+.task-banner {
+  background: var(--code-bg);
+  border-left: 3px solid var(--info);
+}
+
+/* Flow canvas */
+.chain-node.selected {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.chain-node.invalid {
+  border-color: var(--danger);
+}
+.react-flow {
+  --xy-edge-stroke: var(--gb-line);
+  --xy-attribution-background-color: var(--panel);
+  --xy-node-group-background-color: var(--panel-2);
+  --xy-node-boxshadow-hover: none;
+  --xy-selection-background-color: transparent;
+  --xy-selection-border: 1px dotted var(--accent);
+  --xy-controls-box-shadow: 0 0 0 1px var(--gb-line);
+  --xy-minimap-mask-background-color: var(--panel-2);
+}
+.react-flow__controls-button:disabled svg {
+  fill: var(--gb-disabled);
+  fill-opacity: 1;
+}
+
+@media (max-width: 1023px) {
+  /*
+   * Stacked task page: a long details pane squeezes the chat to nothing and then covers its Send button. Give the
+   * chat the height of the page instead, less a strip that shows there is more below it.
+   */
+  .task-chat {
+    flex: none;
+    height: calc(100% - 40px);
+    min-height: 320px;
+  }
+}
+@media (min-width: 640px) and (max-width: 1023px) {
+  /* The account menu is wider than the icon rail, which would clip it. */
+  .sidebar {
+    overflow: visible;
+  }
+}
