@@ -3208,7 +3208,7 @@
     }
   }
 
-  /* Model profile guidance rows and card/task lists. */
+  /* Global model guidance rows and task policy lists. */
   .model-guidance {
     display: flex;
     flex-direction: column;

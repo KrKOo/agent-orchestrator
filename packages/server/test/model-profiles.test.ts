@@ -71,7 +71,7 @@ describe("/api/model-profiles", () => {
     expect(await names()).toEqual([]);
   });
 
-  test("role pools and guidance round-trip, validate on their fields, and leave legacy profiles unchanged", async () => {
+  test("role pools round-trip, validate on their fields, and profiles reject per-profile guidance", async () => {
     const { call, names } = client(testDeps(), null);
     const legacy = await call("POST", "", profile("Legacy"));
     expect(legacy.status).toBe(201);
@@ -83,7 +83,6 @@ describe("/api/model-profiles", () => {
       implementationPool: ["p/i1", "p/i2"],
       reviewPool: null,
       lightPool: ["p/l1"],
-      modelGuidance: [{ model: "p/i1", speed: " fast ", capability: "strong", bestUse: "light edits" }],
     };
     const created = await call("POST", "", full);
     expect(created.status).toBe(201);
@@ -92,7 +91,6 @@ describe("/api/model-profiles", () => {
       implementationPool: ["p/i1", "p/i2"],
       reviewPool: null,
       lightPool: ["p/l1"],
-      modelGuidance: [{ model: "p/i1", speed: "fast", capability: "strong", bestUse: "light edits" }],
     });
     expect((await call("PUT", `/${created.json.id}`, { ...full, reviewPool: ["p/r1"] })).json.reviewPool).toEqual(["p/r1"]);
 
@@ -100,25 +98,44 @@ describe("/api/model-profiles", () => {
       [{ ...full, implementationPool: [] }, "implementationPool"],
       [{ ...full, reviewPool: [] }, "reviewPool"],
       [{ ...full, lightPool: [] }, "lightPool"],
-      [{ ...full, modelGuidance: [{ model: "p/i1" }] }, "modelGuidance"],
-      [{ ...full, modelGuidance: [{ model: "p/i1", speed: "a\nb" }] }, "modelGuidance"],
-      [
-        {
-          ...full,
-          modelGuidance: [
-            { model: "p/i1", speed: "fast" },
-            { model: "p/i1", capability: "strong" },
-          ],
-        },
-        "modelGuidance",
-      ],
     ] as const) {
       const res = await call("POST", "", body);
       expect([res.status, res.json.errors.some((e: string) => e.startsWith(field))]).toEqual([400, true]);
     }
+    for (const guidance of [[], [{ model: "p/i1", speed: "fast" }]]) {
+      const body = { ...full, modelGuidance: guidance };
+      expect((await call("POST", "", body)).status).toBe(400);
+      expect((await call("PUT", `/${created.json.id}`, body)).status).toBe(400);
+    }
     // An empty explicit group of a fixed purpose is harmless, as is an unused empty shared pool.
     expect((await call("POST", "", { ...full, implementation: "p/impl", implementationPool: [], pool: [] })).status).toBe(201);
     expect(await names()).toEqual(["Legacy*", "Guided", "Guided"]);
+  });
+
+  test("legacy profiles with stored per-profile guidance stay readable without exposing or storing it", async () => {
+    const deps = testDeps();
+    deps.db
+      .insert(schema.modelProfiles)
+      .values({
+        id: "old",
+        userId: null,
+        profile: { ...profile("Old"), modelGuidance: [{ model: "p/a", speed: "fast" }] } as unknown as ModelProfileBody,
+        isDefault: true,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      .run();
+    const { call } = client(deps, null);
+    const listed = await call("GET");
+    expect(listed.status).toBe(200);
+    expect(listed.json[0]).toMatchObject({ id: "old", name: "Old" });
+    expect(listed.json[0]).not.toHaveProperty("modelGuidance");
+    const rejected = await call("PUT", "/old", { ...profile("Changed"), modelGuidance: [{ model: "p/a", speed: "fast" }] });
+    expect(rejected.status).toBe(400);
+    const updated = await call("PUT", "/old", profile("Changed"));
+    expect(updated.status).toBe(200);
+    expect(updated.json).not.toHaveProperty("modelGuidance");
+    expect(deps.db.select().from(schema.modelProfiles).get()!.profile).not.toHaveProperty("modelGuidance");
   });
 
   test("there is exactly one default while there are any", async () => {

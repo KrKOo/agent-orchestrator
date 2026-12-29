@@ -1,9 +1,10 @@
 // The models of a task in its side pane, and the switch to another model profile.
-import { MODEL_PURPOSES, taskModelsOf, type ModelProfileRow, type TaskRow } from "@orch/protocol";
+import { MODEL_PURPOSES, taskModelsOf, type ModelGuidanceList, type ModelProfileRow, type TaskRow } from "@orch/protocol";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
 import { EMPTY_PROFILE, guidanceText, MANAGER_PICKS, namedModels, profileSummary, sharedPoolText, selectedProfile } from "../modelProfiles";
+import { guidanceQuery } from "./ModelGuidanceEditor";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "./ModelProfileEditor";
 import { useToast } from "./Toast";
 
@@ -45,7 +46,7 @@ export function TaskModelFacts({ task, onChanged }: { task: TaskRow; onChanged: 
         )}
         {(modelPolicy?.modelGuidance?.length ?? 0) > 0 && (
           <div className="task-fact-row">
-            <dt>Guidance</dt>
+            <dt>Model guidance</dt>
             <dd>
               <ul className="profile-guidance">
                 {modelPolicy!.modelGuidance!.map((g) => (
@@ -74,12 +75,15 @@ export function TaskModelFacts({ task, onChanged }: { task: TaskRow; onChanged: 
 function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: () => void; onChanged: () => void }) {
   const toast = useToast();
   const profiles = useQuery(profilesQuery);
+  const guidance = useQuery(guidanceQuery);
   const [picked, setPicked] = useState<string | null>(task.settings.modelPolicy?.profile?.id ?? null);
   const [creating, setCreating] = useState(false);
   const selected = selectedProfile(profiles.data ?? [], picked);
+  const selectedModels = selected && guidance.data !== undefined ? taskModelsOf(selected, guidance.data) : undefined;
   const apply = useMutation({
-    mutationFn: (profile: ModelProfileRow) => api.updateTask(task.id, { models: taskModelsOf(profile) }),
-    onSuccess: (_, profile) => {
+    mutationFn: ({ profile, guidance }: { profile: ModelProfileRow; guidance: ModelGuidanceList }) =>
+      api.updateTask(task.id, { models: taskModelsOf(profile, guidance) }),
+    onSuccess: (_, { profile }) => {
       toast(`Now using “${profile.name}”`, { kind: "success" });
       onChanged();
       onClose();
@@ -108,16 +112,12 @@ function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: (
             </select>
           </label>
           <p className="small muted profile-summary">{profileSummary(selected)}</p>
-          {(selected.modelGuidance?.length ?? 0) > 0 && (
-            <ul className="small muted profile-guidance">
-              {selected.modelGuidance!.map((g) => (
-                <li key={g.model}>
-                  <code>{g.model}</code>: {guidanceText(g)}
-                </li>
-              ))}
-            </ul>
-          )}
-          <UnavailableModels models={namedModels(taskModelsOf(selected).managerModels, selected)} />
+          {selectedModels && <UnavailableModels models={namedModels(selectedModels.managerModels, selectedModels.modelPolicy)} />}
+          {guidance.isPending ? (
+            <p className="small muted">Loading model guidance…</p>
+          ) : guidance.error ? (
+            <p className="error small">{errorMessage(guidance.error)}</p>
+          ) : null}
           <p className="small muted">
             Applies to runs the manager starts or retries, and switches the live manager now (at its next agent turn when its
             harness must restart); child runs already started keep their models. Applying the same profile again takes over its
@@ -131,7 +131,15 @@ function SwitchProfile({ task, onClose, onChanged }: { task: TaskRow; onClose: (
       )}
       <div className="row gap">
         {selected && (
-          <button type="button" className="btn small primary" disabled={apply.isPending} onClick={() => apply.mutate(selected)}>
+          <button
+            type="button"
+            className="btn small primary"
+            disabled={apply.isPending || guidance.data === undefined}
+            onClick={() => {
+              const sharedGuidance = guidance.data;
+              if (sharedGuidance) apply.mutate({ profile: selected, guidance: sharedGuidance });
+            }}
+          >
             {apply.isPending ? "Applying…" : "Apply"}
           </button>
         )}

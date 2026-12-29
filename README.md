@@ -339,14 +339,26 @@ The server enforces each purpose's candidates separately on every run the manage
 flows and inputs, and a run with a model that is not allowed for its purpose (including an unset review or light model that
 falls back to the main model) is refused. Runs you start or retry yourself, and models you switch on a run, are not limited.
 
-A profile can also carry optional **model guidance**: per model, your own observations of speed/latency, capability/quality
-and best use/trade-offs. The manager sees these in its brief and in `list_flows`; they are user observations, not live
-benchmark data, and missing guidance means unknown (the manager must not infer speed or quality from a model's name or size).
+**Model guidance** is global per user, shared by every profile, and edited in its own Settings section: per model, your
+own observations of speed/latency, capability/quality and best use/trade-offs. Creating or updating a profile never takes
+guidance. Every profile used to create a task or switch a task's models copies the current global guidance into the task's
+`modelPolicy` snapshot; changing global guidance affects later task creations and model switches, while existing tasks keep
+their current snapshot until their models change. The manager sees the snapshot in its brief and in `list_flows`; it is
+user observations, not live benchmark data, and missing guidance means unknown (the manager must not infer speed or
+quality from a model's name or size). Upgrading consolidates guidance that older installations stored on several profiles
+into each owner's global list in profile order, merging duplicate models and keeping conflicting notes. Conflicting notes
+that do not fit the 120-character field keep the notes that fit plus a `(+N more)` count in the global list; their full
+text, and malformed legacy values that fail current validation, remain recoverable in the read-only legacy record:
+`GET /api/model-guidance/legacy` returns a bounded page, and the `list_legacy_model_guidance` tool lists it with cut
+values readable through `read_text`. Normal `get_model_guidance` results contain only your current global list. If the old profiles together held
+more than 50 distinct models, migration keeps every entry; task policy snapshots may exceed 50 entries only when they
+match your current global guidance (or an existing task snapshot), so migrated guidance remains usable. Remove entries
+down to the 50-entry limit in Settings before saving changes.
 
-A task keeps a copy of the profile, so editing or deleting the profile changes no task. "Switch profile" on the task page
+A task keeps a copy of the profile and the global guidance attached when its models were set, so editing or deleting the profile changes no task. "Switch profile" on the task page
 applies another one, or the latest version of the same one, to new runs and retries and switches the live manager now (at its
 next agent turn when its harness must restart); child runs already started keep their models. Over the API, `/api/model-profiles`
-manages your profiles, and a task takes
+manages your profiles, `/api/model-guidance` reads and replaces your global guidance, and a task takes
 `managerModels` and `modelPolicy` in its settings (`PATCH /api/tasks/:id` with `models` changes only these two). Without
 `modelPolicy` there are no limits.
 
@@ -376,7 +388,7 @@ The manager's tools (`repo` arguments take a `host` when the name alone is ambig
 
 | Tool | What it does |
 |---|---|
-| `list_flows`, `get_flow` | Read the flows in the task's scope and the built-in ones (`get_flow` takes their ids too); `list_flows` also returns the available `models` the task's model policy allows, and with a policy its per-purpose choices and user model guidance in `modelPolicy` |
+| `list_flows`, `get_flow` | Read the flows in the task's scope and the built-in ones (`get_flow` takes their ids too); `list_flows` also returns the available `models` the task's model policy allows, and with a policy its per-purpose choices and the user model guidance snapshot in `modelPolicy` |
 | `validate_flow`, `create_flow`, `update_flow` | Check a definition; save a new flow for the task or replace one the task created |
 | `start_run`, `list_runs`, `get_run`, `cancel_run`, `retry_run` | Start and follow child runs of the task; `start_run` takes `repo`/`host` for built-in flows only, `get_run` returns submitted results in `structured`. Model policies apply |
 | `respond_intervention`, `respond_permission` | Answer the requests of runs the manager handles |
@@ -540,21 +552,23 @@ Bot: Created task "Fix the login" …
 
 **Model profiles in Matrix.** When the owner of the new task has [model profiles](#tasks-manager-agent), the
 `model` question offers those instead of single models, each with its manager model, its fixed models or "manager
-picks" (including its per-purpose and inherited shared candidate groups) and its model guidance. Your default profile is
-preselected, so `!skip` keeps it; a single model id is not accepted. When you created your
+picks" (including its per-purpose and inherited shared candidate groups). Your default profile is
+preselected, so `!skip` keeps it; a single model id is not accepted. The owner's global model guidance is shown once
+below the profile list (and in the review), not per profile. When you created your
 first profile while a list of models was open, the bot takes only a full profile name and shows the profiles. Profiles are made
 and changed on the web Settings page. An exact name wins over a partial one ("fast" picks "Fast", not "Fast and cheap"),
 and one typed with its capitals over one that differs only in them; profiles with the same name can only be picked by
-number. `!create` takes the profile as it is stored at that moment and
-sets the task's `managerModels` and `modelPolicy` from it, replacing both values of `taskSettings`; the plain-text
+number. `!create` takes the profile as it is stored at that moment and copies the current global model guidance
+into the task, setting `managerModels` and `modelPolicy` from it and replacing both values of `taskSettings`; the plain-text
 shortcut does the same with the default profile. A profile deleted in the meantime creates nothing: the bot keeps the
 draft and asks again. A draft without a profile (opened while there was none) keeps its single model until you answer the
 `model` question again. Without any profile, models work as described in the table.
 
 The owner of a task from Matrix is the password user with password login, and nobody with auth mode `none` or GitHub
 login, so the profiles offered are that user's, or the ownerless ones. **Before switching from auth mode `none` to GitHub
-login, delete your profiles:** ownerless profiles made earlier would still apply to Matrix tasks, but could not be seen or
-deleted on the web anymore.
+login, delete your profiles and clear your global model guidance:** ownerless profiles and guidance made earlier would
+still apply to Matrix tasks, but could not be seen or changed on the web anymore. Switching to password login also leaves
+the ownerless profiles and guidance hidden from the web and unused by Matrix unless you switch back to `none`.
 
 - After the last question comes a review of all fields. Reply with a field's number or name to change it; the bot asks that
   one question and returns to the review (`!skip` and `!back` return without a change).

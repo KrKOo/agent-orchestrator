@@ -12,6 +12,9 @@ import { hashToken } from "../src/ws/runner";
 export const TEST_API = "https://gh.test";
 export const TEST_WEB = "https://gh-web.test";
 
+/** Oversized test snapshot size; production validates snapshots by exact-match rules, not a count cap. */
+export const OVERSIZED_GUIDANCE_COUNT = 500;
+
 /** `config` entries are merged into the raw server config file (e.g. `auth`, `github`). */
 export function testDeps(
   opts: {

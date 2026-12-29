@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { ModelProfileBody, TaskRepo } from "@orch/protocol";
 import { eq, like } from "drizzle-orm";
+import { PASSWORD_USER_ID } from "../src/auth/session";
 import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { MatrixService } from "../src/matrix";
 import { DRAFT_LIST_MAX, DRAFT_TTL_MS } from "../src/matrix-draft";
 import { CHUNK_MAX, CONTENT_MAX_BYTES } from "../src/matrix-format";
 import { createModelProfile, deleteModelProfile, setDefaultModelProfile, updateModelProfile } from "../src/model-profile-ops";
+import { setModelGuidance } from "../src/model-guidance-ops";
 import { addTask, caps, connectRunner } from "./helpers";
 import { ALICE, ROOM, setup } from "./matrix-helpers";
 
@@ -148,6 +150,8 @@ describe("Matrix task drafts", () => {
     };
     const modelPolicy = { profile: { id: "1", name: "Daily" }, ...limits };
     const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy } });
+    // The config policy is not a model profile: global guidance does not replace its configured guidance.
+    setModelGuidance(deps, null, [{ model: "p/global", speed: "global" }]);
     offerModels(deps, [MODEL, "openai/gpt-5"]);
     await say("!new Keep it");
     await say("!create");
@@ -158,6 +162,24 @@ describe("Matrix task drafts", () => {
     const { settings } = deps.tasks.list(false).find((t) => t.title === "X")!;
     expect(settings.managerModels.model).toBe("openai/gpt-5");
     expect(settings.modelPolicy).toEqual(limits);
+  });
+
+  test("the plain-text shortcut keeps a config policy and its guidance when it takes no model profile", async () => {
+    const limits = {
+      implementation: "openai/impl",
+      review: null,
+      light: null,
+      pool: [MODEL],
+      implementationPool: ["openai/ignored"],
+      reviewPool: null,
+      lightPool: ["anthropic/haiku"],
+      modelGuidance: [{ model: MODEL, speed: "fast", capability: "strong", bestUse: "everyday work" }],
+    };
+    const modelPolicy = { profile: { id: "1", name: "Daily" }, ...limits };
+    const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy } });
+    setModelGuidance(deps, null, [{ model: "p/global", speed: "global" }]);
+    await say("Plain shortcut");
+    expect(deps.tasks.list(false).find((t) => t.title === "Plain shortcut")!.settings.modelPolicy).toEqual(modelPolicy);
   });
 
   test("!skip keeps every default but not a missing title; !create asks for that too", async () => {
@@ -871,9 +893,10 @@ describe("model profiles", () => {
     expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, review: "p/rev", pool: ["p/a"] });
   });
 
-  test("role groups and user guidance show safely and are copied into the task snapshot", async () => {
+  test("role groups show per profile and global user guidance shows safely once and is copied into the task snapshot", async () => {
     const { deps, say } = setup({ taskSettings });
     const note = `@room http://x.io ${"x".repeat(90)}`;
+    const guidance = [{ model: "p/i1", speed: "fast", capability: note, bestUse: "small edits" }];
     const daily = add(deps, "Guided", {
       implementation: null,
       review: null,
@@ -882,8 +905,8 @@ describe("model profiles", () => {
       reviewPool: null,
       lightPool: ["p/l1"],
       pool: ["p/shared"],
-      modelGuidance: [{ model: "p/i1", speed: "fast", capability: note, bestUse: "small edits" }],
     });
+    setModelGuidance(deps, null, guidance);
     setDefaultModelProfile(deps, null, daily.id);
     offerModels(deps, ["p/i1", "p/i2", "p/l1", "p/shared", "p/guided"]);
     const list = await openAt(say, "model");
@@ -891,7 +914,7 @@ describe("model profiles", () => {
     expect(list).toContain("implementation: manager picks from p/i1, p/i2");
     expect(list).toContain("review: manager picks any model");
     expect(list).toContain("light subtasks: manager picks from p/l1");
-    expect(list).toContain("guidance (user observations, not live measurements):");
+    expect(list.match(/model guidance \(shared by all profiles; user observations, not live measurements\):/g)).toHaveLength(1);
     expect(list).toContain("speed: fast");
     expect(list).toContain("best use: small edits");
     expect(list).not.toContain("@room");
@@ -904,7 +927,7 @@ describe("model profiles", () => {
     expect(review).toContain("• implementation: manager picks from p/i1, p/i2");
     expect(review).toContain("• review: manager picks any model");
     expect(review).toContain("• light subtasks: manager picks from p/l1");
-    expect(review).toContain("guidance (user observations, not live measurements):");
+    expect(review.match(/model guidance \(shared by all profiles; user observations, not live measurements\):/g)).toHaveLength(1);
     expect(review).toContain("speed: fast");
     expect(review).toContain("capability: ");
     expect(review).toContain("best use: small edits");
@@ -927,18 +950,29 @@ describe("model profiles", () => {
     });
   });
 
-  test("profile selection shows inherited shared pools and guidance, and bounds long explicit pools", async () => {
+  test("!create attaches the guidance current when the task is created", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const daily = add(deps, "Daily");
+    setDefaultModelProfile(deps, null, daily.id);
+    setModelGuidance(deps, null, [{ model: "p/old", speed: "fast" }]);
+    await openReview(say);
+    const later = [{ model: "p/new", capability: "strong" }];
+    setModelGuidance(deps, null, later);
+    await say("!create");
+    expect(only(deps).settings.modelPolicy?.modelGuidance).toEqual(later);
+  });
+
+  test("profile selection shows inherited shared pools and global guidance, and bounds long explicit pools", async () => {
     const { deps, say, sent } = setup({ taskSettings });
     add(deps, "Shared", {
       pool: ["p/shared-a", "p/shared-b"],
-      modelGuidance: [{ model: "p/shared-a", speed: "fast", bestUse: "small edits" }],
     });
+    setModelGuidance(deps, null, [{ model: "p/shared-a", speed: "fast", bestUse: "small edits" }]);
     const long = (prefix: string) => Array.from({ length: DRAFT_LIST_MAX }, (_, i) => `${prefix}${String(i).padStart(2, "0")}-${"x".repeat(180)}`);
     add(deps, "Huge", {
       implementationPool: long("p/imp-"),
       reviewPool: long("p/rev-"),
       lightPool: long("p/light-"),
-      modelGuidance: [{ model: "p/imp-00-" + "x".repeat(180), speed: "s".repeat(120) }],
     });
     const before = sent.length;
     const list = await openAt(say, "model");
@@ -959,20 +993,42 @@ describe("model profiles", () => {
 
   test("guidance output is bounded in entries and text length", async () => {
     const { deps, say } = setup({ taskSettings });
-    add(deps, "Many", {
-      modelGuidance: Array.from({ length: DRAFT_LIST_MAX + 1 }, (_, i) => ({ model: `p/g${i}`, speed: "fast" })),
-    });
-    const long = add(deps, "Long", {
-      modelGuidance: [{ model: "p/long", speed: "s".repeat(120), capability: "c".repeat(120), bestUse: "b".repeat(120) }],
-    });
-    setDefaultModelProfile(deps, null, long.id);
+    add(deps, "Many");
+    setModelGuidance(deps, null, [
+      { model: "p/long", speed: "s".repeat(120), capability: "c".repeat(120), bestUse: "b".repeat(120) },
+      ...Array.from({ length: DRAFT_LIST_MAX }, (_, i) => ({ model: `p/g${i}`, speed: "fast" })),
+    ]);
     const list = await openAt(say, "model");
     expect(list).toContain("1. Many");
     expect(list).toContain("… and 1 more");
-    expect(list).not.toContain("p/g30");
-    expect(list).toContain("2. Long");
+    expect(list).not.toContain("p/g29");
+    expect(list).toContain("p/long");
     expect(list).toContain("s".repeat(120));
     expect(list).not.toContain("b".repeat(120));
+  });
+
+  test("global guidance follows a truncated profile list rather than splitting it", async () => {
+    const { deps, say, sent } = setup({ taskSettings });
+    for (let i = 1; i <= DRAFT_LIST_MAX + 2; i++) add(deps, `Profile ${String(i).padStart(2, "0")}`);
+    setModelGuidance(deps, null, [{ model: "p/guided", speed: "fast", bestUse: "small edits" }]);
+    const before = sent.length;
+    const list = await openAt(say, "model");
+    const lastShown = list.indexOf(`${DRAFT_LIST_MAX}. Profile ${DRAFT_LIST_MAX}`);
+    const continuation = list.indexOf("… and 2 more; a part of the name finds them.");
+    const guidance = list.indexOf("• model guidance (shared by all profiles; user observations, not live measurements):");
+    expect(lastShown).toBeGreaterThan(-1);
+    expect(continuation).toBeGreaterThan(lastShown);
+    expect(guidance).toBeGreaterThan(continuation);
+    expect(list).not.toContain(`${DRAFT_LIST_MAX + 1}. Profile`);
+    expect(list).toContain("p/guided");
+    expect(list).toContain("speed: fast");
+    expect(list).toContain("best use: small edits");
+    for (const chunk of sent.slice(before)) {
+      expect(chunk.body.length).toBeLessThanOrEqual(CHUNK_MAX);
+      expect(Buffer.byteLength(JSON.stringify({ body: chunk.body, formatted_body: chunk.formatted_body }))).toBeLessThanOrEqual(
+        CONTENT_MAX_BYTES,
+      );
+    }
   });
 
   test("picked by number, exact name or unique part; ambiguous, unknown and model ids are refused", async () => {
@@ -1161,6 +1217,20 @@ describe("model profiles", () => {
     }
   });
 
+  test("with password login Matrix copies the password user's global guidance, not the ownerless row", async () => {
+    const config = { auth: { mode: "password", username: "admin", password: "correct horse battery", sessionSecret: "s".repeat(32) } };
+    const { deps, say } = setup({ taskSettings }, config);
+    add(deps, "Daily", {}, PASSWORD_USER_ID);
+    const guidance = [{ model: "p/password", speed: "fast" }];
+    setModelGuidance(deps, PASSWORD_USER_ID, guidance);
+    setModelGuidance(deps, null, [{ model: "p/ownerless", speed: "slow" }]);
+    await say("!new Password task");
+    await say("!create");
+    const { settings } = only(deps);
+    expect(settings.modelPolicy?.profile?.name).toBe("Daily");
+    expect(settings.modelPolicy?.modelGuidance).toEqual(guidance);
+  });
+
   test("a draft stored without a profile keeps its model until the question is answered", async () => {
     const { deps, say } = setup({ taskSettings });
     await say("!new Old");
@@ -1189,14 +1259,41 @@ describe("model profiles", () => {
     expect(only(deps).settings.modelPolicy).toEqual({ ...RULES, implementation: "p/config" });
   });
 
-  test("the plain-text shortcut takes the default profile", async () => {
+  test("the plain-text shortcut takes the default profile and its current global guidance", async () => {
     const { deps, say } = setup({ taskSettings: { ...taskSettings, modelPolicy: { ...RULES, implementation: "p/config" } } });
     const daily = add(deps, "Daily", { light: "p/light" });
+    const guidance = [{ model: "p/guided", speed: "fast" }];
+    setModelGuidance(deps, null, guidance);
     const [reply] = await say("Add dark mode");
     expect(reply).toContain('Model: profile "Daily"');
     const { settings } = only(deps);
     expect(settings.managerModels).toEqual({ model: "p/daily", smolModel: "p/light" });
-    expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, light: "p/light" });
+    expect(settings.modelPolicy).toEqual({ profile: { id: daily.id, name: "Daily" }, ...RULES, light: "p/light", modelGuidance: guidance });
+    setModelGuidance(deps, null, [{ model: "p/other", capability: "strong" }]);
+    expect(only(deps).settings.modelPolicy?.modelGuidance).toEqual(guidance);
+  });
+
+  test("Matrix task creation accepts migrated global guidance above 50 entries for a profile", async () => {
+    const { deps, say } = setup({ taskSettings });
+    add(deps, "Daily");
+    const large = Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+    setModelGuidance(deps, null, large);
+    const [reply] = await say("Add dark mode");
+    expect(reply).toContain('Created task "Add dark mode"');
+    expect(only(deps).settings.modelPolicy?.modelGuidance).toHaveLength(51);
+  });
+
+  test("Matrix task creation refuses arbitrary guidance above 50 entries", async () => {
+    const { deps, say } = setup({ taskSettings });
+    const guidance = Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+    deps.config.matrix!.taskSettings = {
+      ...deps.config.matrix!.taskSettings!,
+      modelPolicy: { ...RULES, modelGuidance: guidance },
+    };
+    const [reply] = await say("Add dark mode");
+    expect(reply).toContain("Task rejected:");
+    expect(reply).toContain("at most 50 entries");
+    expect(deps.tasks.list(false)).toHaveLength(0);
   });
 
   test("profile names cannot mention anyone or make links, and can be copied back", async () => {

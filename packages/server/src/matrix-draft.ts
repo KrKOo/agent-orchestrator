@@ -10,6 +10,7 @@ import {
   copyUpstream,
   CreateTaskBody,
   MODEL_PURPOSES,
+  type ModelGuidanceList,
   type ModelGuidanceEntry,
   type ModelProfileRow,
   sameRepo,
@@ -32,6 +33,7 @@ import { GITEA_NOT_CONFIGURED, giteaRepoError, isCopyRepoName } from "./gitea/wo
 import { safeSlice } from "./github/sanitize";
 import type { Block, Line, RichText, Span } from "./matrix-format";
 import { clip, code, line, plural, safe } from "./matrix-view";
+import { getModelGuidance } from "./model-guidance-ops";
 import { listModelProfiles } from "./model-profile-ops";
 import { currentCatalog } from "./runner-ops";
 
@@ -273,14 +275,13 @@ function sharedLine(profile: ModelProfileRow): Line[] {
   return shared === undefined ? [] : [["the manager picks from: ", ...(shared === null ? ["any model"] : idList(shared))]];
 }
 
-/** A profile's user guidance lines, at most `DRAFT_LIST_MAX` entries, each text bounded. */
-function guidanceLines(profile: ModelProfileRow): Line[] {
-  const entries = profile.modelGuidance ?? [];
+/** Global model guidance lines, shared by all profiles, at most `DRAFT_LIST_MAX` entries, each text bounded. */
+function guidanceLines(entries: readonly ModelGuidanceEntry[]): Line[] {
   if (entries.length === 0) return [];
   const shown = entries.slice(0, DRAFT_LIST_MAX);
   const more = entries.length - shown.length;
   return [
-    ["• guidance (user observations, not live measurements):"],
+    ["• model guidance (shared by all profiles; user observations, not live measurements):"],
     ...shown.map((g): Line => ["  ", ...guidanceLine(g)]),
     ...(more > 0 ? [[`  … and ${more} more`]] : []),
   ];
@@ -288,21 +289,19 @@ function guidanceLines(profile: ModelProfileRow): Line[] {
 
 /** A profile's name and models; `offered`: the models of the online runners, for a hint about others. */
 function profileBlock(profile: ModelProfileRow, offered: string[]): Block {
-  // Effective choices per open purpose and fixed models; guidance models are named too for the offline hint.
+  // Effective choices per open purpose and fixed models.
   const named = new Set([
     profile.managerModel,
     ...MODEL_PURPOSES.flatMap((p) => {
       const model = profile[p.key];
       return model !== null ? [model] : (allowedModelsForPurpose(profile, p.key) ?? []);
     }),
-    ...(profile.modelGuidance ?? []).map((g) => g.model),
   ]);
   const missing = [...named].filter((id) => !offered.includes(id));
   return [
     [`profile ${quoted(profile.name)}`],
     ...purposeLines(profile).map((l): Line => ["• ", ...l]),
     ...sharedLine(profile).map((l): Line => ["• ", ...l]),
-    ...guidanceLines(profile),
     ...(offered.length === 0
       ? [["(Not checked: no online runner lists models.)"]]
       : missing.length > 0
@@ -357,6 +356,11 @@ export class MatrixDrafts {
   /** The model profiles of the user who owns the tasks created here; no one else's are ever read. */
   private profiles(): ModelProfileRow[] {
     return listModelProfiles(this.deps, matrixTaskOwner(this.deps.config));
+  }
+
+  /** The global model guidance of that same owner. */
+  guidance(): ModelGuidanceList {
+    return getModelGuidance(this.deps, matrixTaskOwner(this.deps.config));
   }
 
   /** The profile a task created here starts with, if its owner has any. */
@@ -544,7 +548,11 @@ export class MatrixDrafts {
    * `!create [arg]`: the task to create, or why it cannot be, with the question of the field at fault open. The caller
    * removes the draft in the transaction that stores the task.
    */
-  taskBody(roomId: string, arg: string, record: (tx: Tx) => void): { body: CreateTaskBody; model?: Block } | { error: RichText } {
+  taskBody(
+    roomId: string,
+    arg: string,
+    record: (tx: Tx) => void,
+  ): { body: CreateTaskBody; model?: Block; profileUsed: boolean } | { error: RichText } {
     const defaults = this.defaults;
     if (!defaults) return { error: line(NO_TASK_SETTINGS) };
     const draft = this.get(roomId);
@@ -561,7 +569,7 @@ export class MatrixDrafts {
     // With another manager model the task no longer follows the config's profile: its limits stay, its name would be wrong.
     const { modelPolicy } = defaults;
     const models = profile
-      ? taskModelsOf(profile)
+      ? taskModelsOf(profile, this.guidance())
       : {
           managerModels: { ...defaults.managerModels, model: draft.model },
           ...(modelPolicy ? { modelPolicy: draft.model === defaults.managerModels.model ? modelPolicy : { ...modelPolicy, profile: undefined } } : {}),
@@ -579,7 +587,9 @@ export class MatrixDrafts {
         maxParallelRuns: draft.maxParallelRuns,
       },
     });
-    if (parsed.success) return { body: parsed.data, model: profile && this.describeProfile(profile) };
+    if (parsed.success) {
+      return { body: parsed.data, model: profile && this.describeProfile(profile), profileUsed: profile !== undefined };
+    }
     return {
       error: this.refusal(
         roomId,
@@ -802,12 +812,13 @@ export class MatrixDrafts {
     // A profile replaces the config's models.
     const others = draft.profile ? undefined : this.defaults?.managerModels;
     const roles = [...(others?.smolModel === undefined ? [] : [["smol", others.smolModel]]), ...Object.entries(others?.modelRoles ?? {})];
+    const guidance = draft.profile ? guidanceLines(this.guidance()) : [];
     const problems = this.problems(draft);
     return [
       [[{ bold: "📝 Review of the new task" }], ["Nothing is created yet."]],
       FIELDS.flatMap((field) => [
         ...labelled(`${numberOf(field)}. ${labelOf(field)}`, this.valueText(draft, field)),
-        ...(field === "model" ? roles.map(([role, id]): Line => [`• ${safe(role!)}: `, nameCode(id!), " (from the server config)"]) : []),
+        ...(field === "model" ? [...guidance, ...roles.map(([role, id]): Line => [`• ${safe(role!)}: `, nameCode(id!), " (from the server config)"])] : []),
       ]),
       [
         ...problems.map((p): Line => [`⚠️ ${labelOf(p.field)}: `, ...p.text, ` Reply ${numberOf(p.field)} to change it.`]),
@@ -936,9 +947,10 @@ export class MatrixDrafts {
           `${i + 1}. ${safe(p.name, NAME_SHOWN)}${p.isDefault ? " (default)" : ""}${p.id === draft.profile?.id ? " (current)" : ""} – `,
           ...purposeLines(p).flatMap((l, j) => (j === 0 ? l : [", ", ...l])),
         ],
-        ...[...sharedLine(p), ...guidanceLines(p)].map((l): Line => ["  ", ...l]),
+        ...sharedLine(p).map((l): Line => ["  ", ...l]),
       ]),
       ...(profiles.length > shown.length ? [[`… and ${profiles.length - shown.length} more; a part of the name finds them.`]] : []),
+      ...guidanceLines(this.guidance()),
       ["Reply with a number, a name or a unique part of one. Profiles are managed on the web Settings page."],
     ];
   }

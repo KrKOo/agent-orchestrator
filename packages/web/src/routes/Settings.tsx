@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { api, errorMessage } from "../api";
+import { ModelGuidanceEditor } from "../components/ModelGuidanceEditor";
 import { ModelProfiles } from "../components/ModelProfiles";
 import { useToast } from "../components/Toast";
 import { claudeCodeCommand, mcpEndpoint, mcpJsonConfig } from "../mcpSnippets";
@@ -21,6 +22,7 @@ export function Settings() {
     <div className="page">
       <PageHeader title="Settings" />
       <ModelProfiles />
+      <ModelGuidanceEditor />
       <section>
         <h3>MCP access</h3>
         <div className="settings-intro">

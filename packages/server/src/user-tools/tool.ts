@@ -23,6 +23,8 @@ export interface UserTool {
   webMethods: readonly string[];
   /** Arguments that are stored as configuration or prompts, so a cut marker in them is refused. */
   complete: readonly string[];
+  /** Refuses `raw` arguments before schema validation, for bounds that validation itself cannot enforce cheaply. */
+  precheck: (ctx: UserToolContext, raw: unknown) => string | null;
   run(ctx: UserToolContext, args: never): unknown;
 }
 
@@ -31,13 +33,13 @@ export class UserToolError extends Error {}
 
 export function defineTool<S extends z.ZodObject>(
   tool: Pick<UserTool, "name" | "description"> &
-    Partial<Pick<UserTool, "readOnly" | "destructive" | "webMethods" | "complete">> & {
+    Partial<Pick<UserTool, "readOnly" | "destructive" | "webMethods" | "complete" | "precheck">> & {
       args: S;
       /** Its result is shown as JSON and must stay below `RESULT_MAX`. */
       run(ctx: UserToolContext, args: z.output<S>): unknown;
     },
 ): UserTool {
-  return { readOnly: false, destructive: false, webMethods: [], complete: [], ...tool, args: tool.args.strict() };
+  return { readOnly: false, destructive: false, webMethods: [], complete: [], precheck: () => null, ...tool, args: tool.args.strict() };
 }
 
 /** The data of a successful operation; its error becomes a `UserToolError`. */

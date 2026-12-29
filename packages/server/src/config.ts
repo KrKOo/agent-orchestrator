@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { TaskSettings } from "@orch/protocol";
+import { MODEL_GUIDANCE_MAX, TaskSettings } from "@orch/protocol";
 import { z } from "zod";
 
 const AuthConfig = z.discriminatedUnion("mode", [
@@ -58,6 +58,18 @@ const UiConfig = z.object({
   themesDir: z.string().min(1).nullable().default(null),
 });
 
+/** Config task policies are writes, so unlike stored task snapshots their guidance stays within the normal write bound. */
+const MatrixTaskSettings = TaskSettings.superRefine((settings, ctx) => {
+  const guidance = settings.modelPolicy?.modelGuidance;
+  if (guidance && guidance.length > MODEL_GUIDANCE_MAX) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["modelPolicy", "modelGuidance"],
+      message: `at most ${MODEL_GUIDANCE_MAX} entries`,
+    });
+  }
+});
+
 /** Matrix bot that controls tasks from chat rooms. Config errors name paths only, so the token never shows up in them. */
 const MatrixConfig = z.object({
   homeserverUrl: z.url().transform(trimSlash),
@@ -68,7 +80,7 @@ const MatrixConfig = z.object({
   /** Only these Matrix users may control the bot. */
   allowedUsers: z.array(z.string().min(1)).min(1),
   /** Settings of tasks created from Matrix. */
-  taskSettings: TaskSettings.optional(),
+  taskSettings: MatrixTaskSettings.optional(),
   notifyRuns: z.boolean().default(false),
 });
 
