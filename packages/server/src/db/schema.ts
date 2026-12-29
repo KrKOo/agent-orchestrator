@@ -2,6 +2,7 @@ import type {
   FlowDefinition,
   FlowOrigin,
   InterventionChoice,
+  ModelGuidanceList,
   ModelProfileBody,
   PushedHead,
   RunGitHubInfo,
@@ -176,6 +177,33 @@ export const modelProfiles = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
   },
   (t) => [index("model_profiles_user_idx").on(t.userId)],
+);
+
+/** Global model guidance of a user (`model-guidance-ops.ts`); every profile shares it. */
+export const modelGuidance = sqliteTable("model_guidance", {
+  /** Owner user id; empty string for the ownerless user of `auth.mode === "none"`, so each owner has one row. */
+  ownerKey: text("owner_key").primaryKey(),
+  guidance: text("guidance", { mode: "json" }).$type<ModelGuidanceList>().notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/**
+ * Raw per-profile `modelGuidance` values kept when old profiles are consolidated (`model-guidance-migration.ts`), so
+ * notes that could not fit the bounded global field or failed current validation remain recoverable.
+ */
+export const modelGuidanceLegacy = sqliteTable(
+  "model_guidance_legacy",
+  {
+    /** Same owner key as `model_guidance.owner_key`. */
+    ownerKey: text("owner_key").notNull(),
+    /** Id of the legacy profile the value came from. */
+    profileId: text("profile_id").notNull(),
+    /** The original stored value, preserved as-is (array, object, string, null or other). */
+    guidance: text("guidance", { mode: "json" }).$type<unknown>().notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.ownerKey, t.profileId] })],
 );
 
 export const webhookDeliveries = sqliteTable("webhook_deliveries", {

@@ -5,6 +5,7 @@ import type { ExtractTablesWithRelations } from "drizzle-orm";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
 import type { SQLiteBunTransaction } from "drizzle-orm/bun-sqlite/session";
+import { migrateModelGuidance } from "../model-guidance-migration";
 import * as schema from "./schema";
 
 export { schema };
@@ -23,5 +24,6 @@ export function createDb(path: string): Db {
   sqlite.run("PRAGMA synchronous = NORMAL");
   const db = drizzle({ client: sqlite, schema });
   migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+  migrateModelGuidance(db);
   return db;
 }

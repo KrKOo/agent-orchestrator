@@ -13,9 +13,12 @@ import {
   type FsListResult,
   type GiteaInfo,
   type InterventionAction,
+  type LegacyModelGuidancePage,
   type LoginBody,
   type McpTokenRow,
   type MeResponse,
+  type ModelGuidance,
+  type ModelGuidanceList,
   type ModelProfileBody,
   type ModelProfileRow,
   type PostTaskMessageInput,
@@ -178,6 +181,11 @@ export const api = {
   updateModelProfile: (id: string, body: ModelProfileBody) => request<ModelProfileRow>("PUT", `/api/model-profiles/${enc(id)}`, body),
   deleteModelProfile: (id: string) => request<void>("DELETE", `/api/model-profiles/${enc(id)}`),
   setDefaultModelProfile: (id: string) => request<ModelProfileRow>("POST", `/api/model-profiles/${enc(id)}/default`),
+
+  getModelGuidance: () => request<ModelGuidanceList>("GET", "/api/model-guidance"),
+  getLegacyModelGuidance: (after?: string) =>
+    request<LegacyModelGuidancePage>("GET", `/api/model-guidance/legacy${after === undefined ? "" : `?after=${enc(after)}`}`),
+  setModelGuidance: (guidance: ModelGuidance) => request<ModelGuidance>("PUT", "/api/model-guidance", guidance),
 
   listMcpTokens: () => request<McpTokenRow[]>("GET", "/api/mcp-tokens"),
   createMcpToken: (body: CreateMcpTokenBody) => request<CreateMcpTokenResponse>("POST", "/api/mcp-tokens", body),

@@ -1,6 +1,7 @@
 // The stored documents tool results are cut from. A cut marker names one of these sources, and `read_text` loads it
 // again the same way, so both see the same value as long as it is unchanged.
 import { type ModelProfileRow, type RunDetail, taskModelsOf } from "@orch/protocol";
+import { getLegacyModelGuidanceRow, getModelGuidance, legacyGuidanceSource } from "../model-guidance-ops";
 import { getModelProfile } from "../model-profile-ops";
 import { runEventsAfter, runDetail } from "../run-queries";
 import { getFlow } from "../flow-ops";
@@ -23,6 +24,8 @@ export const SOURCES = {
   patch: (taskId: string, upstream: string) => path("tasks", taskId, "patch", upstream),
   runner: (id: string) => path("runners", id),
   modelProfile: (id: string) => path("model-profiles", id),
+  legacyGuidance: legacyGuidanceSource,
+  modelGuidance: "model-guidance",
   catalog: "catalog",
 };
 
@@ -60,9 +63,14 @@ export function taskDocument({ deps }: UserToolContext, id: string) {
   return taskRow(task);
 }
 
-/** A profile of the caller, with what a task takes from it. */
+/** A profile of the caller, with what a task takes from it; global guidance is attached by task create/update. */
 export function modelProfileDocument(profile: ModelProfileRow) {
   return { ...profile, taskModels: taskModelsOf(profile) };
+}
+
+/** The caller's global model guidance, shared by every profile. */
+export function modelGuidanceDocument(ctx: UserToolContext) {
+  return { guidance: getModelGuidance(ctx.deps, ctx.user?.id ?? null) };
 }
 
 export function catalogDocument({ deps }: UserToolContext) {
@@ -117,6 +125,10 @@ export async function loadDocument(ctx: UserToolContext, source: string): Promis
         return listRunners(deps).find((r) => r.id === id);
       case "model-profiles":
         return modelProfileDocument(unwrap(getModelProfile(deps, ctx.user?.id ?? null, id)).profile);
+      case "model-guidance-legacy":
+        return getLegacyModelGuidanceRow(deps, ctx.user?.id ?? null, id);
+      case "model-guidance":
+        return modelGuidanceDocument(ctx);
       case "catalog":
         return catalogDocument(ctx);
       default:
