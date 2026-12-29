@@ -29,6 +29,17 @@ export const EXCLUDED_WEB_METHODS: Readonly<Record<string, string>> = {
 };
 
 const toolsByName = new Map(USER_TOOLS.map((tool) => [tool.name, tool]));
+const toolInputSchemas = new WeakMap<UserTool, Record<string, unknown>>();
+
+/** The JSON Schema of `tool`'s arguments, computed once per tool. */
+function toolInputSchema(tool: UserTool): Record<string, unknown> {
+  let schema = toolInputSchemas.get(tool);
+  if (!schema) {
+    schema = userToolJsonSchema(tool);
+    toolInputSchemas.set(tool, schema);
+  }
+  return schema;
+}
 
 /** The JSON Schema of the arguments a caller passes. */
 export function userToolJsonSchema(tool: UserTool): Record<string, unknown> {
@@ -59,7 +70,7 @@ export async function runUserTool(ctx: UserToolContext, name: string, args: unkn
     }
     const parsed = tool.args.safeParse(raw);
     if (!parsed.success) return failure(issueMessages(parsed.error.issues).join("; "));
-    const unknown = unknownFields(raw, parsed.data);
+    const unknown = unknownFields(raw, parsed.data, toolInputSchema(tool));
     if (unknown.length > 0) return failure(unknown.join("; "));
     return { ok: true, text: JSON.stringify(await tool.run(ctx, parsed.data as never)) };
   } catch (err) {

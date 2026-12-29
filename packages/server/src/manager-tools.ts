@@ -52,7 +52,7 @@ import {
   STARTABLE_BUILTIN_FLOWS,
   type StartableBuiltinFlow,
 } from "./builtin-flows";
-import { conflictModels, fixedModel, fixModels, modelViolations, pinModels } from "./model-policy";
+import { conflictModels, fixedModel, fixModels, modelPolicyResult, modelViolations, pinModels, remedyAdvice, violationRemedies } from "./model-policy";
 import { isTerminal } from "./runs";
 import { isOnline } from "./scheduler";
 import { cancelRun, checkRawInputs, respondIntervention, respondPermission, retryRun, startRun } from "./run-ops";
@@ -396,13 +396,11 @@ function withModelPolicy(task: TaskRecord, source: FlowDefinition, definition: F
   const harness = fixModels(policy, definition.harness);
   const violations = modelViolations(policy, harness);
   if (violations.length > 0) {
-    const bindings = flowBindings(source);
+    const bindings = new Map(flowBindings(source).map((b): [string, string] => [b.path, b.key]));
+    const remedies = violationRemedies(policy, violations, bindings);
     throw new ManagerToolError(
       violations
-        .map((v) => {
-          const input = bindings.find((b) => b.path === v.path)?.key;
-          return `${v.message}; ${input === undefined ? "no input of this flow sets it, so use another flow" : `pass an allowed model in the input "${input}"`}`;
-        })
+        .map((v, i) => `${v.message}${remedies.indexOf(remedies[i]!) === i ? `; ${remedyAdvice(remedies[i]!)}` : ""}`)
         .join(". "),
     );
   }
@@ -952,6 +950,7 @@ export async function dispatchManagerTool(deps: ManagerToolDeps, runId: string, 
           ...stored.filter((f) => f.taskId !== null).map(summary),
         ],
         models: availableModels(deps, task),
+        ...(task.settings.modelPolicy ? { modelPolicy: modelPolicyResult(task.settings.modelPolicy) } : {}),
       };
     }
     case "get_flow": {
