@@ -8,6 +8,7 @@ import {
   MODEL_GUIDANCE_TEXT_MAX,
   MODEL_ID_MAX,
   MODEL_PURPOSES,
+  type ModelGuidance,
   type ModelGuidanceEntry,
   type ModelPoolKey,
   type ModelProfileBody,
@@ -86,7 +87,7 @@ export const EMPTY_PROFILE: ModelProfileBody = { name: "", managerModel: "", imp
 
 /** The editable part of a stored profile; `copy`: as the start of a new one. Legacy fields stay absent. */
 export function profileDraft(row: ModelProfileRow, copy = false): ModelProfileBody {
-  const { name, managerModel, implementation, review, light, pool, implementationPool, reviewPool, lightPool, modelGuidance } = row;
+  const { name, managerModel, implementation, review, light, pool, implementationPool, reviewPool, lightPool } = row;
   const draft: ModelProfileBody = {
     name: copy ? `${name.slice(0, 90)} (copy)` : name,
     managerModel,
@@ -98,7 +99,6 @@ export function profileDraft(row: ModelProfileRow, copy = false): ModelProfileBo
   if (implementationPool !== undefined) draft.implementationPool = implementationPool === null ? null : [...implementationPool];
   if (reviewPool !== undefined) draft.reviewPool = reviewPool === null ? null : [...reviewPool];
   if (lightPool !== undefined) draft.lightPool = lightPool === null ? null : [...lightPool];
-  if (modelGuidance !== undefined) draft.modelGuidance = modelGuidance.map((g) => ({ ...g }));
   return draft;
 }
 
@@ -165,12 +165,54 @@ export function guidanceText(entry: ModelGuidanceEntry): string {
   ].join(" · ");
 }
 
-/** What is wrong with the draft's guidance rows; null when they can be saved. Completely blank rows are ignored. */
-export function guidanceHint(draft: ModelRules): string | null {
-  const entries = normalizedGuidance(draft.modelGuidance ?? []);
+/** Whether two normalized guidance lists have the same entries in the same order. */
+export function guidanceEquals(a: readonly ModelGuidanceEntry[], b: readonly ModelGuidanceEntry[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((entry, i) => {
+      const other = b[i]!;
+      return (
+        entry.model === other.model &&
+        entry.speed === other.speed &&
+        entry.capability === other.capability &&
+        entry.bestUse === other.bestUse
+      );
+    })
+  );
+}
+
+/** Whether server guidance should replace the editor rows: first load, or clean rows whose content really changed. */
+export function guidanceShouldLoad(
+  loaded: readonly ModelGuidanceEntry[] | null,
+  server: readonly ModelGuidanceEntry[] | undefined,
+  dirty: boolean,
+): boolean {
+  if (server === undefined) return false;
+  return loaded === null || (!dirty && !guidanceEquals(loaded, server));
+}
+
+/** Whether dirty rows should warn that server guidance changed since they were loaded. */
+export function guidanceStale(
+  loaded: readonly ModelGuidanceEntry[] | null,
+  server: readonly ModelGuidanceEntry[] | undefined,
+  dirty: boolean,
+): boolean {
+  return dirty && loaded !== null && server !== undefined && !guidanceEquals(loaded, server);
+}
+
+/** What is wrong with the global guidance rows; null when they can be saved. Completely blank rows are ignored. */
+export function guidanceHint(rows: readonly ModelGuidanceEntry[]): string | null {
+  const entries = normalizedGuidance(rows);
   if (!entries.ok) return entries.error;
   if (poolOfGuidanceInvalid(entries.value)) return "Each model can have only one guidance entry.";
   return null;
+}
+
+/** The normalized global guidance list, or null while `rows` has something to fix (`guidanceHint` says what). */
+export function guidanceBody(rows: readonly ModelGuidanceEntry[]): ModelGuidance | null {
+  const entries = normalizedGuidance(rows);
+  if (!entries.ok || poolOfGuidanceInvalid(entries.value)) return null;
+  return entries.value;
 }
 
 type NormalizedGuidance = { ok: true; value: ModelGuidanceEntry[] } | { ok: false; error: string };
@@ -204,7 +246,10 @@ function normalizedGuidance(rows: readonly ModelGuidanceEntry[]): NormalizedGuid
     entries.push(entry);
   }
   if (entries.length > MODEL_GUIDANCE_MAX) {
-    return { ok: false, error: `A profile can have at most ${MODEL_GUIDANCE_MAX} guidance entries.` };
+    return {
+      ok: false,
+      error: `The guidance list can have at most ${MODEL_GUIDANCE_MAX} entries; remove ${entries.length - MODEL_GUIDANCE_MAX} to save.`,
+    };
   }
   return { ok: true, value: entries };
 }
@@ -213,7 +258,7 @@ const poolOfGuidanceInvalid = (entries: readonly ModelGuidanceEntry[]): boolean 
 
 /**
  * The draft as it is saved, or null while something is missing. `typed`: the text of the shared pool's "add" field, or
- * the text typed into each pool's add field. Completely blank guidance rows and empty optional fields are omitted.
+ * the text typed into each pool's add field. Empty optional fields are omitted.
  */
 export function profileBody(draft: ModelProfileBody, typed: string | TypedPools = ""): ModelProfileBody | null {
   const id = (model: string | null) => model?.trim() || null;
@@ -233,8 +278,5 @@ export function profileBody(draft: ModelProfileBody, typed: string | TypedPools 
   if (!managerPicks(body)) body.pool = null;
   if (body.name === "" || body.managerModel === "") return null;
   if (poolHint(body) !== null) return null;
-  const guidance = normalizedGuidance(draft.modelGuidance ?? []);
-  if (!guidance.ok || poolOfGuidanceInvalid(guidance.value)) return null;
-  if (guidance.value.length > 0) body.modelGuidance = guidance.value;
   return body;
 }

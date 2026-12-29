@@ -2,6 +2,7 @@ import { CreateTaskBody, PostTaskMessageBody, type TaskMessage, type TaskRow, Up
 import { z } from "zod";
 import { taskHandoff } from "../handoff";
 import { openQuestion } from "../tasks";
+import { precheckTaskGuidance, prepareTaskGuidance } from "../task-guidance";
 import { RESULT_MAX } from "./bounded";
 import { patchDocument, show, SOURCES, taskDocument } from "./documents";
 import { runSummary } from "./run-tools";
@@ -57,22 +58,39 @@ export const TASK_TOOLS = [
   }),
   defineTool({
     name: "create_task",
-    description: "Create a task: a chat with a manager agent that plans the work and starts runs for it. The manager starts on the first message. To use a model profile, put the fields of its taskModels (list_model_profiles) into settings.",
+    description:
+      "Create a task: a chat with a manager agent that plans the work and starts runs for it. The manager starts on the first message. To use a model profile, put the fields of its taskModels (list_model_profiles; create_task attaches your current global model guidance) into settings.",
     webMethods: ["createTask"],
     complete: ["settings"],
+    precheck: (ctx, raw) => precheckTaskGuidance(ctx.deps, ctx.user?.id ?? null, raw),
     args: CreateTaskBody,
-    run: ({ deps, user }, body) => showTask(deps.tasks.create(body, user?.id ?? null)),
+    run: ({ deps, user }, body) => {
+      const owner = user?.id ?? null;
+      const prepared = prepareTaskGuidance(deps, owner, body);
+      if (prepared.error) throw new UserToolError(prepared.error);
+      return showTask(deps.tasks.create(prepared.body, owner));
+    },
   }),
   defineTool({
     name: "update_task",
     description:
-      "Rename a task, replace its settings, change only its models, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full. models switches the model profile: pass taskModels of list_model_profiles; a live manager switches now (or at its next agent turn when its harness must restart), while child runs already started keep their models.",
+      "Rename a task, replace its settings, change only its models, or set its status. settings replaces all settings: start from those get_task returns, with every cut text read in full. models switches the model profile: pass taskModels of list_model_profiles (the current global model guidance is attached automatically); a live manager switches now (or at its next agent turn when its harness must restart), while child runs already started keep their models.",
     // Archiving a task or marking it done stops its manager.
     destructive: true,
     webMethods: ["updateTask"],
     complete: ["settings", "models"],
+    precheck: (ctx, raw) => {
+      const taskId = raw !== null && typeof raw === "object" && "taskId" in raw ? raw.taskId : undefined;
+      const existing = typeof taskId === "string" ? ctx.deps.tasks.get(taskId) : undefined;
+      return precheckTaskGuidance(ctx.deps, ctx.user?.id ?? null, raw, existing?.settings);
+    },
     args: UpdateTaskBody.extend({ taskId: TaskId }),
-    run: async ({ deps }, { taskId, ...body }) => showTask(unwrap(await deps.tasks.updateTask(taskId, body)).task),
+    run: async ({ deps, user }, { taskId, ...body }) => {
+      const existing = deps.tasks.get(taskId);
+      const prepared = prepareTaskGuidance(deps, user?.id ?? null, body, existing?.settings);
+      if (existing && prepared.error) throw new UserToolError(prepared.error);
+      return showTask(unwrap(await deps.tasks.updateTask(taskId, prepared.body)).task);
+    },
   }),
   defineTool({
     name: "post_task_message",

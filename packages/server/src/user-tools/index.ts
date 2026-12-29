@@ -68,6 +68,8 @@ export async function runUserTool(ctx: UserToolContext, name: string, args: unkn
         return failure(`${field}: contains a cut marker (${CUT_MARK}…); read the cut values in full with read_text and send those`);
       }
     }
+    const boundsError = tool.precheck(ctx, raw);
+    if (boundsError) return failure(boundsError);
     const parsed = tool.args.safeParse(raw);
     if (!parsed.success) return failure(issueMessages(parsed.error.issues).join("; "));
     const unknown = unknownFields(raw, parsed.data, toolInputSchema(tool));

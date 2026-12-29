@@ -6,6 +6,7 @@ import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schema, type Tx } from "./db";
 import type { AppDeps } from "./deps";
+import { stripProfileGuidance } from "./model-profile-legacy";
 import { type Op, opFailure } from "./ops";
 
 const { modelProfiles } = schema;
@@ -20,7 +21,7 @@ const OLDEST_FIRST = [asc(modelProfiles.createdAt), sql`rowid`];
 const notFound = () => opFailure(404, "Model profile not found");
 
 function profileRow(r: typeof modelProfiles.$inferSelect): ModelProfileRow {
-  return { id: r.id, ...r.profile, isDefault: r.isDefault, createdAt: r.createdAt, updatedAt: r.updatedAt };
+  return { id: r.id, ...stripProfileGuidance(r.profile).profile, isDefault: r.isDefault, createdAt: r.createdAt, updatedAt: r.updatedAt };
 }
 
 /** The profiles of `userId`, oldest first. */
@@ -41,10 +42,11 @@ export function getModelProfile(deps: ProfileDeps, userId: string | null, id: st
 
 /** The first profile of a user becomes their default. */
 export function createModelProfile(deps: ProfileDeps, userId: string | null, profile: ModelProfileBody): ModelProfileRow {
+  const clean = stripProfileGuidance(profile).profile;
   return deps.db.transaction((tx) => {
     const isDefault = tx.select({ id: modelProfiles.id }).from(modelProfiles).where(ownedBy(userId)).get() === undefined;
     const now = Date.now();
-    return profileRow(tx.insert(modelProfiles).values({ id: ulid(), userId, profile, isDefault, createdAt: now, updatedAt: now }).returning().get());
+    return profileRow(tx.insert(modelProfiles).values({ id: ulid(), userId, profile: clean, isDefault, createdAt: now, updatedAt: now }).returning().get());
   });
 }
 
@@ -55,7 +57,8 @@ export function updateModelProfile(
   id: string,
   profile: ModelProfileBody,
 ): Op<{ profile: ModelProfileRow }> {
-  const row = deps.db.update(modelProfiles).set({ profile, updatedAt: Date.now() }).where(own(userId, id)).returning().get();
+  const clean = stripProfileGuidance(profile).profile;
+  const row = deps.db.update(modelProfiles).set({ profile: clean, updatedAt: Date.now() }).where(own(userId, id)).returning().get();
   return row ? { ok: true, profile: profileRow(row) } : notFound();
 }
 

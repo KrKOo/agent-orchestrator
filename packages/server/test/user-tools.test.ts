@@ -8,7 +8,7 @@ import { schema } from "../src/db";
 import type { AppDeps } from "../src/deps";
 import { EXCLUDED_WEB_METHODS, runUserTool, USER_TOOLS, userToolJsonSchema, type UserToolContext } from "../src/user-tools";
 import { bounded, CUT_MARK, type Json, RESULT_MAX, textOf, toJson, valueAt, versionOf } from "../src/user-tools/bounded";
-import { addRun, addRunner, addTask, caps, connectRunner, FakeLink, flowDef, testDeps } from "./helpers";
+import { addRun, addRunner, addTask, caps, connectRunner, FakeLink, flowDef, OVERSIZED_GUIDANCE_COUNT, testDeps } from "./helpers";
 
 const USER = { id: "1001", login: "octocat" };
 const SETTINGS = { repos: [{ github: "acme/app", localPath: "/Users/me/Documents/repo" }], managerModels: { model: "m" } };
@@ -112,6 +112,7 @@ describe("registry", () => {
       "delete_runner",
       "respond_intervention",
       "retry_run",
+      "set_model_guidance",
       "update_flow",
       "update_model_profile",
       "update_task",
@@ -308,7 +309,7 @@ describe("model profiles", () => {
     expect(deps.tasks.run(managerRunId)!.definition.harness).toEqual(switchedHarness);
   });
 
-  test("role pools and guidance are copied into taskModels and treated as complete configuration", async () => {
+  test("role pools are copied into taskModels, global guidance attaches to them, and profiles reject per-profile guidance", async () => {
     const { deps, ok, fails } = setup();
     const profile = await ok("create_model_profile", {
       name: "Guided",
@@ -320,7 +321,6 @@ describe("model profiles", () => {
       implementationPool: ["p/i1", "p/i2"],
       reviewPool: null,
       lightPool: ["p/l1"],
-      modelGuidance: [{ model: "p/i1", speed: " fast ", capability: " strong ", bestUse: " small edits " }],
     });
     expect(profile.taskModels).toEqual({
       managerModels: { model: "p/m" },
@@ -333,7 +333,6 @@ describe("model profiles", () => {
         implementationPool: ["p/i1", "p/i2"],
         reviewPool: null,
         lightPool: ["p/l1"],
-        modelGuidance: [{ model: "p/i1", speed: "fast", capability: "strong", bestUse: "small edits" }],
       },
     });
     const base = { name: "x", managerModel: "p/m", ...RULES };
@@ -341,24 +340,58 @@ describe("model profiles", () => {
       ["implementationPool", { implementationPool: [CUT_MARK] }],
       ["reviewPool", { reviewPool: [CUT_MARK] }],
       ["lightPool", { lightPool: [CUT_MARK] }],
-      ["modelGuidance", { modelGuidance: [{ model: "p/a", speed: CUT_MARK }] }],
     ] as const) {
       expect(await fails("create_model_profile", { ...base, ...extra })).toContain(`${field}: contains a cut marker`);
       expect(await fails("update_model_profile", { profileId: profile.id, ...base, ...extra })).toContain(`${field}: contains a cut marker`);
     }
     expect(await fails("create_model_profile", { ...base, reviewPool: [] })).toContain("reviewPool: ");
+    expect(await fails("create_model_profile", { ...base, modelGuidance: [] })).toContain("modelGuidance");
+    expect(await fails("update_model_profile", { profileId: profile.id, ...base, modelGuidance: [] })).toContain("modelGuidance");
 
-    const blankNote = await ok("create_model_profile", {
-      ...base,
-      name: "Blank note",
-      modelGuidance: [{ model: "p/a", speed: "", capability: " strong ", bestUse: "  " }],
-    });
-    expect(blankNote.taskModels.modelPolicy.modelGuidance).toEqual([{ model: "p/a", capability: "strong" }]);
+    expect(await ok("get_model_guidance")).toEqual({ guidance: [] });
+    const noGuidanceOverBound = Array.from({ length: 51 }, (_, i) => ({ model: `p/no-global${i}`, speed: "fast" }));
     expect(
-      await fails("create_model_profile", { ...base, name: "Typo", modelGuidance: [{ model: "p/a", speed: "fast", typo: "x" }] }),
-    ).toContain("modelGuidance.0.typo: unknown field");
+      await fails("create_task", {
+        title: "no global guidance",
+        message: "m",
+        settings: {
+          ...SETTINGS,
+          modelPolicy: { implementation: null, review: null, light: null, pool: null, modelGuidance: noGuidanceOverBound },
+        },
+      }),
+    ).toContain("at most 50 entries");
+    const saved = await ok("set_model_guidance", {
+      guidance: [
+        { model: " p/i1 ", speed: " fast ", capability: " strong ", bestUse: " small edits " },
+        { model: "p/a", speed: "", capability: " strong " },
+      ],
+    });
+    expect(saved).toEqual({
+      guidance: [
+        { model: "p/i1", speed: "fast", capability: "strong", bestUse: "small edits" },
+        { model: "p/a", capability: "strong" },
+      ],
+    });
+    expect(await ok("get_model_guidance")).toEqual(saved);
+    expect((await ok("list_model_profiles")).profiles[0].taskModels.modelPolicy).not.toHaveProperty("modelGuidance");
+
     const created = await ok("create_task", {
       title: "t",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...(await ok("list_model_profiles")).profiles[0].taskModels },
+    });
+    expect(created.settings.modelPolicy.modelGuidance).toEqual(saved.guidance);
+    const second = await ok("create_model_profile", { ...base, name: "Second" });
+    const updated = await ok("update_task", { taskId: created.id, models: second.taskModels });
+    expect(updated.settings.modelPolicy.modelGuidance).toEqual(saved.guidance);
+
+    // Validation and bounds stay on the global replace; legacy task snapshots with guidance remain readable.
+    expect(await fails("set_model_guidance", { guidance: [{ model: "p/a", speed: CUT_MARK }] })).toContain("guidance: contains a cut marker");
+    expect(await fails("set_model_guidance", { guidance: [{ model: "p/a", speed: "fast", typo: "x" }] })).toContain("typo");
+    expect(await fails("set_model_guidance", { guidance: [{ model: "p/a" }] })).toContain("at least one");
+    expect(await fails("set_model_guidance", { guidance: [{ model: "p/a", speed: "a\nb" }] })).toContain("single line");
+    const legacy = await ok("create_task", {
+      title: "legacy",
       message: "m",
       settings: {
         repos: SETTINGS.repos,
@@ -372,21 +405,112 @@ describe("model profiles", () => {
         },
       },
     });
-    expect(created.settings.modelPolicy.modelGuidance).toEqual([{ model: "p/a", capability: "strong" }]);
-    const updated = await ok("update_task", {
-      taskId: created.id,
-      models: {
-        managerModels: { model: "p/m" },
-        modelPolicy: {
-          implementation: null,
-          review: null,
-          light: null,
-          pool: null,
-          modelGuidance: [{ model: "p/b", speed: "fast", bestUse: "" }],
-        },
-      },
+    expect(legacy.settings.modelPolicy.modelGuidance).toEqual([{ model: "p/a", capability: "strong" }]);
+
+    const other = runUserTool({ deps, user: { id: "2", login: "bob" } }, "get_model_guidance", {});
+    expect(await other).toEqual({ ok: true, text: JSON.stringify({ guidance: [] }) });
+
+    const callAs = async (user: UserToolContext["user"], name: string, args: unknown) => {
+      const out = await runUserTool({ deps, user }, name, args);
+      if (!out.ok) throw new Error(`${name}: ${out.error}`);
+      return JSON.parse(out.text);
+    };
+    const bobGuidance = [{ model: "p/b", capability: "bob only" }];
+    const ownerlessGuidance = [{ model: "p/n", bestUse: "no login" }];
+    expect(await callAs({ id: "2", login: "bob" }, "set_model_guidance", { guidance: bobGuidance })).toEqual({ guidance: bobGuidance });
+    expect(await callAs(null, "set_model_guidance", { guidance: ownerlessGuidance })).toEqual({ guidance: ownerlessGuidance });
+    expect(await ok("get_model_guidance")).toEqual(saved);
+    expect(await callAs({ id: "2", login: "bob" }, "get_model_guidance", {})).toEqual({ guidance: bobGuidance });
+    expect(await callAs(null, "get_model_guidance", {})).toEqual({ guidance: ownerlessGuidance });
+
+    const overBound = Array.from({ length: 51 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+    const oversized = Array.from({ length: OVERSIZED_GUIDANCE_COUNT + 1 }, (_, i) => ({ model: `p/m${i}`, speed: "fast" }));
+    const malformedOverBound = Array.from({ length: 51 }, () => ({ model: "", speed: "bad\nline" }));
+    for (const modelGuidance of [overBound, oversized, malformedOverBound]) {
+      const policy = { implementation: null, review: null, light: null, pool: null, modelGuidance };
+      expect(
+        await fails("create_task", {
+          title: "too much guidance",
+          message: "m",
+          settings: { ...SETTINGS, modelPolicy: policy },
+        }),
+      ).toContain("at most 50 entries");
+      expect(
+        await fails("update_task", {
+          taskId: created.id,
+          models: { managerModels: { model: "p/m" }, modelPolicy: policy },
+        }),
+      ).toContain("at most 50 entries");
+    }
+  });
+
+  test("global guidance edits reach later snapshots but leave existing task policies unchanged", async () => {
+    const { deps, ok } = setup();
+    await ok("create_model_profile", { name: "First", managerModel: "p/m", ...RULES });
+    const guidanceA = [{ model: "p/a", speed: "fast" }];
+    const guidanceB = [{ model: "p/b", capability: "strong" }];
+    await ok("set_model_guidance", { guidance: guidanceA });
+    const firstProfile = (await ok("list_model_profiles")).profiles[0];
+    const first = await ok("create_task", {
+      title: "first",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...firstProfile.taskModels },
     });
-    expect(updated.settings.modelPolicy.modelGuidance).toEqual([{ model: "p/b", speed: "fast" }]);
+    expect(first.settings.modelPolicy.modelGuidance).toEqual(guidanceA);
+
+    const secondProfile = await ok("create_model_profile", { name: "Second", managerModel: "p/n", ...RULES });
+    await ok("set_model_guidance", { guidance: guidanceB });
+    expect((await ok("get_task", { taskId: first.id })).task.settings.modelPolicy.modelGuidance).toEqual(guidanceA);
+
+    const latest = (await ok("list_model_profiles")).profiles.find((p: Any) => p.id === secondProfile.id);
+    expect(latest.taskModels.modelPolicy).not.toHaveProperty("modelGuidance");
+    const second = await ok("create_task", {
+      title: "second",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...latest.taskModels },
+    });
+    expect(second.settings.modelPolicy.modelGuidance).toEqual(guidanceB);
+    const switched = await ok("update_task", { taskId: first.id, models: latest.taskModels });
+    expect(switched.settings.modelPolicy.modelGuidance).toEqual(guidanceB);
+    expect(deps.tasks.list(false)).toHaveLength(2);
+  });
+
+  test("stale or bare profile-shaped policies get the current global guidance", async () => {
+    const { deps, ok } = setup();
+    await ok("create_model_profile", { name: "Daily", managerModel: "p/m", ...RULES });
+    const oldGuidance = [{ model: "p/old", speed: "fast" }];
+    const currentGuidance = [{ model: "p/current", capability: "strong" }];
+    await ok("set_model_guidance", { guidance: oldGuidance });
+    const listed = (await ok("list_model_profiles")).profiles[0];
+    const first = await ok("create_task", {
+      title: "first",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...listed.taskModels },
+    });
+    expect(first.settings.modelPolicy.modelGuidance).toEqual(oldGuidance);
+
+    await ok("set_model_guidance", { guidance: currentGuidance });
+    const stale = await ok("create_task", {
+      title: "stale",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...listed.taskModels },
+    });
+    expect(stale.settings.modelPolicy.modelGuidance).toEqual(currentGuidance);
+
+    const bare = {
+      managerModels: listed.taskModels.managerModels,
+      modelPolicy: { profile: listed.taskModels.modelPolicy.profile, implementation: null, review: null, light: null, pool: null },
+    };
+    const bareTask = await ok("create_task", {
+      title: "bare",
+      message: "m",
+      settings: { repos: SETTINGS.repos, ...bare },
+    });
+    expect(bareTask.settings.modelPolicy.modelGuidance).toEqual(currentGuidance);
+    expect((await ok("get_task", { taskId: first.id })).task.settings.modelPolicy.modelGuidance).toEqual(oldGuidance);
+    const switched = await ok("update_task", { taskId: first.id, models: bare });
+    expect(switched.settings.modelPolicy.modelGuidance).toEqual(currentGuidance);
+    expect(deps.tasks.list(false)).toHaveLength(3);
   });
 
   test("a long profile is cut, and only its owner reads the rest", async () => {

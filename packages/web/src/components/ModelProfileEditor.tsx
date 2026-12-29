@@ -2,12 +2,8 @@
 // outside any <form>: React submits bubble to the surrounding one.
 import {
   managerPicks,
-  MODEL_GUIDANCE_MAX,
-  MODEL_GUIDANCE_TEXT_MAX,
-  MODEL_ID_MAX,
   MODEL_PROFILE_NAME_MAX,
   MODEL_PURPOSES,
-  type ModelGuidanceEntry,
   type ModelPoolKey,
   type ModelProfileBody,
   type ModelProfileRow,
@@ -16,7 +12,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { api, errorMessage } from "../api";
 import {
-  guidanceHint,
   MANAGER_PICKS,
   namedModels,
   purposePoolHint,
@@ -54,7 +49,6 @@ export function ModelProfileEditor({
   const qc = useQueryClient();
   const toast = useToast();
   const formId = useId();
-  const guidanceListId = useId();
   const catalog = useQuery({ queryKey: ["catalog"], queryFn: api.catalog });
   const models = catalog.data?.models ?? [];
   const [draft, setDraft] = useState(initial);
@@ -62,11 +56,6 @@ export function ModelProfileEditor({
   const [typed, setTyped] = useState<TypedPools>({});
   const body = profileBody(draft, typed);
   const sharedHint = sharedPoolHint(draft, typed);
-  const guidanceRows = draft.modelGuidance ?? [];
-  const gHint = guidanceHint(draft);
-  const knownModels = [...new Set([...models.map((m) => m.id), ...namedModels({ model: draft.managerModel }, draft), ...guidanceRows.map((g) => g.model)])].filter(
-    (model) => model !== "",
-  );
   const setRolePool = (key: ModelPoolKey, value: string[] | null | undefined) =>
     setDraft((current) => {
       const next = { ...current };
@@ -91,19 +80,6 @@ export function ModelProfileEditor({
     else if (key === "review") setDraft({ ...draft, review: value });
     else setDraft({ ...draft, light: value });
   };
-  const setGuidance = (rows: ModelGuidanceEntry[]) => setDraft((current) => ({ ...current, modelGuidance: rows }));
-  const updateGuidance = (index: number, patch: Partial<ModelGuidanceEntry>) =>
-    setGuidance(
-      guidanceRows.map((row, i) => {
-        if (i !== index) return row;
-        const next = { ...row };
-        if (patch.model !== undefined) next.model = patch.model;
-        if (patch.speed !== undefined) next.speed = patch.speed;
-        if (patch.capability !== undefined) next.capability = patch.capability;
-        if (patch.bestUse !== undefined) next.bestUse = patch.bestUse;
-        return next;
-      }),
-    );
   const save = useMutation({
     mutationFn: (profile: ModelProfileBody) => (id === undefined ? api.createModelProfile(profile) : api.updateModelProfile(id, profile)),
     onSuccess: (saved) => {
@@ -233,82 +209,6 @@ export function ModelProfileEditor({
             {sharedHint && <p className="small model-hint">{sharedHint}</p>}
           </fieldset>
         )}
-        <h4>Model guidance (optional)</h4>
-        <p className="small muted">
-          Your own observations of speed, capability and best use, shown to the manager when it picks models. These are not live
-          benchmark measurements; leave a field blank if unknown.
-        </p>
-        {guidanceRows.length > 0 && (
-          <div className="model-guidance">
-            {guidanceRows.map((row, i) => (
-              <div key={i} className="model-guidance-row">
-                <label className="field">
-                  <span>Model</span>
-                  <input
-                    className="mono"
-                    maxLength={MODEL_ID_MAX}
-                    list={guidanceListId}
-                    placeholder="provider/model"
-                    value={row.model}
-                    onChange={(e) => updateGuidance(i, { model: e.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>Speed / latency</span>
-                  <input
-                    maxLength={MODEL_GUIDANCE_TEXT_MAX}
-                    placeholder="e.g. fast, a few seconds"
-                    value={row.speed ?? ""}
-                    onChange={(e) => updateGuidance(i, { speed: e.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>Capability / quality</span>
-                  <input
-                    maxLength={MODEL_GUIDANCE_TEXT_MAX}
-                    placeholder="e.g. strong on large refactors"
-                    value={row.capability ?? ""}
-                    onChange={(e) => updateGuidance(i, { capability: e.target.value })}
-                  />
-                </label>
-                <label className="field">
-                  <span>Best use / trade-off</span>
-                  <input
-                    maxLength={MODEL_GUIDANCE_TEXT_MAX}
-                    placeholder="e.g. light edits and tests"
-                    value={row.bestUse ?? ""}
-                    onChange={(e) => updateGuidance(i, { bestUse: e.target.value })}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="btn small"
-                  aria-label={`Remove guidance for ${row.model || "model"}`}
-                  onClick={() => setGuidance(guidanceRows.filter((_, j) => j !== i))}
-                >
-                  Remove
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        <datalist id={guidanceListId}>
-          {knownModels.map((model) => (
-            <option key={model} value={model} />
-          ))}
-        </datalist>
-        <button
-          type="button"
-          className="btn small"
-          disabled={guidanceRows.length >= MODEL_GUIDANCE_MAX}
-          onClick={() => setGuidance([...guidanceRows, { model: "" }])}
-        >
-          Add model guidance
-        </button>
-        {guidanceRows.length >= MODEL_GUIDANCE_MAX && (
-          <p className="small model-hint">At most {MODEL_GUIDANCE_MAX} guidance entries.</p>
-        )}
-        {gHint && <p className="small model-hint">{gHint}</p>}
         <UnavailableModels models={namedModels({ model: draft.managerModel }, draft)} />
         {save.error && (
           <p className="error" role="alert">

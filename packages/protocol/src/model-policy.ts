@@ -9,7 +9,7 @@ export const MODEL_PROFILE_NAME_MAX = 100;
 export const MODEL_ID_MAX = 200;
 /** Most models a pool may list. */
 export const MODEL_POOL_MAX = 200;
-/** Most guidance entries one profile may have. */
+/** Most model guidance entries a user may write; migration may temporarily preserve more from legacy profiles. */
 export const MODEL_GUIDANCE_MAX = 50;
 /** Longest speed, capability or best-use note of one guidance entry. */
 export const MODEL_GUIDANCE_TEXT_MAX = 120;
@@ -73,21 +73,30 @@ export const ModelGuidanceEntry = z
   });
 export type ModelGuidanceEntry = z.infer<typeof ModelGuidanceEntry>;
 
-export const ModelGuidance = z
-  .array(ModelGuidanceEntry)
-  .max(MODEL_GUIDANCE_MAX)
-  .superRefine((entries, ctx) => {
-    const seen = new Set<string>();
-    entries.forEach((entry, i) => {
-      if (seen.has(entry.model)) {
-        ctx.addIssue({ code: "custom", path: [i, "model"], message: `duplicate guidance for model "${entry.model}"` });
-      }
-      seen.add(entry.model);
-    });
+function rejectDuplicateGuidance(entries: readonly ModelGuidanceEntry[], ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  entries.forEach((entry, i) => {
+    if (seen.has(entry.model)) {
+      ctx.addIssue({ code: "custom", path: [i, "model"], message: `duplicate guidance for model "${entry.model}"` });
+    }
+    seen.add(entry.model);
   });
+}
+
+/** Global model guidance written and replaced by one user; bounded because it is the write path. */
+export const ModelGuidance = z.array(ModelGuidanceEntry).max(MODEL_GUIDANCE_MAX).superRefine(rejectDuplicateGuidance);
 export type ModelGuidance = z.infer<typeof ModelGuidance>;
 
-const RULES = {
+/**
+ * A validated guidance list with no schema-level count bound: stored/read global guidance (migration may consolidate
+ * more than `MODEL_GUIDANCE_MAX` distinct models from older profiles) and task policy snapshots. Server request
+ * boundaries enforce `MODEL_GUIDANCE_MAX` for arbitrary writes while allowing the owner's current global guidance and
+ * an existing task snapshot.
+ */
+export const ModelGuidanceList = z.array(ModelGuidanceEntry).superRefine(rejectDuplicateGuidance);
+export type ModelGuidanceList = z.infer<typeof ModelGuidanceList>;
+
+const POOL_RULES = {
   implementation: PurposeModel.describe("Model of the main agent of every run; null: the manager picks"),
   review: PurposeModel.describe("Model that reviews; null: the manager picks"),
   light: PurposeModel.describe("Model for light subtasks; null: the manager picks"),
@@ -99,12 +108,14 @@ const RULES = {
   implementationPool: Pool.optional().describe("Candidate models for the implementation purpose; null: any; unset: inherit the shared pool"),
   reviewPool: Pool.optional().describe("Candidate models for the review purpose; null: any; unset: inherit the shared pool"),
   lightPool: Pool.optional().describe("Candidate models for the light subtasks purpose; null: any; unset: inherit the shared pool"),
-  modelGuidance: ModelGuidance.optional().describe(
+};
+const Rules = z.object({
+  ...POOL_RULES,
+  modelGuidance: ModelGuidanceList.optional().describe(
     "User observations of model speed, capability and best use (not live benchmark data), shown to the manager when it picks models",
   ),
-};
-const Rules = z.object(RULES);
-/** The three purposes (null: the manager picks), their candidate groups, the shared pool and user guidance. */
+});
+/** The three purposes (null: the manager picks), their candidate groups, the shared pool and (on snapshots) user guidance. */
 export type ModelRules = z.infer<typeof Rules>;
 
 const POOL_ISSUE = "list at least one model the manager may pick, or null for any model";
@@ -171,18 +182,25 @@ export const ModelPolicy = z
       .object({ id: z.string().min(1), name: z.string().min(1).max(MODEL_PROFILE_NAME_MAX) })
       .optional()
       .describe("The profile these rules are a copy of, for display only; leave it out for rules of your own"),
-    ...RULES,
+    ...POOL_RULES,
+    modelGuidance: ModelGuidanceList.optional().describe(
+      "User observations of model speed, capability and best use (not live benchmark data), shown to the manager when it picks models",
+    ),
   })
   .superRefine(validatePools);
 export type ModelPolicy = z.infer<typeof ModelPolicy>;
 
-/** `POST /api/model-profiles` and `PUT /api/model-profiles/:id` (which replaces the whole profile). */
+/**
+ * `POST /api/model-profiles` and `PUT /api/model-profiles/:id` (which replaces the whole profile). Model guidance is
+ * global per user (`ModelGuidanceList`) and not accepted on a profile.
+ */
 export const ModelProfileBody = z
   .object({
     name: z.string().trim().min(1).max(MODEL_PROFILE_NAME_MAX).describe("Name shown when a task is created"),
     managerModel: ModelId.describe("Model of the manager agent itself; its runs may only use it when the other fields allow it"),
-    ...RULES,
+    ...POOL_RULES,
   })
+  .strict()
   .superRefine(validatePools);
 export type ModelProfileBody = z.infer<typeof ModelProfileBody>;
 
@@ -209,24 +227,16 @@ export function allowedModels(rules: ModelRules): string[] | null {
 }
 
 /**
- * The task settings a profile stands for. The manager agent does its own light work on the fixed light model; its
+ * The task settings a profile stands for. `guidance` is the user's global model guidance, copied into the task's
+ * policy snapshot (omitted when empty). The manager agent does its own light work on the fixed light model; its
  * `managerModels` are also the defaults of the built-in flows, which the policy checks like any other choice. New
  * fields are copied only when present, so legacy snapshots keep their shape.
  */
-export function taskModelsOf(profile: ModelProfileBody & { id: string }): { managerModels: HarnessModels; modelPolicy: ModelPolicy } {
-  const {
-    id,
-    name,
-    managerModel,
-    implementation,
-    review,
-    light,
-    pool,
-    implementationPool,
-    reviewPool,
-    lightPool,
-    modelGuidance,
-  } = profile;
+export function taskModelsOf(
+  profile: ModelProfileBody & { id: string },
+  guidance: ModelGuidanceList = [],
+): { managerModels: HarnessModels; modelPolicy: ModelPolicy } {
+  const { id, name, managerModel, implementation, review, light, pool, implementationPool, reviewPool, lightPool } = profile;
   return {
     managerModels: { model: managerModel, ...(light === null ? {} : { smolModel: light }) },
     modelPolicy: {
@@ -238,7 +248,7 @@ export function taskModelsOf(profile: ModelProfileBody & { id: string }): { mana
       ...(implementationPool !== undefined ? { implementationPool: implementationPool === null ? null : [...implementationPool] } : {}),
       ...(reviewPool !== undefined ? { reviewPool: reviewPool === null ? null : [...reviewPool] } : {}),
       ...(lightPool !== undefined ? { lightPool: lightPool === null ? null : [...lightPool] } : {}),
-      ...(modelGuidance !== undefined ? { modelGuidance: modelGuidance.map((g) => ({ ...g })) } : {}),
+      ...(guidance.length > 0 ? { modelGuidance: guidance.map((g) => ({ ...g })) } : {}),
     },
   };
 }

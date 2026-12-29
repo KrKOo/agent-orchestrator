@@ -341,3 +341,21 @@ export interface CreateRunnerTokenResponse {
   runnerId: string;
   token: string;
 }
+
+/** Raw legacy per-profile guidance preserved by the #163 migration; `guidance` is the original stored JSON value. */
+export interface LegacyModelGuidanceRow {
+  profileId: string;
+  guidance: unknown;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * `GET /api/model-guidance/legacy`: one bounded page of preserved legacy rows, oldest first. A `guidance` value cut for
+ * size carries a cut marker naming the `read_text` source/pointer for its exact value.
+ */
+export interface LegacyModelGuidancePage {
+  items: LegacyModelGuidanceRow[];
+  more: boolean;
+  next?: { after: string };
+}

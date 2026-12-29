@@ -65,6 +65,7 @@ import type { OpenRequest } from "./manager";
 import { type OpError, opErrorMessage } from "./ops";
 import { approveRun, cancelRun, respondIntervention, respondPermission, retryRun } from "./run-ops";
 import { isTerminal } from "./runs";
+import { prepareTaskGuidance } from "./task-guidance";
 import { openQuestion, TaskError } from "./tasks";
 
 const { matrixRooms, matrixState } = schema;
@@ -686,7 +687,14 @@ export class MatrixService {
     const draft = this.drafts.taskBody(roomId, arg, record);
     if ("error" in draft) return this.reply(roomId, draft.error);
     try {
-      this.storeTask(roomId, eventId, draft.body, createdWith(draft.body.settings, draft.model), (tx) => this.drafts.remove(tx, roomId));
+      this.storeTask(
+        roomId,
+        eventId,
+        draft.body,
+        createdWith(draft.body.settings, draft.model),
+        draft.profileUsed,
+        (tx) => this.drafts.remove(tx, roomId),
+      );
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       this.reply(roomId, this.drafts.refused(roomId, err.message, record));
@@ -704,13 +712,22 @@ export class MatrixService {
     const body = CreateTaskBody.safeParse({
       title: firstLine(text).slice(0, TASK_TITLE_MAX),
       message: text,
-      settings: profile ? { ...settings, ...taskModelsOf(profile) } : settings,
+      settings: profile ? { ...settings, ...taskModelsOf(profile, this.drafts.guidance()) } : settings,
     });
     if (!body.success) {
       return this.reply(roomId, `Task rejected: ${body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
     }
     try {
-      this.storeTask(roomId, eventId, body.data, [...createdWith(body.data.settings, profile && this.drafts.describeProfile(profile)), ["To choose these for a task first, send ", code("!new [title]"), "."]]);
+      this.storeTask(
+        roomId,
+        eventId,
+        body.data,
+        [
+          ...createdWith(body.data.settings, profile && this.drafts.describeProfile(profile)),
+          ["To choose these for a task first, send ", code("!new [title]"), "."],
+        ],
+        profile !== undefined,
+      );
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       this.reply(roomId, `Task rejected: ${err.message}`);
@@ -718,10 +735,24 @@ export class MatrixService {
   }
 
   /** Creates the task, binds the room to it and confirms with `details`; `inTx` commits with the task. */
-  private storeTask(roomId: string, eventId: string, body: CreateTaskBody, details: Block, inTx?: (tx: Tx) => void): void {
+  private storeTask(
+    roomId: string,
+    eventId: string,
+    body: CreateTaskBody,
+    details: Block,
+    profileUsed: boolean,
+    inTx?: (tx: Tx) => void,
+  ): void {
     let prev: string | undefined;
+    // Same guidance boundary as REST and user tools: policies from actual profiles take the owner's current global
+    // guidance; config policies without one keep their configured snapshot. Both stay within the normal write bound.
+    const prepared = prepareTaskGuidance(this.deps, matrixTaskOwner(this.deps.config), body, undefined, {
+      attachProfileGuidance: profileUsed,
+    });
+    if (prepared.error) throw new TaskError(prepared.error);
+    body = prepared.body;
     // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
-    // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
+    // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound room.
     const { id } = this.deps.tasks.create(body, matrixTaskOwner(this.deps.config), {
       inTx: (tx, taskId) => {
         this.markProcessed(tx, roomId, eventId);
