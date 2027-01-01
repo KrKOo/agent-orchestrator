@@ -3,14 +3,16 @@ import type { GiteaInfo, RepoHost, TaskRepo, TaskSettings } from "@orch/protocol
 import { TASK_MESSAGE_MAX, TASK_TITLE_MAX, taskModelsOf } from "@orch/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessagesSquare, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ApiRequestError, api, errorMessage } from "../api";
 import { PathPicker } from "../components/PathPicker";
 import { ModelProfileEditor, profilesQuery, UnavailableModels } from "../components/ModelProfileEditor";
+import { type AttachmentState, TaskAttachments } from "../components/TaskAttachments";
 import { useToast } from "../components/Toast";
 import { taskRepoLabel, withCopy, withRepoHost } from "../gitHost";
 import { EMPTY_PROFILE, namedModels, profileSummary, selectedProfile } from "../modelProfiles";
+import { accountOf, type Account, createDefinitelyRefused, createUploadQueue, type UploadQueue, xhrTransport } from "../taskAttachments";
 import { EmptyState, PageHeader, RelativeTime, Skeleton, StatusChip, usePageTitle } from "../ui";
 import { reduceGitHubUrl } from "../upstream";
 
@@ -127,6 +129,9 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const profiles = useQuery(profilesQuery);
   const gitea = useQuery({ queryKey: ["gitea"], queryFn: api.gitea });
+  /** The draft's account: the same `["me"]` query the sidebar uses, so a login elsewhere in the app is seen here. */
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me, staleTime: Infinity });
+  const account = accountOf(me.data);
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
   const [settings, setSettings] = useState<FormSettings>(defaultSettings);
@@ -135,10 +140,39 @@ function NewTask({ onClose }: { onClose: () => void }) {
   const [creatingProfile, setCreatingProfile] = useState(false);
   const profile = selectedProfile(profiles.data ?? [], profileId);
   const [errors, setErrors] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<AttachmentState>({ settled: true });
+  /**
+   * The draft's upload queue. The form creates and keeps it, so the create's outcome reaches it after the attachments
+   * component unmounted (a ref to that component is `null` then). StrictMode runs the cleanup and the render again
+   * while keeping refs: the queue the cleanup disposed is replaced, empty, on the next render.
+   */
+  const queueRef = useRef<UploadQueue | null>(null);
+  if (queueRef.current === null || queueRef.current.disposed) {
+    queueRef.current = createUploadQueue(xhrTransport, {
+      // Read by the attachments component through `subscribe`; nothing to do here.
+      changed() {},
+      discarded: (id, owner) => void xhrTransport.discard(id, owner),
+    });
+  }
+  const queue = queueRef.current;
+  /** The create failed without the server refusing it: the task may exist, so this draft is not submitted again. */
+  const [createUnknown, setCreateUnknown] = useState(false);
   const create = useMutation({
-    mutationFn: (models: ReturnType<typeof taskModelsOf>) =>
-      api.createTask({ title: title.trim(), message, settings: { ...settings, ...models } }),
+    // `attachmentIds` only when there are any: a task without files is created exactly as before. The ids go with
+    // the create; the server claims them there, so a failed create leaves them staged for the retry.
+    mutationFn: ({ models, account }: { models: ReturnType<typeof taskModelsOf>; account: Account }) => {
+      // The ids are on their way: from here the draft is frozen, and an unmount meanwhile discards nothing. The
+      // create sends exactly the ids the queue claims, in one step, so the queue knows which ones became the task's
+      // and the two can never disagree about a file that settled in between.
+      const attachmentIds = queue.claim();
+      return api.createTask(
+        { title: title.trim(), message, settings: { ...settings, ...models } },
+        { account, attachmentIds },
+      );
+    },
     onSuccess: (task) => {
+      // Before `onClose` unmounts the form: its cleanup would otherwise discard the ids the task was just created with.
+      queue.release();
       qc.invalidateQueries({ queryKey: ["tasks"] });
       toast("Task created", { kind: "success" });
       onClose();
@@ -146,6 +180,14 @@ function NewTask({ onClose }: { onClose: () => void }) {
       navigate(`/tasks/${task.id}`);
     },
     onError: (err) => {
+      // Only a refusal by the server proves the task was not created. On a network error or a 5xx the request may
+      // have landed and claimed the ids, so the draft stays claimed: nothing can be discarded or re-sent, and the
+      // user is told to check the task list before starting a new draft.
+      const refused = createDefinitelyRefused(err instanceof ApiRequestError ? err.status : null);
+      // Through the queue the form holds: it still exists after the attachments component unmounted, so a refusal
+      // that arrives then still discards the staged ids (a disposed, claimed queue keeps them until this moment).
+      if (refused) queue.unclaim();
+      else setCreateUnknown(true);
       // Validation failures carry `{errors}` (ApiRequestError); anything else is one message via toast.
       const list = err instanceof ApiRequestError && err.errors.length ? err.errors : [];
       setErrors(list);
@@ -153,14 +195,18 @@ function NewTask({ onClose }: { onClose: () => void }) {
     },
   });
   const noRepos = settings.repos.some((r) => r.github.trim() === "");
-  const canCreate = title.trim() !== "" && message.trim() !== "" && !noRepos;
+  // Attachments block submit while one is pending or failed; without the account the create could not be bound.
+  // After an unknown outcome this draft is not submitted again: that could create the task twice.
+  const canCreate =
+    title.trim() !== "" && message.trim() !== "" && !noRepos && attachments.settled && account !== null && !createUnknown;
 
   return (
     <div className="task-new">
+      {/* Cancel is disabled while creating: unmounting the form mid-create would abandon the draft under the request. */}
       <PageHeader
         title="New task"
         actions={
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={create.isPending} onClick={onClose}>
             Cancel
           </button>
         }
@@ -175,7 +221,10 @@ function NewTask({ onClose }: { onClose: () => void }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (canCreate && profile && !create.isPending) create.mutate(taskModelsOf(profile));
+          // One create at a time: a second submit must not claim the staged ids twice.
+          if (canCreate && profile && !create.isPending) {
+            create.mutate({ models: taskModelsOf(profile), account: account! });
+          }
         }}
       >
         <label className="field">
@@ -305,6 +354,19 @@ function NewTask({ onClose }: { onClose: () => void }) {
             onChange={(e) => setSettings({ ...settings, maxParallelRuns: Number(e.target.value) })}
           />
         </label>
+        {me.isPending ? (
+          <p className="small muted">Loading your account…</p>
+        ) : me.data === undefined ? (
+          <p className="error">{errorMessage(me.error)}</p>
+        ) : (
+          <TaskAttachments queue={queue} account={account} onChange={setAttachments} />
+        )}
+        {createUnknown && (
+          <p className="error" role="alert">
+            The server did not confirm the create, so the task may already exist. Check the task list before starting
+            a new draft; this one cannot be submitted again.
+          </p>
+        )}
         {create.error && (
           <p className="error" role="alert">
             {errorMessage(create.error)}
