@@ -55,6 +55,8 @@ export class ApiRequestError extends Error {
 interface RequestOptions {
   /** `false` keeps a 401 from leaving the page (the login form's own wrong-credentials answer). */
   authRedirect?: boolean;
+  /** Extra request headers, e.g. `X-Orch-Account` for the task draft endpoints. */
+  headers?: Record<string, string>;
 }
 
 /** The body as JSON; undefined when it is empty or something else. */
@@ -69,9 +71,10 @@ async function readJson(res: Response): Promise<unknown> {
 
 /** The 2xx response, its body unread; anything else throws an `ApiRequestError`. */
 async function send(method: string, path: string, body?: unknown, opts: RequestOptions = {}): Promise<Response> {
+  const headers = { ...(body === undefined ? {} : { "content-type": "application/json" }), ...opts.headers };
   const res = await fetch(path, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers: Object.keys(headers).length === 0 ? undefined : headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (res.ok) return res;
@@ -146,7 +149,19 @@ export const api = {
 
   listTasks: (archived = false) => request<TaskRow[]>("GET", `/api/tasks${archived ? "?archived=1" : ""}`),
   getTask: (id: string) => request<TaskDetail>("GET", `/api/tasks/${enc(id)}`),
-  createTask: (body: CreateTaskBody) => request<TaskRow>("POST", "/api/tasks", body),
+  /**
+   * `attachmentIds` are the staged uploads of `POST /api/task-attachments`, in selection order; left out when there are
+   * none, so a task without files is created exactly as before. `account` is the `X-Orch-Account` value of the draft
+   * (the id of `/api/me`'s user, or `none` with auth disabled), which the server compares with its session.
+   * `attachmentIds` is not on `CreateTaskBody` yet: the protocol type lands with #157's protocol slice.
+   */
+  createTask: (body: CreateTaskBody, opts: { account: string; attachmentIds?: string[] }) =>
+    request<TaskRow>(
+      "POST",
+      "/api/tasks",
+      opts.attachmentIds?.length ? { ...body, attachmentIds: opts.attachmentIds } : body,
+      { headers: { "X-Orch-Account": opts.account } },
+    ),
   updateTask: (id: string, body: UpdateTaskBody) => request<TaskRow>("PATCH", `/api/tasks/${enc(id)}`, body),
   postTaskMessage: (id: string, body: PostTaskMessageInput) =>
     request<TaskMessage>("POST", `/api/tasks/${enc(id)}/messages`, body),
