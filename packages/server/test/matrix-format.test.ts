@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CHUNK_MAX, CONTENT_MAX_BYTES, markdownHtml, sendChunks, splitMessage, toHtml } from "../src/matrix-format";
+import { absoluteLinks, CHUNK_MAX, CONTENT_MAX_BYTES, markdownHtml, sendChunks, splitMessage, toHtml } from "../src/matrix-format";
 
 /** The tags `markdownHtml` may emit, all in Matrix's allowed set; `<hr>`/`<br>` are void. */
 const ALLOWED_TAGS = new Set(["p", "br", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "ul", "ol", "li", "pre", "code", "hr", "table", "thead", "tbody", "tr", "th", "td", "strong", "em", "del", "a"]);
@@ -761,5 +761,64 @@ describe("sendChunks", () => {
     // Rendered as Markdown, this takes seconds.
     expect(performance.now() - started).toBeLessThan(1000);
     for (const { body, html } of out) expect(html).toBe(toHtml(body));
+  });
+});
+
+describe("absoluteLinks", () => {
+  const cases: [string, string, string][] = [
+    ["relative links and definitions", "[a](/runs/1) ![b]( </x y>)\n[c]\n\n[c]: /flows/2", "[a](https://o.test/runs/1) ![b]( <https://o.test/x y>)\n[c]\n\n[c]: https://o.test/flows/2"],
+    ["a label with code", "[`x`](/runs/1)", "[`x`](https://o.test/runs/1)"],
+    ["other targets", "[a](https://x.test/runs/1) [b](//x.test) [c](#d) /runs/1", "[a](https://x.test/runs/1) [b](//x.test) [c](#d) /runs/1"],
+    ["an escaped solidus after the first one, which reads as a protocol-relative address", "[a](/\\/x) [b](/a\\/b)\n\n[c]: /\\/y", "[a](/\\/x) [b](https://o.test/a\\/b)\n\n[c]: /\\/y"],
+    ["code, also in a fence left open", "`[a](/b)` [c](/d)\n```md\n[e](/f)\n\n[g](/h)\n```\n[i](/j)\n~~~\n[k](/l)", "`[a](/b)` [c](https://o.test/d)\n```md\n[e](/f)\n\n[g](/h)\n```\n[i](https://o.test/j)\n~~~\n[k](/l)"],
+    ["a lone backtick, and a code line that is no fence", "a ` b\n\n[c](/d) `\n```x``` [e](/f)", "a ` b\n\n[c](https://o.test/d) `\n```x``` [e](https://o.test/f)"],
+  ];
+  cases.push(
+    ["indented code, also in a list item", "a\n\n    [x](/y)\n\n- b\n\n      [x](/y)\n\n\t[z](/w)", "a\n\n    [x](/y)\n\n- b\n\n      [x](/y)\n\n\t[z](https://o.test/w)"],
+    ["indented text that is no code", "a\n    [x](/y)\n\n1. b\n\n   [x](/y)\n   - c\n\n     [x](/y)\n> [q]: /r", "a\n    [x](https://o.test/y)\n\n1. b\n\n   [x](https://o.test/y)\n   - c\n\n     [x](https://o.test/y)\n> [q]: https://o.test/r"],
+    ["a fence in a list item", "- a\n  ```\n  [x](/y)\n  ```\n  [x](/y)", "- a\n  ```\n  [x](/y)\n  ```\n  [x](https://o.test/y)"],
+    ["Windows line ends", "[a](/b)\r\n\r\n    [c](/d)\r\n", "[a](https://o.test/b)\r\n\r\n    [c](/d)\r\n"],
+  );
+  const long = `\`${"y".repeat(5_000)}[a](/b)\``;
+  cases.push(
+    ["a target on the next line", "[a](\n/b)\n\n> [c](\n> /d)\n\n[e]:\r\n/f", "[a](\nhttps://o.test/b)\n\n> [c](\n> https://o.test/d)\n\n[e]:\r\nhttps://o.test/f"],
+    ["a long code span", `${long} [c](/d)`, `${long} [c](https://o.test/d)`],
+    ["brackets that make no link", "[x\\](/b)\n\n\\[x](/b) x](/b)", "[x\\](/b)\n\n\\[x](/b) x](/b)"],
+    ["escapes", "[a\\]](/b) \\`[c](/d)`", "[a\\]](https://o.test/b) \\`[c](https://o.test/d)`"],
+    ["an image in a link", "[![a](/b)](/c)", "[![a](https://o.test/b)](https://o.test/c)"],
+    ["backticks in different blocks", "- a ` b\n- [x](/y) ` c\n\n# h `\n[x](/y) `", "- a ` b\n- [x](https://o.test/y) ` c\n\n# h `\n[x](https://o.test/y) `"],
+    ["a definition in a list item", "- [q]: /r", "- [q]: https://o.test/r"],
+  );
+  const O = "https://o.test";
+  const head = "| a | b |\n|---|---|\n";
+  cases.push(
+    ["backticks in different rows of a table", `${head}| \` | [x](/r/1) |\n| \` | [y](/r/2) |`, `${head}| \` | [x](${O}/r/1) |\n| \` | [y](${O}/r/2) |`],
+    ["backticks in different cells, in a list and without outer pipes", "- a ` | [b](/c) `\n  --|--\n  ` | [x](/y) `\n\n[z](/w)", `- a \` | [b](${O}/c) \`\n  --|--\n  \` | [x](${O}/y) \`\n\n[z](${O}/w)`],
+    ["code in a cell, also with the pipes of a row that is too long", `${head}| \`[x](/y)\` | c |\n| \`[x](/y) || d\` | [e](/f) |`, `${head}| \`[x](/y)\` | c |\n| \`[x](/y) || d\` | [e](${O}/f) |`],
+    ["a backtick in front of a table, and one behind it", `t \`\n${head}| [x](/y) \` | c |\n---\n\` [x](/y)`, `t \`\n${head}| [x](${O}/y) \` | c |\n---\n\` [x](${O}/y)`],
+    ["a definition in a cell is text", "[q]: /r | b\n--|--\n[q]: /r | [q]: /r", "[q]: /r | b\n--|--\n[q]: /r | [q]: /r"],
+    ["indented code right below a table", `${head}| c | d |\n    [x](/y)`, `${head}| c | d |\n    [x](/y)`],
+    ["a code span over lines that are no table", "a ` | b\n|---|---|---|\n[x](/y) ` [z](/w)", `a \` | b\n|---|---|---|\n[x](/y) \` [z](${O}/w)`],
+    ["a code span below a `>` that is text", "a\n    > | ` | b |\n--|--\n[x](/y) ` | c |", "a\n    > | ` | b |\n--|--\n[x](/y) ` | c |"],
+    ["code in a list item with an empty first line", "-\n      [x](/y)\n- a\n*\n      [x](/y)\n\n1.\n       [x](/y)\n> - b\n>   -\n>         [x](/y)", "-\n      [x](/y)\n- a\n*\n      [x](/y)\n\n1.\n       [x](/y)\n> - b\n>   -\n>         [x](/y)"],
+    ["a marker with a space that underlines a heading", "a\n- \n    - [x](/y)", "a\n- \n    - [x](/y)"],
+    ["text in such an item, and code behind one that stayed empty", "-\n     [x](/y)\n-\n\n    [x](/y)\n\na\n*\n      [x](/y)", `-\n     [x](${O}/y)\n-\n\n    [x](/y)\n\na\n*\n      [x](${O}/y)`],
+  );
+  for (const [what, text, expected] of cases) test(what, () => expect(absoluteLinks(text, "https://o.test")).toBe(expected));
+
+  test("a table's links work once rendered", () => {
+    const html = markdownHtml(absoluteLinks("| a | b |\n|---|---|\n| ` | [x](/r/1) |\n| ` | [y](/r/2) |", "https://o.test"));
+    expect(html).toContain('<td><a href="https://o.test/r/1">x</a></td>');
+    expect(html).toContain('<td><a href="https://o.test/r/2">y</a></td>');
+  });
+
+  test("many lone backticks stay fast", () => {
+    const started = performance.now();
+    absoluteLinks(Array.from({ length: 6_000 }, (_, i) => "`".repeat((i % 5) + 1)).join("a"), "https://o.test");
+    absoluteLinks("`a``".repeat(5_000), "https://o.test");
+    absoluteLinks("```\n".repeat(5_000), "https://o.test");
+    for (const part of ["[", "](", "- ", "> ", "[a](\n", "\\", "` `` ", "- [", "[a]:\n", "-\n", "|", "a|b\n-|-\n"]) absoluteLinks(part.repeat(10_000), "https://o.test");
+    absoluteLinks(`a|b\n-|-\n${"c|".repeat(20_000)}`, "https://o.test");
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });

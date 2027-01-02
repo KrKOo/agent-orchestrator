@@ -197,6 +197,46 @@ function repoName(repo: TaskRepo): Span {
   return code(`${repo.copy ? "copy:" : repo.host === "gitea" ? "gitea:" : ""}${clip(repo.github, NAME_SHOWN)}`);
 }
 
+/** Ids of the models online runners offer, sorted. */
+export function modelIds(deps: Pick<AppDeps, "db" | "scheduler">): string[] {
+  return currentCatalog(deps).models.map((m) => m.id);
+}
+
+/** The first of `ids`, numbered, and how many more there are. */
+export function modelLines(ids: readonly string[], current: string): Block {
+  const shown = ids.slice(0, DRAFT_LIST_MAX);
+  return [
+    ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), id === current ? " (current)" : ""]),
+    ...(ids.length > shown.length ? [[`… and ${ids.length - shown.length} more; a part of the id finds them.`]] : []),
+  ];
+}
+
+/**
+ * The model `value` names: a number of `list` (as last shown), an id of `ids` (what online runners offer) or a unique
+ * part of one; without any runner an exact id is taken unchecked. Else why not, with the `models` to show instead of all.
+ */
+export function pickModel(ids: string[], list: readonly string[] | undefined, value: string): { model: string } | { error: Line; models?: string[] } {
+  if (ids.includes(value)) return { model: value };
+  const noModels = "No online runner lists models right now";
+  if (/^\d+$/.test(value)) {
+    const id = list?.[Number(value) - 1];
+    if (id !== undefined && (ids.length === 0 || ids.includes(id))) return { model: id };
+    if (ids.length === 0) return { error: [`${noModels}, so there is no number ${safe(value, NAME_SHOWN)}. Send the exact id of a model.`] };
+    return { error: id === undefined ? [`The list has no number ${safe(value, NAME_SHOWN)}.`] : ["No online runner offers ", nameCode(id), " anymore."], models: ids };
+  }
+  if (ids.length === 0) {
+    if (/\s/.test(value) || value.length > NAME_SHOWN) return { error: [`${noModels}, and ${quoted(value)} is not a model id. Send the exact id.`] };
+    return { model: value };
+  }
+  const needle = value.toLowerCase();
+  const same = ids.filter((id) => id.toLowerCase() === needle);
+  const matches = same.length === 1 ? same : ids.filter((id) => id.toLowerCase().includes(needle));
+  if (matches.length === 1) return { model: matches[0]! };
+  return matches.length === 0
+    ? { error: [`No online runner offers a model like ${quoted(value)}.`], models: ids }
+    : { error: [`${quoted(value)} fits several models.`], models: matches };
+}
+
 /** What a task was created with, for its confirmation. */
 export function createdWith(settings: TaskSettings): Block {
   const label = settings.repos.length === 1 ? "Repository" : "Repositories";
@@ -268,8 +308,8 @@ export class MatrixDrafts {
 
   // ---- The session: each returns the reply ---------------------------------------------------------
 
-  /** `!new [text]`; `boundTitle`: the task the room follows now. */
-  open(roomId: string, text: string, boundTitle: string | undefined, record: (tx: Tx) => void): RichText {
+  /** `!new [text]`; `follows`: the task the room follows now, or the assistant. */
+  open(roomId: string, text: string, follows: { title: string } | "assistant" | undefined, record: (tx: Tx) => void): RichText {
     const defaults = this.defaults;
     if (!defaults) return line(NO_TASK_SETTINGS);
     const existing = this.get(roomId);
@@ -296,9 +336,10 @@ export class MatrixDrafts {
       updatedAt: Date.now(),
     };
     const head: Block = [["📝 New task. Nothing is created before ", code("!create"), "."]];
-    if (boundTitle !== undefined) {
+    if (follows !== undefined) {
+      const [what, who] = follows === "assistant" ? ["the assistant", "it"] : [quoted(follows.title), "its manager"];
       head.push(
-        [`This room follows ${quoted(boundTitle)}. Until the draft is created or dropped, what you write here does not reach its manager.`],
+        [`This room follows ${what}. Until the draft is created or dropped, what you write here does not reach ${who}.`],
         [code("!create"), " moves the room to the new task."],
       );
     }
@@ -533,27 +574,8 @@ export class MatrixDrafts {
   }
 
   private changeModel(draft: DraftState, value: string): Change {
-    const ids = this.modelIds();
-    if (ids.includes(value)) return { set: { model: value } };
-    const refuse = (why: Line, models: string[]): Change => ({ error: why, models });
-    const noModels = "No online runner lists models right now";
-    if (/^\d+$/.test(value)) {
-      const id = draft.modelList?.[Number(value) - 1];
-      if (id !== undefined && (ids.length === 0 || ids.includes(id))) return { set: { model: id } };
-      if (ids.length === 0) return { error: [`${noModels}, so there is no number ${safe(value, NAME_SHOWN)}. Send the exact id of a model.`] };
-      return refuse(id === undefined ? [`The list has no number ${safe(value, NAME_SHOWN)}.`] : ["No online runner offers ", nameCode(id), " anymore."], ids);
-    }
-    if (ids.length === 0) {
-      if (/\s/.test(value) || value.length > NAME_SHOWN) return { error: [`${noModels}, and ${quoted(value)} is not a model id. Send the exact id.`] };
-      return { set: { model: value } };
-    }
-    const needle = value.toLowerCase();
-    const same = ids.filter((id) => id.toLowerCase() === needle);
-    const matches = same.length === 1 ? same : ids.filter((id) => id.toLowerCase().includes(needle));
-    if (matches.length === 1) return { set: { model: matches[0]! } };
-    return matches.length === 0
-      ? refuse([`No online runner offers a model like ${quoted(value)}.`], ids)
-      : refuse([`${quoted(value)} fits several models.`], matches);
+    const picked = pickModel(this.modelIds(), draft.modelList, value);
+    return "error" in picked ? picked : { set: picked };
   }
 
   /**
@@ -595,7 +617,7 @@ export class MatrixDrafts {
 
   /** Ids of the models online runners offer, sorted. */
   private modelIds(): string[] {
-    return currentCatalog(this.deps).models.map((m) => m.id);
+    return modelIds(this.deps);
   }
 
   private problems(draft: DraftState): Problem[] {
@@ -736,12 +758,7 @@ export class MatrixDrafts {
 
   private modelOptions(draft: DraftState, ids: string[]): Block {
     if (ids.length === 0) return [["No online runner lists models right now. Reply with the exact id of a model; it is not checked."]];
-    const shown = ids.slice(0, DRAFT_LIST_MAX);
-    return [
-      ...shown.map((id, i): Line => [`${i + 1}. `, nameCode(id), id === draft.model ? " (current)" : ""]),
-      ...(ids.length > shown.length ? [[`… and ${ids.length - shown.length} more; a part of the id finds them.`]] : []),
-      ["Reply with a number, an id or a unique part of one."],
-    ];
+    return [...modelLines(ids, draft.model), ["Reply with a number, an id or a unique part of one."]];
   }
 }
 

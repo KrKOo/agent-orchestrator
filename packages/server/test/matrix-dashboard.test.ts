@@ -6,54 +6,17 @@ import { createApp } from "../src/app";
 import type { AppDeps } from "../src/deps";
 import { dispatchManagerTool } from "../src/manager-tools";
 import { MatrixService } from "../src/matrix";
-import { type Clock, COALESCE_MS, EDIT_INTERVAL_MS } from "../src/matrix-dashboard";
+import { COALESCE_MS, EDIT_INTERVAL_MS } from "../src/matrix-dashboard";
 import { CONTENT_MAX_BYTES } from "../src/matrix-format";
 import { DASHBOARD_MAX_BYTES, DASHBOARD_RUNS_MAX, DASHBOARD_TASKS_MAX, dashboardView, type RunOverview, type TaskOverview } from "../src/matrix-view";
 import { approveRun, retryRun } from "../src/run-ops";
 import { RunnerSession } from "../src/ws/runner";
 import { addRun, addTask, caps, connectRunner, flowDef, testDeps } from "./helpers";
-import { ALICE, BOT, MATRIX, ROOM } from "./matrix-helpers";
+import { ALICE, BOT, FakeClock, MATRIX, ROOM, settle } from "./matrix-helpers";
 
 const OTHER_ROOM = "!other:ex.org";
 const MIN = 60_000;
 const HOSTILE = "*x*\n2. <b>fake</b> [a](https://evil.test) `!deny` @bob:ex.org #room:ex.org localhost:3000/x \u202egnp";
-
-/** Lets everything that waits for no timer finish. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-class FakeClock implements Clock {
-  private t = 0;
-  private wall = Date.now();
-  private timers: { at: number; fn: () => void }[] = [];
-  now = (): number => this.wall + this.t;
-  monotonic = (): number => this.t;
-  /** Sets the host's clock, as a time correction does; timers go on. */
-  shift(ms: number): void {
-    this.wall += ms;
-  }
-  after(ms: number, fn: () => void): () => void {
-    const timer = { at: this.t + ms, fn };
-    this.timers.push(timer);
-    return () => void (this.timers = this.timers.filter((x) => x !== timer));
-  }
-  get pending(): number {
-    return this.timers.length;
-  }
-  async advance(ms: number): Promise<void> {
-    const end = this.t + ms;
-    for (;;) {
-      await settle();
-      const next = this.timers.filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0];
-      if (!next) break;
-      this.timers = this.timers.filter((x) => x !== next);
-      this.t = Math.max(this.t, next.at);
-      next.fn();
-    }
-    this.t = end;
-  }
-}
 
 interface Content {
   msgtype: string;

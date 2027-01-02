@@ -74,7 +74,7 @@ describe("MatrixClient", () => {
     expect(calls[0]!.url.search).not.toContain(TOKEN);
   });
 
-  test("sync keeps only plain text messages and reports invites", async () => {
+  test("sync keeps only plain text messages and the bot's own notices, and reports invites", async () => {
     const text = { type: "m.room.message", event_id: "$1", sender: "@me:ex.org", content: { msgtype: "m.text", body: "hello" } };
     const sync = {
       next_batch: "s2",
@@ -85,6 +85,7 @@ describe("MatrixClient", () => {
               events: [
                 text,
                 { type: "m.room.message", event_id: "$2", sender: "@me:ex.org", content: { msgtype: "m.notice", body: "fyi" } },
+                { type: "m.room.message", event_id: "$own", sender: "@bot:ex.org", content: { msgtype: "m.notice", body: "done" } },
                 {
                   type: "m.reaction",
                   event_id: "$3",
@@ -127,7 +128,10 @@ describe("MatrixClient", () => {
 
     expect(res).toEqual({
       nextBatch: "s2",
-      messages: [{ roomId: "!a:ex.org", eventId: "$1", sender: "@me:ex.org", body: "hello", msgtype: "m.text" }],
+      messages: [
+        { roomId: "!a:ex.org", eventId: "$1", sender: "@me:ex.org", body: "hello", msgtype: "m.text" },
+        { roomId: "!a:ex.org", eventId: "$own", sender: "@bot:ex.org", body: "done", msgtype: "m.notice" },
+      ],
       invites: [{ roomId: "!b:ex.org", inviter: "@me:ex.org" }],
       redacted: [],
       truncated: [],
@@ -201,6 +205,15 @@ describe("MatrixClient", () => {
     expect(sent.body).toBe(text);
     expect(sent.formatted_body).toBe(text);
     expect(sent["m.mentions"]).toEqual({ user_ids: [], room: false });
+  });
+
+  test("typing names the bot, and only a shown notice has a timeout", async () => {
+    const { c, calls } = client([json({}), json({})]);
+    await c.typing("!a:ex.org", "@bot:ex.org", true, 30_000);
+    await c.typing("!a:ex.org", "@bot:ex.org", false, 30_000);
+    expect(calls[0]!.init.method).toBe("PUT");
+    expect(calls[0]!.url.pathname).toBe("/_matrix/client/v3/rooms/!a%3Aex.org/typing/%40bot%3Aex.org");
+    expect(calls.map(body)).toEqual([{ typing: true, timeout: 30_000 }, { typing: false }]);
   });
 
   test("join posts to the encoded room", async () => {
@@ -355,6 +368,17 @@ describe("MatrixClient", () => {
     ];
     const { c } = client([json({ next_batch: "s2", rooms: { join: { "!a:ex.org": { timeline: { events } } } } })], "@bot:ex.org");
     expect((await c.sync({ since: "s1", timeoutMs: 0 }))!.redacted.map((r) => r.eventId)).toEqual(["$own", "$top", "$content"]);
+  });
+
+  test("a limited timeline without a backfill token is still reported as truncated", async () => {
+    const { c, calls } = client([json({
+      next_batch: "s2",
+      rooms: { join: { "!a:ex.org": { timeline: { limited: true, events: [msg("$2", "retained")] } } } },
+    })], "@bot:ex.org");
+    const result = await c.sync({ since: "s1", timeoutMs: 0 });
+    expect(result?.truncated).toEqual(["!a:ex.org"]);
+    expect(result?.messages.map((m) => m.body)).toEqual(["retained"]);
+    expect(calls).toHaveLength(1);
   });
 
   test("a gap longer than the backfill cap is reported as truncated", async () => {

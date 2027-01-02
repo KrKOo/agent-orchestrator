@@ -6,6 +6,7 @@ import {
   defaultAllow,
   duration,
   HELP_VIEW,
+  isShownLabel,
   orderRuns,
   orderTasks,
   requestBlock,
@@ -365,6 +366,14 @@ describe("arbitrary text", () => {
     expect(safe("😀😀😀", 4)).toBe("😀…");
   });
 
+  test("the sign of action cards is quoted as it is, and a choice is found by its label with or without it", () => {
+    expect(safe("✋ Go 🤚🖐️")).toBe("✋ Go 🤚🖐️");
+    expect(isShownLabel("✋ Go", "✋ Go")).toBe(true);
+    expect(isShownLabel("✋ Go", "□ Go")).toBe(false);
+    expect(isShownLabel("✋ Go", "□ go", true)).toBe(true);
+    expect(isShownLabel("✋ Go", "Go", true)).toBe(false);
+  });
+
   test("safe breaks up host names, whatever they start with, but no plain sentences or numbers", () => {
     expect(safe("evil.test 💩.la")).toBe("evil.\u200btest 💩.\u200bla");
     expect(safe("http://localhost:3000/x LocalHost")).toBe("http:\u200b//local\u200bhost:\u200b3000/x Local\u200bHost");
@@ -376,7 +385,8 @@ describe("arbitrary text", () => {
   test("help shows placeholders literally", () => {
     expect(body(HELP_VIEW)).toContain("!allow <run>[#request] [option] — allow a tool call");
     expect(html(HELP_VIEW)).toContain("<code>!allow &lt;run&gt;[#request] [option]</code>");
-    for (const name of "tasks dashboard managers use leave new skip back create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve help".split(" ")) {
+    expect(body(HELP_VIEW)).toContain("!newchat [now] — ");
+    for (const name of "tasks dashboard managers use leave new skip back create discard status runs pick history done archive reopen stop requests allow deny answer continue repeat retry cancel approve assistant confirm reject stopreply newchat model help".split(" ")) {
       expect(body(HELP_VIEW)).toMatch(new RegExp(`!${name}\\b`));
     }
   });

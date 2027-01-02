@@ -369,6 +369,8 @@ const URL_MARKS: Record<string, string> = { _: "\uE003", "*": "\uE004", "~": "\u
 const URL_MARKS_RE = /[\uE003-\uE005]/g;
 /** A table's delimiter row, without container prefix and trailing spaces; its cells need a `|` somewhere. */
 const TABLE_DELIMITER_RE = /^(?=.*\|)\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*[ \t]*\|?$/;
+/** What is left of a line that opens a list item without content. */
+const EMPTY_ITEM_RE = /^( {0,3})([-+*]|\d{1,9}[.)])[ \t]*$/;
 /** What may be an autolink. */
 const AUTOLINK_RE = /<([^ \t\r\n<>]+)>/g;
 /**
@@ -624,7 +626,9 @@ function keepCells(src: string): string {
     let row = line.replace(/(?<!`)(`+)[^`]+\1(?!`)/g, (code) => code.replace(/(?<!\\)\|/g, PIPE));
     const extra = cellPipes(row).slice(columns - 1);
     if (extra.length > 0 && /[^ \t|]/.test(row.slice(extra[0]))) {
-      for (const at of extra) row = row.slice(0, at) + PIPE + row.slice(at + 1);
+      let joined = row.slice(0, extra[0]);
+      for (const [i, at] of extra.entries()) joined += PIPE + row.slice(at + 1, extra[i + 1]);
+      row = joined;
     }
     parts[k] = row;
   }
@@ -667,6 +671,136 @@ function showDefinitions(src: string, safe: (href: string) => boolean): string {
   // A guarded line starts a paragraph, which a used definition right below cannot interrupt: repeated on top, it still
   // defines its links.
   return kept !== "" && used.size < definitions.length ? `${kept}\n${guarded}` : guarded;
+}
+
+/**
+ * What matters for links in the text of one block: an escape, a run of backticks, what stands in front of the relative
+ * target of a link definition or a link (the target may be on the next line, behind the block's quote markers), brackets.
+ * A target is relative from one `/` that is followed neither by a `/` nor by an escaped one (`\/`): those read as `//`,
+ * a protocol-relative address, which is left as it is.
+ */
+const LINK_TOKEN_RE =
+  /\\[!-/:-@[-`{-~]|(`+)|(^[ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t][ \t>]*)*\[(?:\\.|[^\]\\\r\n])+\]:[ \t]*(?:(?:\r\n?|\n)[ \t>]*)?<?(?=\/(?!(?:\/|\\\/))))|(\]\([ \t]*(?:(?:\r\n?|\n)[ \t>]*)?<?(?=\/(?!(?:\/|\\\/))))|([[\]])/gm;
+
+/** `absoluteLinks` for the text of one block, which no code span and no link leaves. Code spans keep their text. */
+function absoluteTargets(text: string, base: string): string {
+  /** Starts of the backtick runs by their length; a span ends at the next run as long as its first one. */
+  const runs = new Map<number, number[]>();
+  for (const { 0: run, index } of text.matchAll(/`+/g)) {
+    const starts = runs.get(run.length);
+    if (starts) starts.push(index);
+    else runs.set(run.length, [index]);
+  }
+  /** Per length, the runs already passed: each is looked at once, however many are unpaired. */
+  const passed = new Map<number, number>();
+  let out = "";
+  let copied = 0;
+  /** Open brackets: `](` without one ends no link. */
+  let depth = 0;
+  LINK_TOKEN_RE.lastIndex = 0;
+  for (let m = LINK_TOKEN_RE.exec(text); m !== null; m = LINK_TOKEN_RE.exec(text)) {
+    const [, ticks, definition, link, bracket] = m;
+    const end = LINK_TOKEN_RE.lastIndex;
+    if (ticks !== undefined) {
+      const starts = runs.get(ticks.length) ?? [];
+      let i = passed.get(ticks.length) ?? 0;
+      while (i < starts.length && starts[i]! < end) i++;
+      passed.set(ticks.length, i);
+      if (i < starts.length) LINK_TOKEN_RE.lastIndex = starts[i]! + ticks.length;
+    } else if (definition !== undefined || (link !== undefined && depth > 0)) {
+      out += text.slice(copied, end) + base;
+      copied = end;
+    }
+    if (bracket === "[") depth++;
+    else if ((bracket === "]" || link !== undefined) && depth > 0) depth--;
+  }
+  return out + text.slice(copied);
+}
+
+/** `absoluteLinks` for a table row: a code span or link does not leave its cell, and a cell holds no link definition. */
+function absoluteCells(row: string, base: string): string {
+  let out = "";
+  let start = 0;
+  for (const at of [...cellPipes(row), row.length]) {
+    // Behind the `|`, nothing is at the start of a line, where a definition would be.
+    out += absoluteTargets(`|${row.slice(start, at)}`, base).slice(start === 0 ? 1 : 0);
+    start = at + 1;
+  }
+  return out;
+}
+
+/**
+ * Markdown with the targets of its relative links (`/runs/…`) on `base`, an origin: a chat client has no page they could
+ * be relative to. Code blocks, fenced or indented, stay as they are.
+ */
+export function absoluteLinks(text: string, base: string): string {
+  const pipes = !text.includes(PIPE);
+  // Lines at even indexes, each followed by its ending. Rows get the cells they are rendered with.
+  const parts = (pipes ? keepCells(text) : text).split(/(\r\n?|\n)/);
+  let out = "";
+  /** The lines of the current paragraph, or a single other line. */
+  let prose = "";
+  let open: Container[] = [];
+  let paragraph = false;
+  /** Whether the line before belongs to a table, which is no paragraph: nothing continues it lazily or indented. */
+  let table = false;
+  /** Whether the line before opened a list item and left it empty: a blank line ends that one. */
+  let empty = false;
+  /** The line before past its containers, and with its ending: a table's header, when a delimiter row follows. */
+  let above = { rest: "", line: "" };
+  let fence: Fence | null = null;
+  const flush = (): void => {
+    out += absoluteTargets(prose, base);
+    prose = "";
+  };
+  for (let k = 0; k < parts.length; k += 2) {
+    const line = parts[k]! + (parts[k + 1] ?? "");
+    // Without the spaces at its end, which would make a lone marker look like one with content.
+    const shape = expandIndent(parts[k]!).trimEnd();
+    const rest: string | null = fence === null ? null : containerRest(shape, fence.containers);
+    let code: boolean;
+    let continued = false;
+    if (fence !== null && rest !== null) {
+      code = true;
+      if (closes(rest, fence)) fence = null;
+      paragraph = false;
+    } else {
+      if (empty && shape.trim() === "") open = open.slice(0, -1);
+      const { kept } = continues(shape, open);
+      const inside = kept === open.length;
+      const next = openContainers(shape, open, paragraph);
+      const own = shape.slice(next.pos);
+      // In a paragraph, a lone marker is text or underlines a heading.
+      const item: RegExpExecArray | null = paragraph && inside && !next.opened ? null : EMPTY_ITEM_RE.exec(own);
+      empty = item !== null;
+      // `next` may take the marker for text that lazily continues a paragraph further in.
+      const parents = next.opened ? next.open : open.slice(0, kept);
+      open = item ? [...parents, { marker: item[2]!, indent: item[1]!.length, width: item[1]!.length + item[2]!.length + 1 }] : next.open;
+      fence = fenceAt(shape, next.pos, open);
+      code = fence !== null || isIndentedCode(shape, next, paragraph);
+      const row = own.trimEnd();
+      const delimiter =
+        paragraph && inside && !next.opened && /^ {0,3}\S/.test(row) && TABLE_DELIMITER_RE.test(row.trimStart()) && cellPipes(row).length === cellPipes(above.rest).length;
+      const header = delimiter ? above.line : "";
+      // A `>` left here is text, and no quote marker in front of the row.
+      above = { rest: own.replace(/^ *>/, "-"), line };
+      table = delimiter || (table && inside && !next.opened && !empty && fence === null && paragraphAfter(shape, next.pos, false));
+      if (table) {
+        prose = prose.slice(0, prose.length - header.length);
+        flush();
+        out += absoluteCells(header, base) + absoluteCells(line, base);
+        paragraph = false;
+        continue;
+      }
+      continued = paragraph && !next.opened && !empty;
+      paragraph = fence === null && !empty && paragraphAfter(shape, next.pos, continued);
+    }
+    if (code || !continued || !paragraph) flush();
+    if (code) out += line;
+    else prose += line;
+  }
+  flush();
+  return pipes ? out.replaceAll(PIPE, "|") : out;
 }
 
 // ---- Chunking ------------------------------------------------------------------------------------

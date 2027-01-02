@@ -18,13 +18,13 @@ export class MatrixError extends Error {
   }
 }
 
-/** Plain-text room message (`m.text`); edits, notices and other msgtypes are not reported. */
+/** Plain-text room message (`m.text`), or a notice of the bot itself; edits, others' notices and other msgtypes are not reported. */
 export interface MatrixMessage {
   roomId: string;
   eventId: string;
   sender: string;
   body: string;
-  msgtype: "m.text";
+  msgtype: "m.text" | "m.notice";
 }
 
 export function errorText(err: unknown): string {
@@ -158,11 +158,12 @@ function isEdit(content: Record<string, unknown>): boolean {
   return typeof rel === "object" && rel !== null && "rel_type" in rel && rel.rel_type === "m.replace";
 }
 
-function textMessage(roomId: string, e: RoomEvent): MatrixMessage | null {
+function textMessage(roomId: string, e: RoomEvent, botUserId: string | undefined): MatrixMessage | null {
   const { body, msgtype } = e.content;
-  if (e.type !== "m.room.message" || msgtype !== "m.text" || typeof body !== "string" || !e.event_id) return null;
+  if (e.type !== "m.room.message" || typeof body !== "string" || !e.event_id) return null;
+  if (msgtype !== "m.text" && !(msgtype === "m.notice" && e.sender === botUserId)) return null;
   if (isEdit(e.content)) return null;
-  return { roomId, eventId: e.event_id, sender: e.sender, body, msgtype: "m.text" };
+  return { roomId, eventId: e.event_id, sender: e.sender, body, msgtype };
 }
 
 function redactedEvent(e: RoomEvent): string | null {
@@ -281,13 +282,16 @@ export class MatrixClient {
       for (const [roomId, room] of Object.entries(res.rooms?.join ?? {})) {
         const timeline = room.timeline;
         let events = roomEvents(timeline?.events);
-        if (opts.since !== undefined && timeline?.limited && timeline.prev_batch !== undefined) {
-          const gap = await this.backfill(roomId, timeline.prev_batch, opts.since, opts.signal);
-          if (gap.truncated) truncated.push(roomId);
-          events = [...gap.events, ...events];
+        if (opts.since !== undefined && timeline?.limited) {
+          if (timeline.prev_batch === undefined) truncated.push(roomId);
+          else {
+            const gap = await this.backfill(roomId, timeline.prev_batch, opts.since, opts.signal);
+            if (gap.truncated) truncated.push(roomId);
+            events = [...gap.events, ...events];
+          }
         }
         for (const e of events) {
-          const m = textMessage(roomId, e);
+          const m = textMessage(roomId, e, this.userId);
           if (m) messages.push(m);
           const eventId = redactedEvent(e);
           if (eventId !== null) redacted.push({ roomId, eventId });
@@ -363,6 +367,15 @@ export class MatrixClient {
       schema: z.object({ event_id: z.string() }),
     });
     return res.event_id;
+  }
+
+  /** Shows or clears "is typing" of the bot, `userId`; a shown one goes away by itself after `timeoutMs`. */
+  async typing(roomId: string, userId: string, typing: boolean, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    await this.request("PUT", `/rooms/${encodeURIComponent(roomId)}/typing/${encodeURIComponent(userId)}`, {
+      body: typing ? { typing, timeout: timeoutMs } : { typing },
+      signal,
+      schema: z.unknown(),
+    });
   }
 
   async join(roomId: string, signal?: AbortSignal): Promise<void> {

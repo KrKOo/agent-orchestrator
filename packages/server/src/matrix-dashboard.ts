@@ -93,9 +93,17 @@ export interface Messenger {
  * homeserver: an admin can fix both, and neither is about the message. An answer without a Matrix error code comes from
  * a proxy, for example while the homeserver restarts.
  */
-function isRefused(err: unknown): boolean {
-  if (!(err instanceof MatrixError) || err.errcode === undefined || err.errcode === "M_RESOURCE_LIMIT_EXCEEDED") return false;
-  return err.status >= 400 && err.status < 500 && ![401, 408, 429].includes(err.status);
+export function isRefused(err: unknown): boolean {
+  return refusal(err) && err.errcode !== undefined && err.errcode !== "M_RESOURCE_LIMIT_EXCEEDED";
+}
+
+/** Whether a proxy refuses the message: it may only be busy, or reject this content every time. */
+export function isBlocked(err: unknown): boolean {
+  return refusal(err) && err.errcode === undefined;
+}
+
+function refusal(err: unknown): err is MatrixError {
+  return err instanceof MatrixError && err.status >= 400 && err.status < 500 && ![401, 408, 429].includes(err.status);
 }
 
 /** The wait after `failures` earlier failures in a row and `err`. */

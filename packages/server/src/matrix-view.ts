@@ -1,10 +1,10 @@
 // What the Matrix bot's listings and notices say: pure functions from plain data (loaded by `matrix-data.ts`) to
 // `RichText`, separate from command handling and sending (`matrix.ts`). Titles, names, errors, tool calls and labels are
 // untrusted or arbitrary: each of them goes through `safe` before it is put into a line.
-import { type InterventionChoice, RETRYABLE_STATUSES, type RunStatus, type TaskIntegration, type TaskStatus } from "@orch/protocol";
+import { type AssistantAction, type AssistantActionStatus, type AssistantState, type InterventionChoice, RETRYABLE_STATUSES, type RunStatus, type TaskIntegration, type TaskStatus } from "@orch/protocol";
 import { safeSlice } from "./github/sanitize";
 import { type OpenRequest, summarizeToolCall, type UnansweredRequest } from "./manager";
-import { type Block, CONTENT_MAX_BYTES, type Line, type MessageChunk, type RichText, richChunks, type Span } from "./matrix-format";
+import { type Block, CONTENT_MAX_BYTES, joinChunks, type Line, type MessageChunk, type RichText, richChunks, sendChunks, type Span } from "./matrix-format";
 import { isTerminal } from "./runs";
 import { OPEN_TASK_STATUSES } from "./tasks";
 
@@ -88,6 +88,17 @@ const CONTROL_RE = /[\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2
 /** Invisible; clients turn plain URLs, addresses and Matrix ids into links and pills, which it breaks up. */
 const BREAK = "\u200b";
 
+/**
+ * Starts every action card of the assistant, and is in nothing else the bot sends while the room shows the assistant's chat:
+ * users tell a card from an imitation in the bot's messages by it. Everything else sent there goes through
+ * `withoutCardMark`, also the bot's own words. Messages from before the binding and those of other senders can contain it,
+ * and other rooms show it as it is.
+ */
+const CARD_MARK = "✋";
+/** The mark and the hands that look like it. */
+const CARD_MARKS_RE = /[✋🤚🖐]/gu;
+const withoutMarks = (text: string): string => text.replace(CARD_MARKS_RE, "□");
+
 /** `text` on one line (whitespace runs collapsed), cut to `max` characters with an ellipsis. */
 export function clip(text: string, max: number): string {
   const line = text.replace(CONTROL_RE, " ").replace(/\s+/g, " ").trim();
@@ -107,6 +118,7 @@ export function safe(text: string, max = LABEL_MAX): string {
 
 const bold = (text: string, max = TITLE_MAX): Span => ({ bold: safe(text, max) });
 export const code = (text: string): Span => ({ code: text });
+export const usage = (command: string): RichText => line("Usage: ", code(command));
 /** One block of one line. */
 export const line = (...spans: Span[]): RichText => [[spans]];
 
@@ -496,10 +508,13 @@ export function choiceLines(choices: readonly InterventionChoice[]): Line[] {
   });
 }
 
-/** Whether `text` is `label` as `choiceLines` shows it, also when copied from there with the characters `safe` adds. */
-export function isShownLabel(label: string, text: string): boolean {
-  const plain = (s: string, max: number) => clip(s, max).replaceAll(BREAK, "").toLowerCase();
-  return plain(label, LABEL_MAX) === plain(text, Infinity);
+/**
+ * Whether `text` is `label` as `choiceLines` shows it, also when copied from there with the characters `safe` adds, or
+ * from the assistant's room, which shows no `CARD_MARK`.
+ */
+export function isShownLabel(label: string, text: string, assistantRoom = false): boolean {
+  const shown = safe(label);
+  return (assistantRoom ? withoutMarks(shown) : shown).replaceAll(BREAK, "").toLowerCase() === clip(text, Infinity).replaceAll(BREAK, "").toLowerCase();
 }
 
 /** The choices of a manager question, with the command that answers it. */
@@ -575,6 +590,97 @@ export function requestBlock(ref: string, ev: UnansweredRequest, run: RunOvervie
   return block;
 }
 
+// ---- Assistant -----------------------------------------------------------------------------------
+
+/** How commands name an action: the random tail of its id. */
+export const actionRef = (action: Pick<AssistantAction, "id">): string => action.id.slice(-8);
+/** Characters of a summary on one line of a card. */
+const CARD_LINE_MAX = 1_000;
+
+const actionTitle = (action: AssistantAction): string => safe(action.summary.split("\n")[0]!, TITLE_MAX);
+
+/** A message for the assistant's room that is no card. Applied to the finished HTML, since Markdown can write the mark as an entity too. */
+export function withoutCardMark(chunks: readonly MessageChunk[]): MessageChunk[] {
+  return chunks.map(({ body, html }) => ({ body: withoutMarks(body), html: withoutMarks(html) }));
+}
+
+/**
+ * An action to decide on, with the server's whole summary: the user confirms what it says, so nothing is cut. A part of
+ * a line that is too long for one is marked, so that no quoted text can pass for a line of its own.
+ */
+export function actionCard(action: AssistantAction): RichText {
+  const ref = actionRef(action);
+  const summary = action.summary.split("\n").flatMap((text): Line[] => {
+    const chars = [...text];
+    const lines: Line[] = [[code(chars.slice(0, CARD_LINE_MAX).join(""))]];
+    for (let i = CARD_LINE_MAX; i < chars.length; i += CARD_LINE_MAX) lines.push(["↪ ", code(chars.slice(i, i + CARD_LINE_MAX).join(""))]);
+    return lines;
+  });
+  return [
+    [[{ bold: `${CARD_MARK} The assistant asks for your confirmation` }, " · ", code(ref)], ...summary],
+    [["Run it: ", code(`!confirm ${ref}`)], ["Decline it: ", code(`!reject ${ref}`)], [`Until ${utcTime(action.expiresAt)} (UTC).`]],
+  ];
+}
+
+/** One line per open action, when a command has to say which one it means. */
+export function actionLines(actions: readonly AssistantAction[]): Block {
+  return actions.map((a): Line => ["• ", code(actionRef(a)), ` ${actionTitle(a)}`]);
+}
+
+const ACTION_WORDS: Record<Exclude<AssistantActionStatus, "pending">, Label> = {
+  running: { icon: "▶️", word: "was confirmed and runs now" },
+  succeeded: { icon: "✅", word: "is done" },
+  failed: { icon: "❌", word: "was run and failed" },
+  rejected: { icon: "🚫", word: "was rejected, so it was not run" },
+  expired: { icon: "⌛", word: "was not confirmed in time, so it was not run" },
+  outdated: { icon: "⚠️", word: "was not run: what it would change has changed since it was proposed" },
+  interrupted: { icon: "❔", word: "has an unknown outcome: the server stopped while it ran" },
+};
+
+function actionLabel(action: AssistantAction): Label {
+  if (action.status === "pending") return { icon: CARD_MARK, word: "waits for your confirmation" };
+  // "New chat" expires what still waits, before its time.
+  if (action.status === "expired" && action.decidedAt !== null && action.decidedAt < action.expiresAt) {
+    return { icon: "⌛", word: "was not run, because a new chat was started" };
+  }
+  return ACTION_WORDS[action.status];
+}
+
+/** What became of an action; `where`: ` in the web UI` when it was decided there; `replaced`: a newer proposal of the same call made it outdated. */
+export function actionOutcome(action: AssistantAction, { where, replaced }: { where: string; replaced: boolean }): MessageChunk[] {
+  const { icon, word } = actionLabel(action);
+  const decided = action.status === "running" || action.status === "rejected";
+  const block: Block = [[`${icon} Action `, code(actionRef(action)), ` ${word}${decided && where !== "" ? ` (decided${where})` : ""}.`], [actionTitle(action)]];
+  if (action.status === "interrupted") block.push(["It may or may not have taken effect. It will not be run again."]);
+  else if (action.status === "outdated") block.push([replaced ? "The assistant has proposed it again; the new proposal takes its place." : "Ask the assistant to propose it again if you still want it."]);
+  const head = richChunks([block]);
+  if (action.result === null) return head;
+  const result = sendChunks((action.status === "failed" ? "Error: " : "Result: ") + action.result);
+  const joined = joinChunks(head.at(-1)!, result[0]!);
+  if (joined === null) return [...head, ...result];
+  head[head.length - 1] = joined;
+  return head.concat(result.slice(1));
+}
+
+/** The answer to a command for an action that was decided before. */
+export function actionLate(action: AssistantAction): RichText {
+  return line("Nothing was done. Action ", code(actionRef(action)), ` was decided before: it ${actionLabel(action).word}.`);
+}
+
+/** What the assistant is doing, in words. */
+export function assistantWords(state: AssistantState): string {
+  switch (state.state) {
+    case "starting":
+      return "⏳ starting";
+    case "working":
+      return `▶️ working${state.tool === undefined ? "" : ` (${safe(state.tool)})`}`;
+    case "idle":
+      return "🟢 ready for messages";
+    case "unavailable":
+      return `⚠️ not available. ${state.reason ?? ""}`.trimEnd();
+  }
+}
+
 // ---- Help ----------------------------------------------------------------------------------------
 
 const HELP: readonly { title: string; commands: readonly [string, string][] }[] = [
@@ -601,7 +707,18 @@ const HELP: readonly { title: string; commands: readonly [string, string][] }[] 
       ["!use <n|id>", "follow a task here and show its latest messages; what you write then goes to its manager"],
       ["!pick [n|choice]", "answer the manager's question; without a choice, show the choices"],
       ["!history [seq]", "show the newest messages, or those before message #seq"],
-      ["!leave", "stop following the task"],
+      ["!leave", "stop following the task, or the assistant"],
+    ],
+  },
+  {
+    title: "Assistant",
+    commands: [
+      ["!assistant", "chat with the assistant in this room, the same chat as in the web UI; there already, show what it is doing"],
+      ["!confirm [ref]", "run an action the assistant proposed; without the reference its message shows, only when a single one waits and was shown here"],
+      ["!reject [ref]", "decline an action, by the same rules"],
+      ["!stopreply", "stop the assistant's current reply"],
+      ["!newchat [now]", "end this chat and start a new one; with now also while the assistant works or an action is open"],
+      ["!model [n|id]", "show the assistant's model and the choices, or change it"],
     ],
   },
   {
