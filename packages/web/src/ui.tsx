@@ -1,6 +1,7 @@
 // Small shared presentational helpers.
 import { type RunGitHubInfo, unwrapUntrustedText } from "@orch/protocol";
 import { ChevronDown, ChevronRight, Copy, X } from "lucide-react";
+import { createPortal } from "react-dom";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -532,7 +533,10 @@ export function Modal({
     }
   };
 
-  return (
+  // Portalled to <body>: a fixed-position dialog must cover the viewport, but any ancestor that is a
+  // containing block for fixed elements (a size container such as the flow editor's panel body, a
+  // transform, a filter) would otherwise confine it to that ancestor.
+  return createPortal(
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
       <div
         ref={dialogRef}
@@ -554,7 +558,8 @@ export function Modal({
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-footer">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
