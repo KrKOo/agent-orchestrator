@@ -11,6 +11,7 @@ import { GitHubError } from "../src/github/api";
 import { AWAITING_APPROVAL_SUMMARY } from "../src/github/checks";
 import type { GitHubCredentials, TokenAccess } from "../src/github/credentials";
 import { handleRunnerRpc } from "../src/ws/runner";
+import { JSON_BODY_MAX_BYTES } from "../src/api/util";
 import { addRun, caps, connectRunner, flowDef, testDeps } from "./helpers";
 
 const SECRET = "test-webhook-secret";
@@ -207,6 +208,41 @@ function setup() {
 }
 
 describe("GitHub webhook", () => {
+  test("a body over the request limit is refused with 413 before the signature is checked, and stores nothing", async () => {
+    const { deps, app, allRuns } = setup();
+    addFlow(deps, prFlowDef());
+    // `Bun.serve`'s request limit is raised for file uploads, so this route bounds the body itself. The body is a
+    // chunked stream, which carries no Content-Length, so it is the reader's own count that has to stop it; one
+    // buffer is handed out again and again, so the test never holds the oversized body.
+    const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent > JSON_BODY_MAX_BYTES) return controller.close();
+        sent += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+    const res = await app.request("/github/webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": crypto.randomUUID(),
+        // A signature of the right shape. Were the body read whole and the signature checked, the answer would be
+        // 401 or 2xx, never 413: the size is what refused it, before any of that.
+        "X-Hub-Signature-256": "sha256=" + "0".repeat(64),
+      },
+      body,
+      // @ts-expect-error: Bun's fetch takes `duplex` for a streamed body.
+      duplex: "half",
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: "Request body is too large" });
+    expect(deps.db.select().from(schema.webhookDeliveries).all()).toEqual([]);
+    expect(allRuns()).toEqual([]);
+  });
+
   test("a bad signature is rejected with 401 and stores nothing", async () => {
     const { deps, deliver, allRuns } = setup();
     addFlow(deps, prFlowDef());

@@ -1,4 +1,5 @@
 import type { Webhooks } from "@octokit/webhooks";
+import type { AttachmentService } from "./attachments";
 import type { ServerConfig } from "./config";
 import type { CopyService } from "./copies";
 import type { Db } from "./db";
@@ -35,6 +36,8 @@ export interface AppDeps {
   themes: ThemeStore;
   /** Task chat + manager bookkeeping (issue #34). */
   tasks: TaskService;
+  /** Staged files of tasks (issue #157); `main.ts` creates the directory and starts the sweep. */
+  attachments: AttachmentService;
   /** Gitea copies of upstream repositories; `main.ts` resumes and stops it. */
   copies: CopyService;
   /** Task projections and inbox delivery; attached to the hub by `createDeps`. */

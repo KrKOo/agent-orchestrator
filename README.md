@@ -39,7 +39,7 @@ bun run dev     # server :7800 (serves packages/web/dist), runner, vite :5173
 bun test
 ```
 
-Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}` | `{mode:"password", username, password, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`).
+Server config (`ORCH_SERVER_CONFIG`, default `./orch.server.json`; `bun run dev` uses the repo-root file): `bind`, `dataDir`, `publicUrl`, `auth` (`{mode:"none"}` | `{mode:"github", allowedLogins, sessionSecret}` | `{mode:"password", username, password, sessionSecret}`), `github` (`null` | `{kind:"pat", token}` | `{kind:"app", appId, privateKeyPath, clientId, clientSecret, webhookSecret}`, plus optional `apiBaseUrl`, `webBaseUrl`, `maxConcurrentPerRepo`), `attachments` (staged task files, see [Task attachments](#task-attachments-staging): `{maxFileBytes, quotaBytes, maxConcurrentUploads, stagingTtlMs, sweepIntervalMs}`, defaults 5 GiB, 20 GiB, 4, 24 h, 10 min).
 
 ### Sandbox guarantees
 
@@ -305,6 +305,43 @@ their pull requests and finally opens one pull request for you to review. It nev
 the normal sandbox with the first task repository mounted **read-only**, has no git/shell steps, and every change goes
 through a fixed set of manager tools the server authorizes against the task (its own child runs, the task's repositories,
 flows whose workspace is a task repository or the task's scratch repository).
+
+### Task attachments (staging)
+
+A file for a task that does not exist yet is **staged** first and becomes the task's when the task is created; nothing
+is put in a prompt, a chat message or a model's context, and there is no public download (the bytes are handed to the
+task's runs by the runner, never served).
+
+- `POST /api/task-attachments`: the raw body (`Content-Type: application/octet-stream`) is the file, streamed to
+  `<dataDir>/attachments/<id>` (mode `0600` in a `0700` directory; the server-generated ULID is the file name, so the
+  untrusted name never becomes a path). The name is the `Content-Disposition` `filename*=UTF-8''…` with an ASCII
+  `filename="…"` fallback, 1–255 characters, no path separators or control characters. Answers `201 {id, name, size}`
+  and stores only that metadata in SQLite (`task_attachments`). A `Content-Length` over `maxFileBytes` is refused
+  (`413`) before a byte is stored; a chunked body is cut off at the limit. The per-owner quota (`quotaBytes`: bytes
+  staged and not yet claimed, transfers in flight included) answers `507` when exceeded. Nothing is buffered whole:
+  the next chunk is read only once the previous one is on disk, so a slow disk holds the sender back.
+- `DELETE /api/task-attachments/:id`: removes a staged file of the caller's (`204`); unknown, foreign or already
+  claimed ids are `404`.
+- `POST /api/tasks` with `attachmentIds` (at most 20 unique ids): the task creation transaction claims all of them
+  for the caller at once, before the manager starts; one missing, deleted, expired, foreign or already claimed id
+  fails the whole request (`400`) with no task and no partial claim. Requests without `attachmentIds` are unchanged,
+  as is the MCP `create_task` tool, which takes the same field.
+
+Both routes and `POST /api/tasks` refuse a foreign `Origin` in every auth mode and, when the request carries
+`X-Orch-Account`, an account other than the session's (`none` with auth off); that header only guards a draft kept
+across a login switch, it never authenticates. The one `Origin` they accept is the configured `publicUrl`, which is
+therefore the origin the web UI must be served from: the server serves it there itself, and the Vite dev proxy
+sends the server's own origin for `/api`. A client that sends no `Origin` at all (curl, an MCP client) is not
+affected. A staged file expires after `stagingTtlMs`; the sweep
+(`sweepIntervalMs`, also at startup) removes expired staged files, files without a row (a crash between the two
+writes) and staged rows without a file, never a claimed file or an upload in flight. `Bun.serve`'s request body limit
+is raised to one byte over `maxFileBytes` for these uploads only; every other route keeps the old default
+(`JSON_BODY_MAX_BYTES`, enforced while streaming: the `/api` routes through `readJson`, and the GitHub webhook, which
+no session guards, through the same bounded reader) and the idle timeout is lifted for an upload only.
+
+The large-transfer test (`packages/server/test/attachments.test.ts`, a 1 GiB file written to disk and streamed from
+there to the server, with a digest) runs with `ORCH_TEST_LARGE_UPLOAD=1` and writes under `ORCH_TEST_LARGE_DIR`
+(default `data/large-upload-test`), which needs 3 GiB free for the source and the stored upload; below that it skips.
 
 Task settings (New task form, or `PATCH /api/tasks/:id`):
 

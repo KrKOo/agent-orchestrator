@@ -16,6 +16,29 @@ const SETTINGS = { repos: [{ github: "acme/app", localPath: "/Users/me/Documents
 /** Results are JSON of any shape. */
 type Any = any;
 
+describe("create_task with attachments", () => {
+  const OTHER = { id: "2002", login: "someone-else" };
+  const body = (attachmentIds: string[]) => ({ title: "T", message: "go", settings: SETTINGS, attachmentIds });
+
+  test("a staged file of another owner is rejected through the tool, with nothing claimed or created", async () => {
+    const { deps, fails } = setup();
+    // The file is staged as `OTHER` would have staged it: the row names that owner.
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    deps.db.insert(schema.taskAttachments).values({ id, ownerUserId: OTHER.id, name: "theirs.bin", size: 3, taskId: null, createdAt: Date.now(), expiresAt: Date.now() + 1000 }).run();
+    expect(await fails("create_task", body([id]))).toContain("Attachments rejected");
+    expect(deps.db.select().from(schema.tasks).all()).toEqual([]);
+    expect(deps.db.select().from(schema.taskAttachments).all()).toMatchObject([{ id, taskId: null, ownerUserId: OTHER.id }]);
+  });
+
+  test("the caller's own staged file is claimed by the task the tool creates", async () => {
+    const { deps, ok } = setup();
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    deps.db.insert(schema.taskAttachments).values({ id, ownerUserId: USER.id, name: "mine.bin", size: 3, taskId: null, createdAt: Date.now(), expiresAt: Date.now() + 1000 }).run();
+    const task = await ok("create_task", body([id]));
+    expect(deps.db.select().from(schema.taskAttachments).all()).toMatchObject([{ id, taskId: task.id }]);
+  });
+});
+
 function setup(opts: Parameters<typeof testDeps>[0] = {}, user: UserToolContext["user"] = USER) {
   const deps = testDeps(opts);
   const ctx: UserToolContext = { deps, user };

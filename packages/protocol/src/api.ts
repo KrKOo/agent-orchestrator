@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { RunEvent, type Finding, type PushedHead, RunStatus, type StepStatus } from "./events";
 import { type FlowDefinition, HarnessModels } from "./flow";
-import { type TaskCopies, TaskIntegration, TaskMessage, TaskModels, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
+import { type TaskCopies, TaskIntegration, TaskMessage, TaskModels, type TaskScratchRepo, TaskSettings, TaskStatus, TASK_ATTACHMENT_IDS_MAX, TASK_MESSAGE_MAX, TASK_TITLE_MAX } from "./task";
 import type { CatalogEntry, ModelEntry, RunnerCapabilities } from "./wire";
 
 /** Origin of a stored flow. `user`: written in the UI; `manager`: created by a task's manager (`taskId` set). */
@@ -284,11 +284,21 @@ export interface TaskDetail {
   runs: RunRow[];
 }
 
-/** `POST /api/tasks`: the task and the user's first message (the manager's first inbox item). */
+/**
+ * `POST /api/tasks`: the task and the user's first message (the manager's first inbox item). `attachmentIds` names
+ * files staged before (`POST /api/task-attachments`) that become the task's once it exists; they must all belong to the
+ * caller and still be staged, or no task is created.
+ */
 export const CreateTaskBody = z.object({
   title: z.string().trim().min(1).max(TASK_TITLE_MAX).describe("Short title"),
   message: z.string().trim().min(1).max(TASK_MESSAGE_MAX).describe("First chat message: what the manager agent is to do"),
   settings: TaskSettings.describe("Repositories, models and rules of the task"),
+  attachmentIds: z
+    .array(z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "invalid attachment id"))
+    .max(TASK_ATTACHMENT_IDS_MAX, `at most ${TASK_ATTACHMENT_IDS_MAX} attachments`)
+    .refine((ids) => new Set(ids).size === ids.length, "attachmentIds must be unique")
+    .optional()
+    .describe("Ids of files staged with `POST /api/task-attachments` that the task claims; they become the task's files"),
 });
 export type CreateTaskBody = z.infer<typeof CreateTaskBody>;
 

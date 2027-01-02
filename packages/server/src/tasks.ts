@@ -35,6 +35,7 @@ import {
 } from "@orch/protocol";
 import { and, asc, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
+import type { AttachmentService } from "./attachments";
 import { taskRepoWorkspace } from "./builtin-flows";
 import type { GiteaConfig } from "./config";
 import { insertRun } from "./createRun";
@@ -507,6 +508,8 @@ export function startManagerRun(deps: AppDeps, task: TaskRecord): void {
 export interface TaskServiceDeps {
   db: Db;
   hub: Hub;
+  /** Staged files a new task claims by `attachmentIds` (issue #157). */
+  attachments: AttachmentService;
   /** The configured Gitea; task repositories on it must be in its organization. */
   gitea: GiteaConfig | null;
   startManagerRun: (task: TaskRecord) => void;
@@ -654,6 +657,7 @@ export class TaskService {
   create(body: CreateTaskBody, createdBy: string | null, opts: { inTx?: (tx: Tx, taskId: string) => void } = {}): TaskRow {
     const now = Date.now();
     const id = ulid();
+    const attachmentIds = body.attachmentIds ?? [];
     const { settings, copies } = normalizeRepos(body.settings, id, {}, this.deps.gitea, (repo) => this.isReadyCopy(repo));
     const task: TaskRecord = {
       id,
@@ -671,6 +675,12 @@ export class TaskService {
     };
     managerDefinition(task);
     this.deps.db.transaction((tx) => {
+      // Inside the transaction: an attachment that is not the creator's, expired or claimed already throws, and
+      // the task, its message and every claim roll back together. All of them are claimed, or none.
+      const claimed = this.deps.attachments.claimForTask(tx, task.id, attachmentIds, createdBy);
+      if (claimed !== new Set(attachmentIds).size) {
+        throw new TaskError("Attachments rejected: unknown, expired, not yours or already used by a task");
+      }
       tx.insert(tasks).values(task).run();
       tx.insert(taskMessages).values({ taskId: task.id, seq: 1, role: "user", text: body.message, ts: now }).run();
       opts.inTx?.(tx, task.id);
