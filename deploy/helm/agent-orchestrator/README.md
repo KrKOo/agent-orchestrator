@@ -129,10 +129,13 @@ ingress:
   annotations:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"   # idle browser stream sockets (default 60 s)
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-body-size: 25m         # GitHub's maximum webhook payload
+    nginx.ingress.kubernetes.io/proxy-body-size: 25m         # webhook minimum; task attachments need the largest file
 ```
 
-The chart refuses an ingress in front of `auth.mode: none` unless `ingress.allowUnauthenticated` is set.
+`proxy-body-size` caps every request body, so it also caps each task attachment upload: set it to the larger of
+`25m` and the largest file users may attach ("[Task attachments](#task-attachments)"), and never below `25m`, which
+GitHub's webhook payloads need. The chart refuses an ingress in front of `auth.mode: none` unless
+`ingress.allowUnauthenticated` is set.
 
 In-cluster runners connect to the Service (`ws://<release>-agent-orchestrator-server.<ns>.svc:7800/runner/ws`),
 not the ingress; set `serverUrl` only for a runner outside the cluster. The server's NetworkPolicy admits the
@@ -278,6 +281,274 @@ Set `config.git` (`authorName`, `authorEmail`) for flows that commit: the runner
   provisioners) need a claim whose root is already owned by uid/gid 1000. Sandbox pods never set `fsGroup`.
 - All PVCs (server, runners, Gitea's `gitea-data`) carry `helm.sh/resource-policy: keep`.
 
+## Task attachments
+
+Files attached to a task ([#157](https://github.com/KrKOo/agent-orchestrator/issues/157)) are uploaded by the browser in
+one raw `POST /api/task-attachments` per file and kept under the server's `dataDir` (`/data/attachments` on the
+server PVC). Only metadata lives in SQLite; the bytes never enter the database, a prompt or a task message. The
+runner of a run of the task fetches them on demand with two authenticated routes, which answer only for the run's
+own task: `GET /runner/runs/:runId/attachments` lists the run's attachments and
+`GET /runner/runs/:runId/attachments/:attachmentId` streams one file. The runner pod fetches from the server like
+its connection does: in-cluster runners over the Service, runners outside the cluster over `serverUrl`, through
+the ingress. The file then reaches the sandbox as a file in its `$HOME`; where the runner holds the bytes on its
+way there is not fixed by the deployment files, which therefore size no storage on the runner pod for it. Three
+places need room and a large enough request body size: the server PVC, the proxy in front of the server, and the
+sandbox's `$HOME` ([`deploy/kubernetes.md`](../../kubernetes.md)).
+
+### Server storage
+
+`server.persistence.size` (default `5Gi`) holds the database and `attachments/`, plus themes only when
+`server.config.ui.themesDir` points under `dataDir` (the built-in ones ship in the image). An attachment is staged on upload and
+claimed when a task is created from it: `POST /api/tasks` claims the staged attachment IDs atomically with the
+creation of the task, so a creation that fails claims none of them and they stay staged, where a retry can claim
+them. So both count: the claimed files of every task, staged uploads that were never claimed (or whose task creation
+failed), and uploads in flight. A staged upload that is not wanted is freed through its discard route,
+`DELETE /api/task-attachments/:id`; nothing expires a claimed file automatically, so do
+not plan around expiry of claimed files: no documented operation frees a claimed file, and deleting one by hand
+leaves the database pointing at a file that is gone. Plan for the sum over tasks, not one file. The volume holds only
+what is under `/data`; repository copies (`copy: true`) work in the server pod's `/tmp`,
+which is the pod's ephemeral storage and not on the PVC, so they need ephemeral-storage room in the server pod
+instead. The server's own configuration (limits on a single upload in `server.config`, which the server PR
+documents) decides what one request may carry; the chart only sizes the volume and the ingress.
+
+With Docker Compose it is the same layout: `orch-data` (the named volume mounted at `/data` in `deploy/compose.yml`)
+holds `orch.sqlite` and `attachments/` together, so size it by the same rule. A named volume has no size limit of its
+own; what bounds it is the free space of Docker's data root on the host, which the per-run sandbox volumes below
+share. Back it up together with the database ("[Backups](#backups)").
+
+If `5Gi` cannot hold what is needed, do one of these before users upload such files:
+
+- Raise `server.persistence.size` in `values.yaml` and `helm upgrade`. The chart renders the PVC whenever
+  `server.persistence.existingClaim` is empty, on a running install too, so the upgrade patches the claim with the
+  new size: it grows when its StorageClass has `allowVolumeExpansion: true`, and the upgrade fails when it does not.
+  A claim can only grow, never shrink.
+- Resize the claim by hand, when you do not want the chart to do it: edit `spec.resources.requests.storage` on the
+  PVC directly (the same StorageClass condition applies). Whether the pod sees the new size without a restart
+  depends on the driver (`kubectl exec` into the pod and check `df /data`).
+- Otherwise create a larger PVC yourself, copy `/data` over while the server is scaled to 0 (the database and the
+  attachments together, see "[Backups](#backups)"), point `server.persistence.existingClaim` at it and
+  `helm upgrade`. A claim named in `existingClaim` is outside the chart and is never resized by it.
+
+### Request body size and timeouts
+
+Each attachment is one request of the file's size, and a download by a run is one response of that size; both are
+streamed, not held in memory. Whatever sits in front of the server must let a body of that size through, must not
+buffer it away, and must not cut a slow transfer off. The settings below belong to the controller, not to the
+chart: they are the ones to look at, not a verified complete list. Confirm their names, defaults and locations in
+the documentation of the controller version in use.
+
+```yaml
+ingress:
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 6g              # example: largest allowed file (default without it: 1m)
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"  # stream the upload to the server instead of buffering it
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"           # stream a download to the runner instead of buffering it
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+```
+
+- **ingress-nginx**: `proxy-body-size` bounds every request body, so set it to the larger of the webhook minimum
+  `25m` and the largest file users may upload (`6g` in the example); never lower it below `25m`, or GitHub webhook
+  payloads above the new value are rejected. Buffering: with request buffering on (the controller's default) the
+  controller writes an upload to a temporary file before it forwards it, the whole body, so an upload in flight
+  needs room for its whole size. With response buffering on (the default too) it buffers a download, which is what
+  a runner outside the cluster gets (`serverUrl` through the ingress), only up to `proxy-max-temp-file-size`
+  (`proxy_max_temp_file_size`, `1024m` when unset): the rest of the download streams through. So either turn both
+  off, as in the example, so nothing is spooled, or leave them on and give the controller pod writable space for
+  every transfer in flight at once, not just for one: the largest file times the uploads that may run
+  concurrently, plus the bounded part for each download in flight. Timeouts: a multi-GiB transfer on a slow link
+  is one long request, so `proxy-read-timeout` and `proxy-send-timeout` apply to uploads and downloads alike. They
+  cover the controller's side only. The time nginx waits on the browser is a controller ConfigMap setting, not an
+  Ingress annotation, so it applies to every Ingress the controller serves:
+  `client-body-timeout` (`client_body_timeout`, 60 s when unset) for an upload that stalls, and the matching
+  setting for a download that stalls to a runner outside the cluster (nginx `send_timeout`; the controller's
+  documentation names its ConfigMap key). Both are gaps between two read or write operations, not a total
+  transfer time, so a slow but steady transfer is not cut off; raise them only if transfers are cut while
+  stalled. The ConfigMap is the one the controller Deployment mounts; its name, the keys and the timeouts'
+  exact meaning are in the controller's documentation.
+- **Traefik**: no body limit by default. A `buffering` middleware on the route caps requests at
+  `maxRequestBodyBytes`; raise that to the largest file. The same middleware keeps a body in memory only up to
+  `memRequestBodyBytes` and writes the rest to its temporary storage. Leave `memRequestBodyBytes` at its default
+  or another small value, never near the largest file: it is memory held per upload in the controller, for every
+  site it serves, and concurrent uploads add up. Give the temporary storage room for the bodies in flight
+  instead. Downloads are a response: a middleware that sets `maxResponseBodyBytes` caps them as well, so raise
+  it to the largest file, and a response is likewise held in memory only up to `memResponseBodyBytes` and spilled
+  to the temporary storage beyond that; keep that one small too. Any `respondingTimeouts` you configured apply to
+  uploads and downloads as well, so they must cover a slow transfer. Confirm these field names in the Traefik
+  version in use.
+- **Docker Compose** (`deploy/compose.yml`, `deploy/Caddyfile`): the `reverse_proxy` directive sets no body limit
+  and streams both directions. To cap uploads deliberately, add `request_body { max_size … }` to the site block,
+  as `deploy/gitea/Caddyfile` does for git pushes; its `2GB` is the cap to copy only if it fits.
+
+Set the limit to what is needed, never to unlimited: the same ingress carries the webhook and JSON routes, and an
+unbounded body lets any logged-in user fill the server's disk. The chart's `server.config` has no upload setting
+of its own; limits on a single upload, if the server configures any, are documented with the server configuration.
+
+### Sandbox storage
+
+A run that uses an attachment downloads it into its sandbox (`$HOME`, `/home/agent`), where the agent reads it as a
+file: attachments are untrusted data, so they land in `$HOME`, never in the workspace or repository. That copy is
+transient (removed with the sandbox), but it needs room:
+
+- **Docker provider**: `$HOME` is the per-run named volume `orch-home-<runId>`, on the host's Docker storage, with no
+  size cap. Size Docker's data root for the runs at once (`maxConcurrentJobs` plus `maxManagers`), each downloading
+  the files it uses, plus the `orch-data` volume of the server when it runs on the same host.
+- **Kubernetes provider**: `$HOME` is a subPath of the runner's PVC (`runs/<runId>/home-<runnerId>`), shared with the
+  repo caches, run repos and worktrees. `runners.defaults.storage.size` (default `20Gi`) must hold them all plus the
+  largest set of attachments one run may download, times the runs at once (`maxConcurrentJobs` plus `maxManagers`).
+  If the claim is too small, the server's steps above apply the same way: raise `runners.list[].storage.size` for
+  a fresh install, expand the claim when its StorageClass allows it, or create a larger one and set
+  `runners.list[].storage.existingClaim` (a change that recreates the runner pod ends its live runs).
+
+A download is a file in the sandbox, so where the agent puts it matters as much as where it arrives:
+
+- `/tmp` is memory-backed (`emptyDir` with `medium: Memory`, `sizeLimit: 2Gi`; a tmpfs capped at 2 GiB with Docker)
+  and counts against the sandbox's memory limit. A multi-GiB attachment copied there fills it and can get the run
+  killed for lack of memory; keep such files in `$HOME`.
+- An agent that extracts an archive next to the file, or makes copies of it, uses the same space as the file, on
+  the Docker data root or the runner PVC; size for the file plus what a run may derive from it.
+
+### Sizing example
+
+The numbers here are an example, not a deployment assumption. With up to 20 files of 5 GiB per task:
+
+| Place | Needs | Knob |
+|---|---|---|
+| Server PVC | 20 × 5 GiB = 100 GiB per task, plus every other task's files, staged-but-unclaimed uploads, uploads in flight and the database | `server.persistence.size` |
+| Server volume (Compose) | the same 100 GiB per task and the same additions, on `orch-data` | free space of Docker's data root |
+| Runner PVC (Kubernetes) | 100 GiB per run that downloads all of them, times concurrent runs with attachments (`maxConcurrentJobs` plus `maxManagers`), plus repos, run repos and worktrees | `runners.defaults.storage.size` |
+| Docker data root | the same as the runner PVC, per run at once; plus the `orch-data` volume when the server runs on the same host | Docker `data-root` |
+| Ingress | body of at least 5 GiB; with buffering on, temporary space for every transfer in flight at once | `proxy-body-size` (`6g` in the ingress-nginx example leaves room) |
+
+The default `5Gi` (server) and `20Gi` (runner) volumes cannot hold this; both need a larger claim before users upload
+such files. A backup of the server PVC must be taken together with the database (same volume, same point in time),
+and keeps its size: plan for a second copy of the attachments where backups live.
+
+### Backups
+
+The attachments and the database are on the same volume, so a copy of `/data` taken while the server is not running
+is consistent: the database knows exactly the files that exist. Never copy only the database, and never copy it
+while the server runs: a restored database would then disagree with `attachments/`. A backup holds every
+attachment, so store it like the database itself (a mode 0700 directory outside the repository checkout, files
+at 0600).
+
+With Docker Compose, stop the `server` service so SQLite is not written during the copy, archive the `orch-data`
+volume from a one-off container and start the server again:
+
+```sh
+(
+  set -e
+  backup="$HOME/backups/orch/$(date +%F)"
+  install -d -m 0700 "$backup"
+  # The stop is a checked prerequisite: nothing is archived while the server may still write to its database.
+  docker compose -f deploy/compose.yml stop server
+  status=0
+  # Written under a `.partial` name first: a copy that fails part-way leaves no file that looks like a backup.
+  docker run --rm -v orch_orch-data:/data:ro -v "$backup":/backup alpine:3 \
+    sh -c "umask 077; tar -C /data -czf /backup/orch-data.tgz.partial ." \
+    && mv "$backup/orch-data.tgz.partial" "$backup/orch-data.tgz" || status=$?
+  docker compose -f deploy/compose.yml start server
+  [ "$status" -eq 0 ]
+)
+```
+
+- The whole block runs in a subshell under `set -e`, so a failed step stops it and the block's status is that of
+  the copy; it never ends the shell it is pasted into. When `docker compose … stop server` fails, nothing is
+  archived: an archive of a running server would hold a database written to during the copy. The server is started
+  again after the copy whatever its result, as long as the block itself runs to its end. When the shell running it
+  dies first (an SSH session that drops during the copy of a large volume, say), the server stays stopped: run
+  `docker compose -f deploy/compose.yml start server` to start it. When the copy fails,
+  `orch-data.tgz.partial` stays behind for inspection; it is never renamed to the final name. Delete the
+  `.partial` file before you retry.
+
+- `orch_orch-data` is the Docker name of the volume: the Compose project name (`orch`, set in
+  `deploy/compose.yml`) followed by the volume's key (`orch-data`). Another project name or `COMPOSE_PROJECT_NAME`
+  changes the prefix; `docker volume ls` shows it.
+- The one-off container mounts the volume read-only and only the backup directory read-write, so it can write
+  nowhere else. It uses the same `alpine:3` image as the Gitea backup.
+- On Kubernetes, `helm.sh/resource-policy: keep` on the PVC means `helm uninstall` does not remove it.
+
+On Kubernetes the chart has no `replicas` value (the Deployment hardcodes one replica), so scale it with
+`kubectl`. Once the pod is gone, copy the volume from a one-off pod that mounts the claim; with the release `orch`
+in namespace `orch`. The block needs `kubectl` and `jq` on the host that runs it, and reads everything it mounts
+from the server Deployment itself: its image, pull policy and pull secrets, so the helper is pulled the way the
+server is; its claim name, so it mounts the claim the server really uses, also when
+`server.persistence.existingClaim` names it; and its scheduling. Every read comes before the scale to 0, so a
+missing tool or a failed read aborts while the server is still running:
+
+```sh
+(
+set -e
+# The helper runs the server's own image, so the cluster pulls it from the registry it already trusts
+# (images.registry, images.pullSecrets) and with the server's pull policy (images.server.pullPolicy): an omitted
+# policy would pull `Always` for a `:latest` tag, which fails where the server runs from a preloaded image.
+# The image needs tar and sleep.
+img=$(kubectl -n orch get deployment/orch-agent-orchestrator-server -o jsonpath='{.spec.template.spec.containers[0].image}')
+pull=$(kubectl -n orch get deployment/orch-agent-orchestrator-server -o jsonpath='{.spec.template.spec.imagePullSecrets}')
+claim=$(kubectl -n orch get deployment/orch-agent-orchestrator-server \
+  -o jsonpath='{.spec.template.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
+# The server pod's own scheduling and its container's pull policy, so the helper schedules where the server does
+# (a tainted or dedicated node, or a node-local volume) and its image is pulled as the server's is. Only the fields
+# the Deployment has are taken over: an absent pull policy must stay absent, since an empty one is not valid.
+podspec=$(kubectl -n orch get deployment/orch-agent-orchestrator-server -o jsonpath='{.spec.template.spec}')
+scheduling=$(echo "$podspec" | jq -c 'with_entries(select(.key == "nodeSelector" or .key == "tolerations" or .key == "affinity"))')
+container=$(echo "$podspec" | jq -c '.containers[0] | {imagePullPolicy} | with_entries(select(.value != null))')
+# `kubectl run` names its container after the pod and merges `--overrides` by container name, so the container
+# here must be called `orch-server-volume-shell`: another name would add a second container that still runs the
+# server's entrypoint. With the command in the override, the block passes no further arguments to `kubectl run`.
+overrides=$(jq -c -n --argjson scheduling "$scheduling" --argjson container "$container" \
+  --arg img "$img" --argjson pull "${pull:-[]}" --arg claim "$claim" '
+  {"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000,"fsGroupChangePolicy":"OnRootMismatch","seccompProfile":{"type":"RuntimeDefault"}},
+    "imagePullSecrets": $pull,
+    "containers":[{"name":"orch-server-volume-shell","image":$img,"command":["sleep","infinity"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
+    "volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":$claim}}]}}
+  | .spec += $scheduling | .spec.containers[0] += $container'
+)
+kubectl -n orch scale deployment/orch-agent-orchestrator-server --replicas=0
+kubectl -n orch wait --for=delete pod \
+  -l app.kubernetes.io/name=agent-orchestrator,app.kubernetes.io/instance=orch,app.kubernetes.io/component=server --timeout=5m
+# A stale helper from an earlier run must not be reused: its mount is not this run's.
+kubectl -n orch delete pod orch-server-volume-shell --ignore-not-found --wait
+kubectl -n orch run orch-server-volume-shell --image="$img" --restart=Never --overrides="$overrides"
+kubectl -n orch wait --for=condition=Ready pod/orch-server-volume-shell --timeout=5m
+archive="$HOME/orch-data-$(date +%F).tgz"
+umask 077
+status=0
+# Written under a `.partial` name first: a copy that fails part-way leaves no file that looks like a backup.
+kubectl -n orch exec orch-server-volume-shell -- tar czf - -C /data . > "$archive.partial" \
+  && mv "$archive.partial" "$archive" || status=$?
+kubectl -n orch delete pod orch-server-volume-shell --wait
+[ "$status" -eq 0 ]
+)
+```
+
+- The whole block runs in a subshell under `set -e`, so a failed step stops it and the block's status is that of
+  the copy; it never ends the shell it is pasted into. Nothing is archived unless the reads from the Deployment,
+  the scale to 0, the wait for the server pod to be gone, the helper pod's creation and its readiness all succeeded,
+  and a helper pod left over from an earlier run is deleted first, so it is never reused. When the copy fails, the
+  block still deletes the helper pod but keeps the server scaled to 0, and `orch-data-<date>.tgz.partial` stays
+  behind for inspection; it is never renamed to the final name. Run
+  `kubectl -n orch scale deployment/orch-agent-orchestrator-server --replicas=1` before you look into it, so the
+  control plane is back up while you do, and delete the `.partial` file before you retry. When a step between the
+  scale to 0 and the copy fails, the server stays scaled to 0 and no archive is written; scale it back to 1 the
+  same way. The block does not scale the server back up after a successful copy either: run
+  `kubectl -n orch scale deployment/orch-agent-orchestrator-server --replicas=1` once the archive is in place.
+- The overrides JSON is built from the server Deployment's own image, pull policy, pull secrets, claim and
+  scheduling, so a private registry, preloaded images, an `existingClaim` and a dedicated or tainted server node
+  work without editing the block. Keep the container name `orch-server-volume-shell` and the `command` as they are.
+- Change nothing in the overrides other than the values the block fills in, in every namespace. They do three
+  things: they mount the server's claim at `/data` read-only, without which the pod has an empty `/data` and `tar`
+  writes an empty archive that looks like a backup; they make the pod pass the `restricted` Pod Security Standard;
+  and they give the pod the server's own `nodeSelector`, `tolerations` and `affinity`, so it schedules where the
+  server does. Keep the security settings even where the namespace does not enforce them: the pod mounts the
+  database and every attachment.
+- The pod sleeps until it is deleted, so the copy may take as long as it needs; `kubectl exec` streams `tar`
+  straight to the local file.
+- The pod runs as uid 1000 like the server (`podSecurity.runAsUser`), so the files it reads are its own. Change
+  the three ids together when you changed `podSecurity.*`.
+- A CSI driver that supports snapshots can take a `VolumeSnapshot` of the claim instead of the tar, with the server
+  scaled to 0 the same way; it then still needs a copy of the attachments where backups live.
+
 ## Network policies
 
 - **Runner** (`runners.networkPolicy.enabled`): ingress only from the runner's own egress pods
@@ -289,7 +560,8 @@ Set `config.git` (`authorName`, `authorEmail`) for flows that commit: the runner
   matters if a per-run policy is missing.
 - **Server** (`server.networkPolicy.enabled`): ingress on 7800 from the chart's runner pods and `ingressFrom`. Egress stays
   open; task repositories with `copy: true` need github.com and the Gitea `url` from this pod, and room for a bare clone
-  in its `/tmp`.
+  in its `/tmp`. Runners fetch task attachments from this pod on 7800 too (in-cluster runners connect to the Service,
+  not the ingress), so that runner pod peer is needed for them.
 - **Gitea** (`gitea.networkPolicy.enabled`): ingress on 3000 from the chart's server pod, its runner pods (runners'
   namespace and runner pod labels together, so sandbox and egress pods do not match) and
   `gitea.networkPolicy.ingressFrom`.

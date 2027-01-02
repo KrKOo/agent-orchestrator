@@ -33,6 +33,14 @@ outside `dataDir` fails the run, except the optional omp user dirs (`~/.omp/agen
 with a line in the run log. The runner-owned `repos`, `worktrees`, `runs` and `checkouts` under `dataDir` must be real
 directories on the PVC: a symlink off the claim fails every run that mounts from it.
 
+A run of a task with attachments ends up with the files it uses as files in its sandbox `$HOME`
+(`runs/<runId>/home-<runnerId>` on the claim; [Helm README, "Task attachments"](helm/agent-orchestrator/README.md#task-attachments)).
+Size the claim for the largest set one run may download at once, times the runs at once; the copy is removed with
+the sandbox. The runner pod fetches each file from the server at the runner's own `serverUrl` (the chart's
+`runners.list[].serverUrl`): empty for the chart's runners, which then reach the server over the in-cluster Service,
+and set only for a runner outside the cluster, which then goes through the ingress. Where the runner holds the bytes
+before the sandbox has them is not fixed by these deployment files, so they size no storage on the runner pod for it.
+
 ## Runner pod
 
 - `kubectl` ≥ 1.30 on `PATH`, against an API server ≥ 1.30 (exec over WebSocket forwards stdin EOF).
@@ -45,7 +53,8 @@ directories on the PVC: a symlink off the claim fails every run that mounts from
   PVC. Otherwise those optional mounts are skipped with a run-log warning.
 - The run's `$HOME` is `runs/<runId>/home-<runnerId>` on the data PVC (created fresh per attempt by the runner);
   `/tmp` is an in-memory emptyDir that counts against the sandbox pod's memory limit. Sessions
-  (`runs/<runId>/sessions`) stay on the PVC for retries.
+  (`runs/<runId>/sessions`) stay on the PVC for retries. Task attachments a run downloads land in that `$HOME`
+  (disk-backed, removed with the sandbox), so their size counts against the claim, not against memory.
 - A non-root uid: sandboxes run as the runner's uid/gid and never set `fsGroup`. The runner pod may set `fsGroup`
   with `fsGroupChangePolicy: OnRootMismatch` (the chart does), so a new claim becomes writable for that uid while
   kubelet skips the recursive chown once the root matches. The runner refuses to start as root.
@@ -120,7 +129,8 @@ CPU and memory of a run's pods, requests and limits alike. Every field is option
   runner keeps applying its own default of 2 CPUs and 4096 MB.
 - `sandbox` and `manager` apply to the docker provider too. `egress` does not: the docker egress container has no limits.
 - `/tmp` of the sandbox is memory-backed (at most 2Gi), so files there count against the pod's memory limit: a run that
-  fills it can be killed for lack of memory. `$HOME` and the workspace are on the PVC and do not count.
+  fills it can be killed for lack of memory. `$HOME` and the workspace are on the PVC and do not count. Downloads of
+  task attachments go to `$HOME`, not `/tmp`, so they need PVC space, not memory.
 - A run reserves its sandbox plus its egress pod: 1.25 CPU and 2.5Gi by default, 750m and 1.5Gi for a manager. Size a
   ResourceQuota for `maxConcurrentJobs` runs and `maxManagers` managers of every runner in the namespace, plus the runner
   pods, plus what flows set above the defaults.
