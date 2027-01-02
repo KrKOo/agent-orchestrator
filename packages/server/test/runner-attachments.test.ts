@@ -216,6 +216,26 @@ describe("runner attachment routes", () => {
     }
   });
 
+  test("a role-less or anomalous owner row with a taskId is not found for listing or bytes", async () => {
+    const runner = "runner-a";
+    connectRunner(deps, runner, caps());
+    const { task, attachments } = await taskWith([["f.bin", new Uint8Array([9])]]);
+    const id = attachments[0]!.id;
+    // Valid manager and child runs of the same task still read it.
+    for (const runId of [heldManager(task, runner), heldRun(task, runner)]) {
+      expect((await list(runId, runner)).status).toBe(200);
+      expect((await file(runId, id, runner)).status).toBe(200);
+    }
+    // Defense in depth: taskId alone does not grant access without a valid task role.
+    const roleless = heldRun(task, runner, { role: null });
+    const anomalous = heldRun(task, runner);
+    deps.db.update(runs).set({ role: "bot" as "worker" }).where(eq(runs.id, anomalous)).run();
+    for (const runId of [roleless, anomalous]) {
+      expect((await list(runId, runner)).status).toBe(404);
+      expect((await file(runId, id, runner)).status).toBe(404);
+    }
+  });
+
   test("a task without files lists none", async () => {
     const { task } = await taskWith([]);
     const runner = "runner-a";
@@ -744,6 +764,7 @@ describe("runner attachment scope", () => {
       heldRun(task, a, { status: "cancelled" }),
       addRun(deps, { status: "assigned", runnerId: a, trust: "owner", taskId: null, role: null }),
       addRun(deps, { status: "assigned", runnerId: a, trust: "owner", taskId: null, role: "worker" }),
+      heldRun(task, a, { role: null }),
     ];
     for (const runId of refusals) {
       expect((await list(runId, a)).status).toBe(404);

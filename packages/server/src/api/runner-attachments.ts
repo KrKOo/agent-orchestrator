@@ -36,6 +36,8 @@ function heldTaskId(deps: AppDeps, runnerId: string, runId: string): string | nu
   const run = deps.runs.get(runId);
   if (!run || run.runnerId !== runnerId || !(ACTIVE_STATUSES as readonly string[]).includes(run.status)) return null;
   if (run.trust !== "owner" || run.taskId === null) return null;
+  // Defense in depth: an anomalous owner row with a taskId but no valid task role gets no files either.
+  if (run.role !== "manager" && run.role !== "worker") return null;
   return run.taskId;
 }
 
