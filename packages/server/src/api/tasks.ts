@@ -5,7 +5,8 @@ import { Hono } from "hono";
 import type { AppDeps } from "../deps";
 import { HandoffError, handoffPatch, taskHandoff } from "../handoff";
 import { TaskError } from "../tasks";
-import { issueMessages, liftIdleTimeout, readJson } from "./util";
+import { originAllowed } from "../ws/browser";
+import { accountMatches, issueMessages, liftIdleTimeout, readJson } from "./util";
 
 export function taskRoutes(deps: AppDeps): Hono {
   const app = new Hono();
@@ -14,12 +15,17 @@ export function taskRoutes(deps: AppDeps): Hono {
   app.get("/", (c) => c.json(deps.tasks.list(c.req.query("archived") === "1")));
 
   app.post("/", async (c) => {
+    const userId = c.get("user")?.id ?? null;
+    // Both before the body is read. The origin check holds even with auth off, where nothing else would stop another
+    // site's page from posting a task; the account check guards a draft with uploads made under another account.
+    if (!originAllowed(deps, c.req.header("origin"))) return c.json({ error: "origin not allowed" }, 403);
+    if (!accountMatches(c, userId)) return c.json({ error: "account mismatch" }, 403);
     const body = await readJson(c);
     if (!body.ok) return body.response;
     const parsed = CreateTaskBody.safeParse(body.value);
     if (!parsed.success) return c.json({ errors: issueMessages(parsed.error.issues) }, 400);
     try {
-      return c.json(deps.tasks.create(parsed.data, c.get("user")?.id ?? null), 201);
+      return c.json(deps.tasks.create(parsed.data, userId), 201);
     } catch (err) {
       if (!(err instanceof TaskError)) throw err;
       return c.json({ error: err.message }, 400);

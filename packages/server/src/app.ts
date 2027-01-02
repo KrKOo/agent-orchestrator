@@ -4,12 +4,15 @@ import { THEME_COOKIE, type ThemesResponse } from "@orch/protocol";
 import { Webhooks } from "@octokit/webhooks";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
+import { AttachmentService } from "./attachments";
 import { flowRoutes } from "./api/flows";
 import { mcpTokenRoutes } from "./api/mcp-tokens";
 import { modelProfileRoutes } from "./api/model-profiles";
 import { runnerRoutes } from "./api/runners";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
+import { taskAttachmentRoutes } from "./api/task-attachments";
+import { readBoundedBody, refuseOversizedBody } from "./api/util";
 import { oauthRoutes } from "./auth/github-oauth";
 import { passwordRoutes } from "./auth/password";
 import { requireSession, sessionUser } from "./auth/session";
@@ -69,10 +72,12 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   // The task service starts manager runs through the whole deps object, which does not exist yet at
   // construction time; the closure reads it lazily on the first call.
   const deps = {} as AppDeps;
+  const attachments = new AttachmentService({ db, config: config.attachments, dataDir: config.dataDir });
   const tasks = new TaskService({
     db,
     hub,
     gitea: config.gitea,
+    attachments,
     startManagerRun: (task) => startManagerRun(deps, task),
     startCopy: (taskId, upstream) => deps.copies.start(taskId, upstream),
   });
@@ -91,6 +96,7 @@ export function createDeps(config: ServerConfig, opts: DepsOptions = {}): AppDep
   deps.webDist = opts.webDist ?? DEFAULT_WEB_DIST;
   deps.themes = new ThemeStore(opts.builtinThemesDir ?? DEFAULT_THEMES_DIR, config.ui.themesDir);
   deps.tasks = tasks;
+  deps.attachments = attachments;
   deps.copies = new CopyService({
     tasks,
     config: config.gitea,
@@ -171,6 +177,9 @@ export function createApp(deps: AppDeps): Hono {
     console.error(`[http] ${c.req.method} ${c.req.path} failed:`, err);
     return c.json({ error: err instanceof Error ? err.message : "Internal error" }, 500);
   });
+  // Before any route: `Bun.serve`'s request limit is raised for file uploads (`main.ts`), and the routes that never
+  // read a body would otherwise lose the limit Bun enforced for them (`refuseOversizedBody`).
+  app.use("*", refuseOversizedBody());
 
   // WebSocket routes are registered before the REST sub-apps so `/api/runs/:id/stream` and
   // `/api/tasks/:id/stream` are not shadowed; they authenticate themselves (runner token / session
@@ -198,6 +207,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/flows", runs.flowRuns);
   app.route("/api/runs", runs.runs);
   app.route("/api/tasks", taskRoutes(deps));
+  app.route("/api/task-attachments", taskAttachmentRoutes(deps));
   app.route("/api/runners", runners.runners);
   app.route("/api/catalog", runners.catalog);
   app.route("/api/mcp-tokens", mcpTokenRoutes(deps));
@@ -211,11 +221,15 @@ export function createApp(deps: AppDeps): Hono {
   const webhooks = deps.webhooks;
   if (webhooks) {
     app.post("/github/webhook", async (c) => {
+      // Unauthenticated, so the body is bounded before it is read: `Bun.serve`'s own request limit is raised for
+      // file uploads (`main.ts`), and this route is not behind `readJson`.
+      const body = await readBoundedBody(c);
+      if (!body.ok) return body.response;
       const res = await handleWebhook(deps, webhooks, {
         event: c.req.header("x-github-event"),
         deliveryId: c.req.header("x-github-delivery"),
         signature: c.req.header("x-hub-signature-256"),
-        body: await c.req.text(),
+        body: body.text,
       });
       return c.json(res.body, res.status);
     });

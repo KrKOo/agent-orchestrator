@@ -29,6 +29,9 @@ export const TASK_TITLE_MAX = 200;
 /** Max length of one chat message the user posts. */
 export const TASK_MESSAGE_MAX = 20_000;
 
+/** Most attachments one task can be created with (`CreateTaskBody.attachmentIds`); a distinct limit from the staging API's. */
+export const TASK_ATTACHMENT_IDS_MAX = 20;
+
 /** Prefix of every branch the orchestrator owns; the only branches it merges from or force-pushes. */
 export const ORCH_BRANCH_PREFIX = "orch/";
 

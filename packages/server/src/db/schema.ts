@@ -202,6 +202,32 @@ export const tasks = sqliteTable("tasks", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+/**
+ * A file a user staged for a task (`POST /api/task-attachments`, issue #157) and the task that claimed it at creation.
+ * The bytes live on disk under the server's `dataDir` (`attachments.ts`), never in this table and never in a prompt:
+ * only the name and the size are shown, and only to the task's runs. `taskId` null: staged, not yet claimed, and
+ * removed once `expiresAt` passed. Claimed rows stay as long as their task.
+ */
+export const taskAttachments = sqliteTable(
+  "task_attachments",
+  {
+    /** Server-generated ULID; also the file name on disk, so an untrusted name never becomes a path. */
+    id: text("id").primaryKey(),
+    /** Owner; null with `auth.mode === "none"`, which every owner of that mode shares. */
+    ownerUserId: text("owner_user_id"),
+    /** Name as sent (untrusted, at most `nameMax`): shown to the user and the manager, never used as a path. */
+    name: text("name").notNull(),
+    size: integer("size").notNull(),
+    /** The task that claimed the attachment in its creation; null while staged. */
+    taskId: text("task_id"),
+    createdAt: integer("created_at").notNull(),
+    /** When a still-staged attachment expires and its file is removed. */
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (t) => [index("task_attachments_owner_idx").on(t.ownerUserId, t.taskId), index("task_attachments_task_idx").on(t.taskId)],
+);
+export type TaskAttachmentRecord = typeof taskAttachments.$inferSelect;
+
 export const taskMessages = sqliteTable(
   "task_messages",
   {

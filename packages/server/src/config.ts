@@ -96,6 +96,27 @@ const GiteaConfig = z.object({
   token: z.string().min(1),
 });
 
+/**
+ * Staged task attachments (`POST /api/task-attachments`, issue #157): bytes go to `<dataDir>/attachments` and only
+ * their metadata to SQLite. The per-file limit is finite so one request cannot fill the disk; the quota bounds what one
+ * owner may have staged at once, transfers in flight included. A staged file the owner never used expires.
+ */
+const AttachmentsConfig = z.object({
+  /** Most bytes of one file; the request is refused before any byte of it is stored when `Content-Length` says more. */
+  maxFileBytes: z.number().int().positive().default(5 * 1024 ** 3),
+  /** Most bytes one owner has staged (not yet claimed by a task) at once. */
+  quotaBytes: z.number().int().positive().default(20 * 1024 ** 3),
+  /**
+   * Most uploads of one owner in flight at once. The byte quota does not bound an upload that announces nothing
+   * (a zero-length or a slow body), and each one holds a file and a descriptor until it ends.
+   */
+  maxConcurrentUploads: z.number().int().positive().default(4),
+  /** How long a staged file nobody claimed stays. */
+  stagingTtlMs: z.number().int().positive().default(24 * 60 * 60_000),
+  /** Between two sweeps for expired staged files and files without a row. */
+  sweepIntervalMs: z.number().int().positive().default(10 * 60_000),
+});
+
 export const ServerConfigFile = z.object({
   bind: z
     .string()
@@ -108,8 +129,11 @@ export const ServerConfigFile = z.object({
   ui: UiConfig.default({ theme: null, themesDir: null }),
   matrix: MatrixConfig.nullable().default(null),
   gitea: GiteaConfig.nullable().default(null),
+  // `prefault`: an absent block becomes `{}`, whose fields then take their defaults.
+  attachments: AttachmentsConfig.prefault({}),
 });
 
+export type AttachmentsConfig = z.infer<typeof AttachmentsConfig>;
 export type AuthConfig = z.infer<typeof AuthConfig>;
 export type GitHubConfig = z.infer<typeof GitHubConfig>;
 export type UiConfig = z.infer<typeof UiConfig>;
@@ -133,6 +157,7 @@ export interface ServerConfig {
   matrix: MatrixConfig | null;
   /** `url` has no trailing slash. */
   gitea: GiteaConfig | null;
+  attachments: AttachmentsConfig;
 }
 
 export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
@@ -156,6 +181,7 @@ export function parseServerConfig(raw: unknown, baseDir: string): ServerConfig {
     ui: { theme: cfg.ui.theme, themesDir: cfg.ui.themesDir === null ? null : resolve(baseDir, cfg.ui.themesDir) },
     matrix: cfg.matrix,
     gitea: cfg.gitea,
+    attachments: cfg.attachments,
   };
 }
 
