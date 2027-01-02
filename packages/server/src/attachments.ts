@@ -2,12 +2,16 @@
 // to `<dataDir>/attachments/<id>` (private permissions; the server-generated ULID is the file name, so an untrusted
 // name never becomes a path) and only their metadata is in SQLite (`task_attachments`): owner, the name as sent, the
 // size, and the task that claimed the file. Nothing here puts bytes or names into a prompt, a message or a model's
-// context, and nothing serves a file: a later slice hands a task's files to its runs (`forTask`, `pathOf`).
-// A file is claimed by the task that names it at creation (`claimForTask`, in that task's transaction), so a file is
-// claimed exactly once and a failed creation claims nothing. Staged files nobody claimed expire, and the sweep
-// removes what a crash left behind, never a file a task claimed or an upload still in flight.
+// context. A file is claimed by the task that names it at creation (`claimForTask`, in that task's creation
+// transaction), so a file is claimed exactly once and a failed creation claims nothing. Staged files nobody claimed
+// expire, and the sweep removes what a crash left behind, never a file a task claimed or an upload still in flight.
+// The runs of the task read the files on demand over the runner routes (`api/runner-attachments.ts`), which look a
+// task's files up with `inTask` (the one scoped lookup by which a request's id reaches a path) and read the bytes
+// through `pathOf`.
+import type { FileHandle } from "node:fs/promises";
 import { chmod, mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import type { BunFile } from "bun";
 import { and, eq, gt, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AttachmentsConfig } from "./config";
@@ -75,6 +79,14 @@ function humanBytes(n: number): string {
 /** Owner of a row in the maps below; the shared owner of `auth.mode === "none"` (`null`) gets a key no user id can be. */
 const ownerKey = (owner: string | null): string => owner ?? "\u0000";
 
+/** A task's attachment cannot be served: its file is gone, or not the size the task's record says. Carries the id only. */
+export class AttachmentFileError extends Error {
+  constructor(readonly attachmentId: string, readonly reason: "missing" | "size mismatch") {
+    super(`attachment ${attachmentId}: ${reason}`);
+    this.name = "AttachmentFileError";
+  }
+}
+
 export interface StageInput {
   /** The request body; null when the client sent none (an empty file). */
   stream: ReadableStream<Uint8Array> | null;
@@ -94,7 +106,7 @@ export interface AttachmentServiceDeps {
   now?: () => number;
   /** How the sweep looks a stored file up; the real `stat` unless a test injects a failing one. */
   stat?: (path: string) => Promise<unknown>;
-  /** How a staged file is opened for writing; the real `open` unless a test injects a handle that fails on close. */
+  /** How a file is opened, for writing a staged upload and for reading a stored one; the real `open` unless a test injects a handle that fails on close. */
   openFile?: typeof open;
 }
 
@@ -141,6 +153,7 @@ export class AttachmentService {
     this.timer.unref?.();
   }
 
+  /** Stops the sweep timer. A file being served holds its descriptor only until its response is on its way (`fileOf`). */
   stop(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
@@ -162,6 +175,70 @@ export class AttachmentService {
       .where(eq(taskAttachments.taskId, taskId))
       .orderBy(taskAttachments.createdAt, sql`rowid`)
       .all();
+  }
+
+  /**
+   * The attachment `id` when it is the task `taskId`'s, else undefined: a staged, expired, unknown or foreign id (even
+   * one of the same owner, or of another task on the same runner) is not found, exactly like an id that does not exist.
+   * The one lookup a route may resolve an id with; `pathOf` is called only for what this returned.
+   */
+  inTask(taskId: string, id: string): TaskAttachmentRecord | undefined {
+    return this.deps.db.select().from(taskAttachments).where(and(eq(taskAttachments.taskId, taskId), eq(taskAttachments.id, id))).get();
+  }
+
+  /**
+   * The stored file of a task's attachment, for streaming it to a run of that task. The caller has already
+   * established that `row` belongs to the task (`inTask`). The file is opened once; its size is read from that open
+   * descriptor and once more from the file Bun will send, and a file that is not the recorded size at either read is
+   * not served. The body is that descriptor as `/dev/fd/<fd>` (the kernel's name for an open descriptor, which the
+   * server's runtime must provide: Linux with `/proc`, macOS by default): Bun re-opens the descriptor's file itself,
+   * so the body comes from the file that was checked whatever happens to the path afterwards (a replaced or removed
+   * file cannot slip in, since the descriptor keeps the original one), Bun sends that file's exact size as
+   * `Content-Length` (also
+   * `0`; a body wrapped in a stream would go out `Transfer-Encoding: chunked`, measured on Bun 1.4.4), and Bun opens
+   * and closes the descriptor it reads from on its own, once the body has been sent. Fails when the file is missing or
+   * its size is not the recorded one, with the row's id only, so the error can be logged without naming a path.
+   *
+   * What is guaranteed, and what is not (all measured on Bun 1.4.4): a file that is gone, replaced, or differs from
+   * the record when either size is read is refused. Bun takes `Content-Length` from its own `fstat` of the file when
+   * it starts sending, and nothing can run between that `fstat` and the first byte, so a write that changes the file
+   * in place (the same inode) after the second read and before Bun's own is served with the length Bun then sees, not
+   * the record's. That write needs access to the server's private storage (`0600` files in a `0700` directory), so it
+   * is not something a client can reach; the second read only narrows the window to Bun's own.
+   *
+   * The returned `handle` is the verified descriptor. Bun opens its own one only when it starts sending, which is
+   * after the handler returned and before the next event-loop turn (checked on Bun 1.4.4, also for 30 downloads at
+   * once), so the caller keeps `handle` open until that turn and closes it then: closed earlier, Bun finds no
+   * `/dev/fd/<fd>` and the request fails; closed then or later, it changes nothing of the body. Closing the descriptor
+   * on that turn is what keeps a finished download from holding one (a `Bun.file` bound to the descriptor itself would
+   * be read from it until the body is sent, with no signal when that is).
+   */
+  async fileOf(row: Pick<TaskAttachmentRecord, "id" | "size">): Promise<{ file: BunFile; handle: FileHandle }> {
+    const path = this.pathOf(row.id);
+    let handle: FileHandle;
+    let size: number;
+    try {
+      handle = await this.openFile(path, "r");
+    } catch {
+      throw new AttachmentFileError(row.id, "missing");
+    }
+    try {
+      size = (await handle.stat()).size;
+    } catch {
+      await handle.close().catch(() => {});
+      throw new AttachmentFileError(row.id, "missing");
+    }
+    if (size !== row.size) {
+      await handle.close().catch(() => {});
+      throw new AttachmentFileError(row.id, "size mismatch");
+    }
+    const file = Bun.file(`/dev/fd/${handle.fd}`);
+    // The second read, of the file Bun will send: the same inode, read again right before the response is built.
+    if (file.size !== row.size) {
+      await handle.close().catch(() => {});
+      throw new AttachmentFileError(row.id, "size mismatch");
+    }
+    return { file, handle };
   }
 
   /**

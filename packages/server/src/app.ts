@@ -9,6 +9,7 @@ import { flowRoutes } from "./api/flows";
 import { mcpTokenRoutes } from "./api/mcp-tokens";
 import { modelProfileRoutes } from "./api/model-profiles";
 import { runnerRoutes } from "./api/runners";
+import { runnerAttachmentRoutes } from "./api/runner-attachments";
 import { runRoutes } from "./api/runs";
 import { taskRoutes } from "./api/tasks";
 import { taskAttachmentRoutes } from "./api/task-attachments";
@@ -213,6 +214,9 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/mcp-tokens", mcpTokenRoutes(deps));
   app.route("/api/model-profiles", modelProfileRoutes(deps));
   app.all("/api/*", (c) => c.json({ error: "Not found" }, 404));
+  // A task's attachments for the runner holding one of its runs. Outside `/api/*`, so no session applies: these
+  // take the runner token (`api/runner-attachments.ts`), like the runner WebSocket; before the SPA fallback.
+  app.route("/runner/runs", runnerAttachmentRoutes(deps));
   app.all("/runner/*", (c) => c.json({ error: "Not found" }, 404));
 
   if (deps.config.auth.mode === "github") app.route("/auth", oauthRoutes(deps));
