@@ -1,6 +1,7 @@
 // Matrix room bridge (issue #66): a bot that relays task chats into Matrix rooms and takes commands and messages
 // from there. Rooms are bound to tasks (`matrix_rooms`); manager replies and status changes of a task go to every
-// room bound to it, and plain text in a bound room becomes a user message of the task. Only `allowedUsers` count.
+// room bound to it, and plain text in a bound room becomes a user message of the task. One room may show the assistant's
+// chat instead (`matrix-assistant.ts`). Only `allowedUsers` count.
 import {
   CreateTaskBody,
   INTERVENTION_MESSAGE_ISSUE,
@@ -25,6 +26,7 @@ import type { AppDeps } from "./deps";
 import { errorText, MatrixClient, MatrixError, type MatrixInvite, type MatrixMessage, reconnectDelayMs } from "./matrix-client";
 import { safeSlice } from "./github/sanitize";
 import { type Clock, MatrixDashboard, SYSTEM_CLOCK } from "./matrix-dashboard";
+import { MatrixAssistant, TYPING_TIMEOUT_MS } from "./matrix-assistant";
 import { runOverviews, taskOverviews, taskRunStates } from "./matrix-data";
 import { createdWith, MatrixDrafts, matrixTaskOwner, NO_TASK_SETTINGS } from "./matrix-draft";
 import { balanceFences, type Block, joinChunks, type MessageChunk, richChunks, type RichText, sendChunks, type Span } from "./matrix-format";
@@ -58,7 +60,9 @@ import {
   taskSelector,
   tasksView,
   toolCallText,
+  usage,
   utcTime,
+  withoutCardMark,
 } from "./matrix-view";
 import type { OpenRequest } from "./manager";
 import { type OpError, opErrorMessage } from "./ops";
@@ -159,6 +163,8 @@ function firstLine(text: string): string {
   return text.trim().split("\n")[0] ?? "";
 }
 
+/** What a room followed before it was bound to a task. */
+type Previous = { task: string | undefined; assistant: boolean };
 type Resolved = { task: TaskRecord } | { error: RichText };
 /** A resolved `[task/]run` argument; `ref` is how replies name the run (task part only outside the task's rooms). */
 type ResolvedRun = { task: TaskRecord; run: RunRecord; ref: string } | { error: RichText };
@@ -240,24 +246,32 @@ function splitFirst(arg: string): [string, string] {
 }
 
 /** A choice by 1-based number, id or label (case-insensitive, also copied as the bot shows it), as `!pick` and `!continue` take it. */
-function matchChoice<C extends Choice>(choices: C[], arg: string): C | undefined {
+function matchChoice<C extends Choice>(choices: C[], arg: string, assistantRoom = false): C | undefined {
   const n = /^\d+$/.test(arg) ? Number(arg) : NaN;
   const lower = arg.toLowerCase();
-  // Two long labels can look the same once cut: then neither is meant for sure.
-  const shown = choices.filter((c) => isShownLabel(c.label, arg));
-  return (
-    (n >= 1 && n <= choices.length ? choices[n - 1] : undefined) ??
-    choices.find((c) => c.id === lower) ??
-    choices.find((c) => c.label.toLowerCase() === lower) ??
-    (shown.length === 1 ? shown[0] : undefined)
-  );
+  const byRef = (n >= 1 && n <= choices.length ? choices[n - 1] : undefined) ?? choices.find((c) => c.id === lower);
+  if (byRef) return byRef;
+  if (!assistantRoom) {
+    const exact = choices.find((c) => c.label.toLowerCase() === lower);
+    if (exact) return exact;
+  }
+  // An exact raw label must not win over another choice displayed with that label in the assistant's room.
+  const shown = choices.filter((c) => isShownLabel(c.label, arg, assistantRoom) || (assistantRoom && c.label.toLowerCase() === lower));
+  return shown.length === 1 ? shown[0] : undefined;
 }
 
 const taskName = (task: { title: string }): Span => ({ bold: safe(task.title, TASK_TITLE_MAX) });
-const usage = (command: string): RichText => line("Usage: ", code(command));
 const NOT_BOUND: RichText = [
   [["This room does not follow a task yet."], [code("!tasks"), " lists the tasks, ", code("!use <n>"), " follows one here."]],
 ];
+
+const NO_TASK: Span[] = ["This room shows the assistant's chat, so it has no task of its own."];
+const NO_TASK_HERE: Block = [
+  NO_TASK,
+  ["Name the task in the command, as ", code("!tasks"), " lists them, or follow one here instead with ", code("!use <n>"), "."],
+];
+/** For commands that take no task. */
+const FOLLOW_ONE: Block = [NO_TASK, ["To follow one here instead, send ", code("!use <n>"), " with its number in ", code("!tasks"), "."]];
 
 /** Why the task did not take a message or an answer. */
 const postError = (task: TaskRecord, err: TaskError): string | RichText =>
@@ -275,6 +289,8 @@ export class MatrixService {
   private readonly client: MatrixClient | null;
   private readonly allowed: Set<string>;
   private botUserId: string | undefined;
+  /** Whether `botUserId` is what the homeserver says, or there is no use in asking again. */
+  private identified = false;
   private abort: AbortController | null = null;
   /** One task stream subscription per task with at least one bound room. */
   private readonly subs = new Map<string, () => void>();
@@ -295,6 +311,9 @@ export class MatrixService {
   private readonly retryMs: number;
   private readonly clock: Clock;
   private readonly drafts: MatrixDrafts;
+  private readonly assistant: MatrixAssistant;
+  /** Typing notices, one after the other: a late "is typing" must not follow the one that clears it. */
+  private typingChain: Promise<void> = Promise.resolve();
   private readonly dashboard: MatrixDashboard | null;
 
   /**
@@ -319,13 +338,27 @@ export class MatrixService {
     this.retryMs = opts.retryMs ?? BACKOFF_MIN_MS;
     this.clock = opts.clock ?? SYSTEM_CLOCK;
     this.drafts = new MatrixDrafts(deps);
+    this.assistant = new MatrixAssistant(
+      deps,
+      {
+        reply: (roomId, text, canSend) => this.reply(roomId, text, canSend),
+        enqueue: (roomId, job) => this.enqueue(roomId, job),
+        // Without a client nothing starts the bridge, so nothing is ever posted.
+        send: (roomId, message, txnId, canSend) => this.sendWithRetry(this.client!, roomId, () => message, txnId, canSend),
+        typing: (roomId, typing) => this.typing(roomId, typing),
+      },
+      this.clock,
+      // The backoff of sends has grown to its cap by then.
+      Math.min(this.retryMs * 2 ** SEND_ATTEMPTS, BACKOFF_MAX_MS),
+    );
     const client = this.client;
     this.dashboard = client
       ? new MatrixDashboard(
           deps,
           {
-            post: (roomId, message, txnId) => client.sendText(roomId, { ...message, notice: true }, { txnId, signal: this.abort?.signal }),
-            edit: ({ roomId, eventId }, message) => client.sendText(roomId, { ...message, notice: true, replaces: eventId }, { signal: this.abort?.signal }),
+            post: (roomId, message, txnId) => client.sendText(roomId, { ...this.unmarked(roomId, message), notice: true }, { txnId, signal: this.abort?.signal }),
+            edit: ({ roomId, eventId }, message) =>
+              client.sendText(roomId, { ...this.unmarked(roomId, message), notice: true, replaces: eventId }, { signal: this.abort?.signal }),
           },
           this.clock,
         )
@@ -345,6 +378,7 @@ export class MatrixService {
 
   stop(): void {
     this.abort?.abort();
+    this.assistant.stop();
     this.abort = null;
     this.dashboard?.stop();
     for (const unsubscribe of this.subs.values()) unsubscribe();
@@ -369,6 +403,7 @@ export class MatrixService {
       if (signal.aborted) return;
       try {
         this.botUserId = await client.whoami(signal);
+        this.identified = true;
       } catch (err) {
         if (signal.aborted) return;
         await failed("whoami", err);
@@ -378,24 +413,35 @@ export class MatrixService {
     if (signal.aborted) return;
     backoff = BACKOFF_MIN_MS;
     this.restoreBindings();
+    this.assistant.restore();
     this.loadPendingJoins();
     this.dashboard?.start();
     let since = this.getState(SYNC_SINCE);
     while (!signal.aborted) {
       try {
+        if (!this.identified) await this.checkUserId(client, signal);
         await this.retryDueJoins();
         // The first sync ever only joins pending invites: replaying the rooms' history would re-send old messages.
         const initial = since === undefined;
         const res = await client.sync({ ...(initial ? {} : { since }), timeoutMs: initial ? 0 : this.syncTimeoutMs(), signal });
-        if (!res) return;
+        // Once stopped, nothing more is handled and `sync_since` stays: the rest of the batch comes again after the next start.
+        if (!res || signal.aborted) return;
+        this.assistant.checkOwner();
         // A join failing for a retryable reason is saved as pending here, before `sync_since` moves past its invite.
-        for (const invite of res.invites) await this.handleInvite(invite);
+        for (const invite of res.invites) {
+          await this.handleInvite(invite);
+          if (signal.aborted) return;
+        }
         for (const { roomId, eventId } of res.redacted) this.dashboard?.redacted(roomId, eventId);
         if (!initial) {
           for (const roomId of res.truncated) {
             this.reply(roomId, "I was offline for a long time and missed the oldest messages here; resend anything still needed.");
+            this.assistant.timelineGap(roomId);
           }
-          for (const message of res.messages) await this.handleMessage(message);
+          for (const message of res.messages) {
+            await this.handleMessage(message);
+            if (signal.aborted) return;
+          }
         }
         // Stored only after the batch is handled: a crash mid-batch redelivers it rather than losing it. Events handled
         // before the crash are recorded (`markProcessed`), so the redelivery skips them.
@@ -408,6 +454,25 @@ export class MatrixService {
         if (signal.aborted) return;
         await failed("sync", err);
       }
+    }
+  }
+
+  /**
+   * Replaces a configured `userId` that is not the account's: with it the bot would not know its own messages. The bot
+   * works without an answer too; after a failure that may pass, the next round asks again.
+   */
+  private async checkUserId(client: MatrixClient, signal: AbortSignal): Promise<void> {
+    try {
+      const id = await client.whoami(signal);
+      if (id !== this.botUserId) {
+        console.warn(`[matrix] matrix.userId is ${this.botUserId}, but the access token belongs to ${id}: using ${id}. Correct the setting or remove it.`);
+      }
+      this.botUserId = id;
+      this.identified = true;
+    } catch (err) {
+      if (signal.aborted) return;
+      console.warn(`[matrix] checking matrix.userId failed: ${errorText(err)}`);
+      this.identified = !isRetryable(err);
     }
   }
 
@@ -532,10 +597,12 @@ export class MatrixService {
    * with a reply saying so), so one bad message cannot stall the bot.
    */
   async handleMessage(m: MatrixMessage): Promise<void> {
-    if (m.sender === this.botUserId || !this.allowed.has(m.sender)) return;
+    if (m.sender === this.botUserId) return this.assistant.echoed(m.roomId, m.eventId);
+    if (!this.allowed.has(m.sender)) return;
     if (this.isProcessed(m.roomId, m.eventId)) return;
     const text = m.body.trim();
     if (text === "") return;
+    this.assistant.checkOwner();
     const key = eventKey(m.roomId, m.eventId);
     try {
       const cmd = /^!(\S+)\s*([\s\S]*)$/.exec(text);
@@ -576,19 +643,30 @@ export class MatrixService {
       case "history": {
         if (arg !== "" && !/^[1-9]\d*$/.test(arg)) return this.reply(roomId, usage("!history [seq]"));
         const task = this.boundTask(roomId);
-        if (!task) return this.reply(roomId, NOT_BOUND);
+        if (!task) return this.reply(roomId, this.noTask(roomId, FOLLOW_ONE));
         const messages = this.deps.tasks.messages(task.id);
         const page = historyPage(task, messages, arg === "" ? undefined : Number(arg));
         return this.reply(roomId, page ?? line(taskName(task), " has no messages yet."));
       }
       case "leave": {
+        const ended = this.assistant.hasEnded(roomId);
+        const shown = this.deps.db.transaction((tx) => {
+          const released = this.assistant.release(tx, roomId);
+          if (released || ended) this.markProcessed(tx, roomId, eventId);
+          return released;
+        });
+        if (shown) {
+          this.assistant.released(roomId);
+          return this.reply(roomId, "This room no longer shows the assistant's chat. The chat itself goes on in the web UI.");
+        }
+        if (ended) return this.reply(roomId, "This room follows nothing now.");
         const task = this.boundTask(roomId);
         if (!task) return this.reply(roomId, "This room does not follow a task.");
         this.unbind(roomId);
         return this.reply(roomId, line("This room no longer follows ", taskName(task), "."));
       }
       case "new":
-        return this.reply(roomId, this.drafts.open(roomId, arg, this.boundTask(roomId)?.title, (tx) => this.markProcessed(tx, roomId, eventId)));
+        return this.reply(roomId, this.drafts.open(roomId, arg, this.assistant.follows(roomId) ? "assistant" : this.boundTask(roomId), (tx) => this.markProcessed(tx, roomId, eventId)));
       case "skip":
         return this.reply(roomId, this.drafts.skip(roomId, (tx) => this.markProcessed(tx, roomId, eventId)));
       case "back":
@@ -611,7 +689,21 @@ export class MatrixService {
           this.reply(roomId, line(`${icon} `, taskName(task), ` is ${word}${status === "active" ? " again" : ""}.`));
         });
       }
+      case "assistant":
+        return this.openAssistant(roomId, eventId, arg);
+      case "confirm":
+      case "reject":
+        return this.assistant.decide(roomId, name, arg, (tx) => this.markProcessed(tx, roomId, eventId));
+      case "newchat":
+        return this.assistant.newChat(roomId, arg, (tx) => this.markProcessed(tx, roomId, eventId));
+      case "stopreply":
+        return this.assistant.stopReply(roomId, (tx) => this.markProcessed(tx, roomId, eventId));
+      case "model":
+        return this.assistant.model(roomId, arg);
       case "stop":
+        if (arg === "" && this.assistant.follows(roomId)) {
+          return this.reply(roomId, [NO_TASK_HERE, [["To stop the assistant's reply, send ", code("!stopreply"), "."]]]);
+        }
         return this.withTask(roomId, arg, (task) => {
           const run = this.deps.tasks.liveManagerRun(task);
           if (!run) return this.reply(roomId, line("The manager of ", taskName(task), " is not running."));
@@ -662,6 +754,7 @@ export class MatrixService {
   private plainText(roomId: string, eventId: string, text: string): void {
     const answered = this.drafts.answer(roomId, text, (tx) => this.markProcessed(tx, roomId, eventId));
     if (answered !== null) return this.reply(roomId, answered);
+    if (this.assistant.follows(roomId)) return this.assistant.say(roomId, text, (tx) => this.markProcessed(tx, roomId, eventId));
     const task = this.boundTask(roomId);
     if (task) {
       const body = PostTaskMessageBody.safeParse({ text });
@@ -676,8 +769,26 @@ export class MatrixService {
       }
       return;
     }
+    if (this.assistant.hasEnded(roomId)) return this.assistant.refuse(roomId);
     if (this.cfg?.taskSettings) return this.createTask(roomId, eventId, text);
     this.reply(roomId, [...NOT_BOUND, [[NO_TASK_SETTINGS]]]);
+  }
+
+  /** `!assistant`: binds the room to the assistant's chat, in place of a task. */
+  private openAssistant(roomId: string, eventId: string, arg: string): void {
+    if (arg !== "") return this.reply(roomId, usage("!assistant"));
+    if (this.assistant.follows(roomId)) return this.assistant.show(roomId);
+    const task = this.boundTask(roomId);
+    const bound = this.assistant.bind(roomId, { task: task?.title, draft: this.drafts.isOpen(roomId) }, (tx) => {
+      this.markProcessed(tx, roomId, eventId);
+      tx.delete(matrixRooms).where(eq(matrixRooms.roomId, roomId)).run();
+    });
+    if (bound && task) this.release(task.id);
+  }
+
+  /** Why a command about the room's task has none; `advice` for the assistant's room. */
+  private noTask(roomId: string, advice = NO_TASK_HERE): RichText {
+    return this.assistant.follows(roomId) ? [advice] : NOT_BOUND;
   }
 
   /** `!create`: the draft goes in the transaction that stores its task, so neither a crash nor an error loses it. */
@@ -711,7 +822,7 @@ export class MatrixService {
 
   /** Creates the task, binds the room to it and confirms with `details`; `inTx` commits with the task. */
   private storeTask(roomId: string, eventId: string, body: CreateTaskBody, details: Block, inTx?: (tx: Tx) => void): void {
-    let prev: string | undefined;
+    let prev: Previous = { task: undefined, assistant: false };
     // No mute needed: nothing is subscribed to a task that does not exist yet. The event record and the room's
     // binding commit with the task, so a crash leaves neither a duplicate task nor an unbound one.
     const { id } = this.deps.tasks.create(body, matrixTaskOwner(this.deps.config), {
@@ -726,7 +837,7 @@ export class MatrixService {
 
   private pick(roomId: string, eventId: string, arg: string): void {
     const task = this.boundTask(roomId);
-    if (!task) return this.reply(roomId, NOT_BOUND);
+    if (!task) return this.reply(roomId, this.noTask(roomId, FOLLOW_ONE));
     const messages = this.deps.tasks.messages(task.id);
     const q = openQuestion(messages);
     if (!q?.choices) return this.reply(roomId, "The manager has no open question. Just write here to send it a message.");
@@ -822,7 +933,7 @@ export class MatrixService {
         if (pick !== "") return this.reply(roomId, line("This run has no choices. Let it go on with ", code(`!continue ${at}`), "."));
         return this.answerGate(roomId, run, ref, gate, { action: "continue" }, line("Continued run ", code(ref), "."));
       }
-      const choice = pick === "" ? undefined : matchChoice(choices, pick);
+      const choice = pick === "" ? undefined : matchChoice(choices, pick, this.assistant.follows(roomId));
       if (!choice) {
         const why = pick === "" ? "This run needs a choice." : "There is no such choice.";
         return this.reply(roomId, [[[why], ...choiceLines(choices), ["Continue: ", code(`!continue ${at} <n>`)]]]);
@@ -1013,7 +1124,7 @@ export class MatrixService {
       roomId,
       dashboard.open(
         roomId,
-        (message, txnId) => this.sendWithRetry(client, roomId, () => ({ ...message(), notice: true }), txnId),
+        (message, txnId) => this.sendWithRetry(client, roomId, () => ({ ...this.unmarked(roomId, message()), notice: true }), txnId),
         (tx) => this.markProcessed(tx, roomId, eventId),
       ),
     );
@@ -1043,7 +1154,7 @@ export class MatrixService {
   private resolveTask(roomId: string, arg: string): Resolved {
     if (arg === "") {
       const task = this.boundTask(roomId);
-      return task ? { task } : { error: NOT_BOUND };
+      return task ? { task } : { error: this.noTask(roomId) };
     }
     if (/^\d+$/.test(arg)) {
       const id = this.listings.get(roomId)?.[Number(arg) - 1];
@@ -1092,29 +1203,32 @@ export class MatrixService {
     this.bound(roomId, taskId, prev);
   }
 
-  /** Stores the binding; returns the task the room was bound to before, if any. */
-  private writeBinding(tx: Tx, roomId: string, taskId: string): string | undefined {
-    const prev = tx.select().from(matrixRooms).where(eq(matrixRooms.roomId, roomId)).get()?.taskId;
+  /** Stores the binding; returns what the room followed before. */
+  private writeBinding(tx: Tx, roomId: string, taskId: string): Previous {
+    const assistant = this.assistant.release(tx, roomId);
+    const task = tx.select().from(matrixRooms).where(eq(matrixRooms.roomId, roomId)).get()?.taskId;
     const now = Date.now();
     tx.insert(matrixRooms)
       .values({ roomId, taskId, createdAt: now, updatedAt: now })
       .onConflictDoUpdate({ target: matrixRooms.roomId, set: { taskId, updatedAt: now } })
       .run();
-    return prev;
+    return { task, assistant };
   }
 
   /** After a stored binding: moves the subscriptions over and confirms in the room; `created`: lines about a new task. */
-  private bound(roomId: string, taskId: string, prev: string | undefined, created?: Block): void {
-    if (prev !== undefined && prev !== taskId) this.release(prev);
+  private bound(roomId: string, taskId: string, prev: Previous, created?: Block): void {
+    if (prev.task !== undefined && prev.task !== taskId) this.release(prev.task);
+    if (prev.assistant) this.assistant.released(roomId);
     this.subscribe(taskId);
     const task = this.deps.tasks.get(taskId);
     const title = task?.title ?? taskId;
     const id = code(shortTaskId(taskId));
-    const next: Span[][] = [];
+    const next: Span[][] = prev.assistant ? [["It no longer shows the assistant's chat. ", code("!assistant"), " brings that back."]] : [];
+    const said = next.length;
     if (task?.status === "archived") next.push(["The task is archived. Send ", code("!reopen"), " before you write to its manager."]);
     if (this.drafts.isOpen(roomId)) {
       next.push(["A draft of a new task is open here: what you write answers its questions until ", code("!create"), " or ", code("!discard"), "."]);
-    } else if (next.length === 0) next.push(["What you write here goes to its manager."]);
+    } else if (next.length === said) next.push(["What you write here goes to its manager."]);
     const head: Span[] = created
       ? [`Created task "${safe(title, TASK_TITLE_MAX)}" · id `, id, ". This room follows it now."]
       : ["This room now follows ", taskName({ title }), " · id ", id];
@@ -1219,18 +1333,39 @@ export class MatrixService {
   }
 
   /** Bot answers to commands are notices: clients and other bots must not answer them. */
-  private reply(roomId: string, text: string | RichText): void {
-    this.post(roomId, typeof text === "string" ? sendChunks(text) : richChunks(text), true);
+  private reply(roomId: string, text: string | RichText, canSend?: () => boolean): void {
+    this.post(roomId, typeof text === "string" ? sendChunks(text) : richChunks(text), true, canSend);
   }
 
-  private post(roomId: string, chunks: readonly MessageChunk[], notice: boolean): void {
+  private post(roomId: string, chunks: readonly MessageChunk[], notice: boolean, canSend?: () => boolean): void {
     const client = this.client;
     if (!client) return;
     for (const chunk of chunks) {
       // One transaction id per chunk, kept across its retries.
       const txnId = ulid();
-      this.enqueue(roomId, () => this.sendWithRetry(client, roomId, () => ({ ...chunk, notice }), txnId));
+      this.enqueue(roomId, () => this.sendWithRetry(client, roomId, () => ({ ...this.unmarked(roomId, chunk), notice }), txnId, canSend));
     }
+  }
+
+  /**
+   * `message` as `roomId` may show it: in the assistant's room only its action cards have their mark (`matrix-assistant.ts`
+   * sends those). Asked right before a send, since the room may have become the assistant's while the message waited.
+   */
+  private unmarked(roomId: string, message: MessageChunk): MessageChunk {
+    return this.assistant.follows(roomId) ? withoutCardMark([message])[0]! : message;
+  }
+
+  /** Only a hint, so it waits for no queue and is not retried. */
+  private typing(roomId: string, typing: boolean): void {
+    const { client, botUserId } = this;
+    if (!client || botUserId === undefined) return;
+    const signal = this.abort?.signal;
+    this.typingChain = this.typingChain
+      .then(() => (signal?.aborted ? undefined : client.typing(roomId, botUserId, typing, TYPING_TIMEOUT_MS, signal)))
+      .catch((err: unknown) => {
+        if (err instanceof MatrixError && err.status === 429) this.dashboard?.limited(reconnectDelayMs(err, this.retryMs));
+        if (!signal?.aborted) console.warn(`[matrix] typing notice in ${roomId} failed: ${errorText(err)}`);
+      });
   }
 
   /**
@@ -1240,15 +1375,19 @@ export class MatrixService {
    * `msg` is asked for the message at every try. Returns the id of the sent event. A 429 also holds back the
    * dashboard's edits: the limit is the bot's.
    */
+  private sendWithRetry(client: MatrixClient, roomId: string, msg: () => MessageChunk & { notice: boolean }, txnId: string): Promise<string>;
+  private sendWithRetry(client: MatrixClient, roomId: string, msg: () => MessageChunk & { notice: boolean }, txnId: string, canSend: (() => boolean) | undefined): Promise<string | undefined>;
   private async sendWithRetry(
     client: MatrixClient,
     roomId: string,
-    msg: () => { body: string; html: string; notice: boolean },
+    msg: () => MessageChunk & { notice: boolean },
     txnId: string,
-  ): Promise<string> {
+    canSend?: () => boolean,
+  ): Promise<string | undefined> {
     const signal = this.abort?.signal;
     let backoff = this.retryMs;
     for (let attempt = 1; ; attempt++) {
+      if (canSend && !canSend()) return undefined;
       try {
         return await client.sendText(roomId, msg(), { txnId, signal });
       } catch (err) {

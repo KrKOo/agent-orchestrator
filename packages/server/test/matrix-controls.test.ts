@@ -282,6 +282,29 @@ describe("Matrix run controls", () => {
     ]);
   });
 
+  test("only the assistant room uses substituted choice labels, and ambiguous labels never select a choice", async () => {
+    const { say, emit, link } = world();
+    const hand = { id: "pg", label: "✋ Go" };
+    emit("intervention.request", { ...GATE, choices: [hand, { id: "lite", label: "Stay" }] }, "gate");
+
+    expect((await say(`!continue ${SHORT} □ Go`))[0]).toContain("no such choice");
+    await say(`!continue ${SHORT} ✋ Go`);
+    expect(link.of("intervention.respond").map((m) => m.choice)).toEqual(["pg"]);
+
+    await say("!assistant", ALICE, OTHER_ROOM);
+    const command = `!continue ${TASK}/${SHORT}`;
+    expect((await say(command, ALICE, OTHER_ROOM))[0]).toContain("1. □ Go (pg)");
+    await say(`${command} □ Go`, ALICE, OTHER_ROOM);
+    expect(link.of("intervention.respond").map((m) => m.choice)).toEqual(["pg", "pg"]);
+
+    emit("intervention.request", { ...GATE, requestId: "gate2", choices: [hand, { id: "lite", label: "□ Go" }] }, "gate");
+    expect((await say(`${command} □ Go`, ALICE, OTHER_ROOM))[0]).toContain("no such choice");
+    expect(link.of("intervention.respond")).toHaveLength(2);
+    await say(`${command} 1`, ALICE, OTHER_ROOM);
+    await say(`${command} lite`, ALICE, OTHER_ROOM);
+    expect(link.of("intervention.respond").slice(2).map((m) => m.choice)).toEqual(["pg", "lite"]);
+  });
+
   test("!repeat only on ask-loop gates", async () => {
     const { say, emit, link } = world();
     emit("intervention.request", { requestId: "gate2", message: "Ok?", sessions: [] }, "plain");

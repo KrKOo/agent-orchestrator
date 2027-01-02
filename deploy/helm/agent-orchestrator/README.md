@@ -107,6 +107,19 @@ Secret from values instead (they then live in the Helm release).
 `session-secret`; a `matrix` block takes its `accessToken` from `matrix-access-token` (`ORCH_MATRIX_ACCESS_TOKEN`),
 a `gitea` block its `token` from `gitea-token` (`ORCH_GITEA_TOKEN`).
 
+`server.config.matrix` (`homeserverUrl`, `allowedUsers`, …) runs the Matrix bot; its settings and commands are in the main
+README, "Matrix control". To use the assistant from a room with `auth.mode: github`, set `assistantUser` to the GitHub login
+whose assistant it is. Everyone in `allowedUsers` acts as that user in the room:
+
+```yaml
+server:
+  config:
+    matrix:
+      homeserverUrl: https://matrix.example.com
+      allowedUsers: ["@you:example.com"]
+      assistantUser: octocat
+```
+
 `server.config.gitea` (`url`, `org`) names the one Gitea organization the server accepts workspaces from. It is
 independent of the top-level `gitea.*` values, which deploy an instance: set it by hand for that instance too. One `url`
 is meant for the server, the runners and the user's browser, so use the browser-facing address (the Ingress), reachable

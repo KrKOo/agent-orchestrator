@@ -1,5 +1,6 @@
 import type { AppDeps } from "../src/deps";
 import type { MatrixService } from "../src/matrix";
+import type { Clock } from "../src/matrix-dashboard";
 import { testDeps } from "./helpers";
 
 export const ALICE = "@alice:ex.org";
@@ -58,4 +59,41 @@ export function setup(matrix: Record<string, unknown> = {}, config: Record<strin
     return hs.sent.slice(before).map((s) => s.body);
   };
   return { deps, svc, sent: hs.sent, say };
+}
+
+/** Lets everything that waits for no timer finish. */
+export async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+export class FakeClock implements Clock {
+  private t = 0;
+  private wall = Date.now();
+  private timers: { at: number; fn: () => void }[] = [];
+  now = (): number => this.wall + this.t;
+  monotonic = (): number => this.t;
+  /** Sets the host's clock, as a time correction does; timers go on. */
+  shift(ms: number): void {
+    this.wall += ms;
+  }
+  after(ms: number, fn: () => void): () => void {
+    const timer = { at: this.t + ms, fn };
+    this.timers.push(timer);
+    return () => void (this.timers = this.timers.filter((x) => x !== timer));
+  }
+  get pending(): number {
+    return this.timers.length;
+  }
+  async advance(ms: number): Promise<void> {
+    const end = this.t + ms;
+    for (;;) {
+      await settle();
+      const next = this.timers.filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      this.timers = this.timers.filter((x) => x !== next);
+      this.t = Math.max(this.t, next.at);
+      next.fn();
+    }
+    this.t = end;
+  }
 }

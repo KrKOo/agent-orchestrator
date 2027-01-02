@@ -18,7 +18,7 @@ import {
   TASK_MESSAGE_MAX,
   wrapUntrustedData,
 } from "@orch/protocol";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, max, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, max, type SQL, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { userFitsAuth } from "../auth/users";
 import { insertRun } from "../createRun";
@@ -59,6 +59,11 @@ type User = MeResponse["user"];
 type NewMessage = Pick<AssistantMessage, "role" | "text" | "channel" | "page" | "actionId">;
 
 export type AssistantSubscriber = (item: AssistantStreamItem) => void;
+
+/** `inTx` commits with the change it belongs to, and does not run when there is none: a channel's record of the event that asked for it. */
+export interface AssistantWriteOptions {
+  inTx?: (tx: Tx) => void;
+}
 
 /**
  * An expected failure. `not_found` also covers what belongs to somebody else; `ended`: the conversation is read-only;
@@ -189,7 +194,7 @@ export class AssistantService {
   }
 
   /** "New chat": ends the open conversation with its run and its waiting actions, and starts a fresh one. */
-  newConversation(userId: string | null): AssistantDetail {
+  newConversation(userId: string | null, { inTx }: AssistantWriteOptions = {}): AssistantDetail {
     const previous = this.open(userId);
     const now = this.now();
     const { conversation, expired } = this.db.transaction((tx) => {
@@ -203,6 +208,7 @@ export class AssistantService {
           .returning()
           .all();
       }
+      inTx?.(tx);
       return { conversation: this.create(tx, userId), expired };
     });
     if (previous) {
@@ -214,6 +220,17 @@ export class AssistantService {
       this.publishState(ended);
     }
     return this.detailOf(conversation);
+  }
+
+  /** The conversation that "New chat" started after `id`, which has ended. By insertion: two can have the same time. */
+  successor(userId: string | null, id: string): string {
+    this.owned(userId, id);
+    return this.db
+      .select({ id: assistantConversations.id })
+      .from(assistantConversations)
+      .where(and(ownedBy(userId), sql`rowid > (select rowid from ${assistantConversations} where id = ${id})`))
+      .orderBy(asc(sql`rowid`))
+      .get()!.id;
   }
 
   /** Switches the model: a live run at once, later runs and conversations too. */
@@ -407,12 +424,24 @@ export class AssistantService {
     if (reason !== null) return { state: "unavailable", reason };
     const run = this.liveRun(conversation.id);
     if (!run) return { state: "idle" };
+    return this.activity(conversation, run);
+  }
+
+  /** What the live `run` is doing, whether or not its runner is connected. */
+  private activity(conversation: ConversationRecord, run: RunRecord): AssistantState {
     const tool = this.tools.get(run.id)?.at(-1);
     const waiting = this.needsAnswer(conversation.id, this.inbox(conversation));
     if (this.turns.has(run.id) || tool !== undefined || (waiting && this.takesTurns(run.id))) {
       return { state: "working", ...(tool === undefined ? {} : { tool }) };
     }
     return { state: waiting ? "starting" : "idle" };
+  }
+
+  /** Whether a live run still owes an answer: what `stop` and "New chat" would end. The state hides it while its runner is away. */
+  isAnswering(userId: string | null, id: string): boolean {
+    const conversation = this.owned(userId, id);
+    const run = this.liveRun(id);
+    return run !== undefined && this.activity(conversation, run).state !== "idle";
   }
 
   /** Whether the run's agent is up. The run itself is `running` before its sandbox is made; its step starts after that. */
@@ -453,11 +482,15 @@ export class AssistantService {
   // ---- Messages and the inbox -----------------------------------------------------------------------
 
   /** Stores a user message and hands it to the assistant; refused when no runner could answer it. */
-  post(userId: string | null, id: string, message: { text: string; channel: AssistantChannel; page?: string }): AssistantMessage {
+  post(userId: string | null, id: string, message: { text: string; channel: AssistantChannel; page?: string }, { inTx }: AssistantWriteOptions = {}): AssistantMessage {
     const conversation = this.writable(userId, id);
     const reason = this.unavailable(conversation);
     if (reason !== null) throw new AssistantError("unavailable", reason);
-    const stored = this.append(id, { role: "user", ...message });
+    const stored = this.db.transaction((tx) => {
+      inTx?.(tx);
+      return this.insertMessage(tx, id, { role: "user", ...message });
+    });
+    this.publish(id, { t: "message", message: stored });
     this.deliver(this.get(id)!, { byUser: true });
     return stored;
   }
@@ -467,7 +500,7 @@ export class AssistantService {
    * message, and what the assistant has not read comes with that as context. Outcomes of actions it has not read stay in
    * its inbox.
    */
-  stop(userId: string | null, id: string): void {
+  stop(userId: string | null, id: string, { inTx }: AssistantWriteOptions = {}): void {
     const conversation = this.writable(userId, id);
     const run = this.liveRun(id);
     if (!run) return;
@@ -481,6 +514,7 @@ export class AssistantService {
     const briefedSeq = conversation.sentStop?.briefedSeq ?? conversation.stoppedSeq;
     const sentStop = run.runnerId === null ? null : { stopId, ackedSeq: conversation.inboxAckedSeq, briefedSeq };
     this.db.transaction((tx) => {
+      inTx?.(tx);
       tx.update(assistantConversations).set({ stoppedSeq: upToSeq, sentStop }).where(eq(assistantConversations.id, id)).run();
       // For the briefs of later runs: once the inbox position has passed these, nothing else tells them from answered ones.
       tx.update(assistantMessages)
@@ -830,15 +864,15 @@ export class AssistantService {
    * returned as it is. Nothing runs when the state the card was based on changed since: the user agreed to what it says.
    * This check, the claim and the start of the tool are one synchronous block.
    */
-  confirm(userId: string | null, id: string, actionId: string): AssistantAction {
+  confirm(userId: string | null, id: string, actionId: string, { inTx }: AssistantWriteOptions = {}): AssistantAction {
     const action = this.action(userId, id, actionId);
     const user = this.actingUser(this.get(id)!);
     if (user === undefined) throw new AssistantError("not_found", "Conversation not found");
     if (action.status === "pending" && action.expiresAt > this.now() && !basisHolds({ deps: this.deps, user }, action.tool, action.args, action.basis)) {
       const text = "The user confirmed this action, but what it would change had changed since it was proposed. It was not run. Look at the current state and propose it again if it still fits.";
-      this.settle(actionId, "pending", { status: "outdated", decidedAt: this.now() }, text);
+      this.settle(actionId, "pending", { status: "outdated", decidedAt: this.now() }, text, inTx);
     }
-    const claimed = this.claim(actionId);
+    const claimed = this.claim(actionId, inTx);
     if (!claimed) {
       this.expireOverdue();
       const now = this.action(userId, id, actionId);
@@ -854,27 +888,31 @@ export class AssistantService {
    * `pending` → `running`. Synced to disk before anything runs: with the database's `synchronous = NORMAL`, a power loss
    * could take back the claim of an action that already had its effect, and it could be confirmed again.
    */
-  private claim(actionId: string): ActionRecord | undefined {
+  private claim(actionId: string, inTx?: (tx: Tx) => void): ActionRecord | undefined {
     const now = this.now();
     const { $client } = this.db;
     $client.run("PRAGMA synchronous = FULL");
     try {
-      return this.db
-        .update(assistantActions)
-        .set({ status: "running", decidedAt: now })
-        .where(
-          and(
-            eq(assistantActions.id, actionId),
-            eq(assistantActions.status, "pending"),
-            gt(assistantActions.expiresAt, now),
-            inArray(
-              assistantActions.conversationId,
-              this.db.select({ id: assistantConversations.id }).from(assistantConversations).where(isNull(assistantConversations.endedAt)),
+      return this.db.transaction((tx) => {
+        const claimed = tx
+          .update(assistantActions)
+          .set({ status: "running", decidedAt: now })
+          .where(
+            and(
+              eq(assistantActions.id, actionId),
+              eq(assistantActions.status, "pending"),
+              gt(assistantActions.expiresAt, now),
+              inArray(
+                assistantActions.conversationId,
+                tx.select({ id: assistantConversations.id }).from(assistantConversations).where(isNull(assistantConversations.endedAt)),
+              ),
             ),
-          ),
-        )
-        .returning()
-        .get();
+          )
+          .returning()
+          .get();
+        if (claimed) inTx?.(tx);
+        return claimed;
+      });
     } finally {
       $client.run("PRAGMA synchronous = NORMAL");
     }
@@ -888,11 +926,11 @@ export class AssistantService {
     this.settle(action.id, "running", { status, result, finishedAt: this.now() }, `The user confirmed this action and it ${status}. ${out.ok ? "Result" : "Error"}:\n${wrapUntrustedData(result)}`);
   }
 
-  reject(userId: string | null, id: string, actionId: string): AssistantAction {
+  reject(userId: string | null, id: string, actionId: string, { inTx }: AssistantWriteOptions = {}): AssistantAction {
     this.writable(userId, id);
     this.action(userId, id, actionId);
     this.expireOverdue();
-    const rejected = this.settle(actionId, "pending", { status: "rejected", decidedAt: this.now() }, "The user rejected this action; it was not run.");
+    const rejected = this.settle(actionId, "pending", { status: "rejected", decidedAt: this.now() }, "The user rejected this action; it was not run.", inTx);
     if (rejected) return rejected;
     const now = this.action(userId, id, actionId);
     if (now.status === "rejected") return actionRow(now);
@@ -903,7 +941,7 @@ export class AssistantService {
    * Moves an action on from status `from` and tells the assistant, in one transaction; undefined when it was not in that
    * status (anymore). An ended conversation gets no message: its card has the outcome.
    */
-  private settle(actionId: string, from: AssistantAction["status"], set: Partial<ActionRecord>, text: string): AssistantAction | undefined {
+  private settle(actionId: string, from: AssistantAction["status"], set: Partial<ActionRecord>, text: string, inTx?: (tx: Tx) => void): AssistantAction | undefined {
     const done = this.db.transaction((tx) => {
       const action = tx
         .update(assistantActions)
@@ -912,6 +950,7 @@ export class AssistantService {
         .returning()
         .get();
       if (!action) return undefined;
+      inTx?.(tx);
       const conversation = tx.select().from(assistantConversations).where(eq(assistantConversations.id, action.conversationId)).get();
       const open = conversation !== undefined && conversation.endedAt === null;
       return { action, message: open ? this.insertMessage(tx, action.conversationId, { role: "event", text: `${action.tool}: ${text}`, actionId }) : undefined };
@@ -937,6 +976,34 @@ export class AssistantService {
       .get();
     if (!action) throw new AssistantError("not_found", "Action not found");
     return action;
+  }
+
+  /** The user's actions whose id ends with `end`, from ended conversations too; the newest first. */
+  actionsEndingWith(userId: string | null, end: string): AssistantAction[] {
+    return this.actionsOf(userId, sql`substr(${assistantActions.id}, ${-end.length}) = ${end}`);
+  }
+
+  /** Whether an action is `outdated` because the assistant proposed the same call anew, and not because it was confirmed too late. */
+  isReplaced({ id, conversationId, tool, args, status, decidedAt }: AssistantAction): boolean {
+    if (status !== "outdated") return false;
+    // `propose` gives both the same time.
+    return this.actions(conversationId).some((a) => a.id !== id && a.tool === tool && a.createdAt === decidedAt && JSON.stringify(a.args) === JSON.stringify(args));
+  }
+
+  /** The user's actions that run right now, from ended conversations too. */
+  runningActions(userId: string | null): AssistantAction[] {
+    return this.actionsOf(userId, eq(assistantActions.status, "running"));
+  }
+
+  private actionsOf(userId: string | null, which: SQL): AssistantAction[] {
+    return this.db
+      .select({ action: assistantActions })
+      .from(assistantActions)
+      .innerJoin(assistantConversations, eq(assistantConversations.id, assistantActions.conversationId))
+      .where(and(ownedBy(userId), which))
+      .orderBy(desc(assistantActions.createdAt), desc(assistantActions.id))
+      .all()
+      .map((r) => actionRow(r.action));
   }
 
   private expireOverdue(): void {

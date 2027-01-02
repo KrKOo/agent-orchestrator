@@ -67,6 +67,11 @@ const MatrixConfig = z.object({
   userId: z.string().min(1).optional(),
   /** Only these Matrix users may control the bot. */
   allowedUsers: z.array(z.string().min(1)).min(1),
+  /**
+   * GitHub login whose assistant `!assistant` brings into a room. Only for `auth.mode: "github"`, where a Matrix user maps
+   * to no account; the other modes have a single user.
+   */
+  assistantUser: z.string().min(1).optional(),
   /** Settings of tasks created from Matrix. */
   taskSettings: TaskSettings.optional(),
   notifyRuns: z.boolean().default(false),

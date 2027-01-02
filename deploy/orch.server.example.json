@@ -21,6 +21,12 @@
     "org": "orch",
     "token": "<Gitea access token of the bot user; or set ORCH_GITEA_TOKEN>"
   },
+  "matrix": {
+    "homeserverUrl": "https://matrix.example.com",
+    "accessToken": "<access token of the bot's Matrix account; or set ORCH_MATRIX_ACCESS_TOKEN>",
+    "allowedUsers": ["@you:example.com"],
+    "assistantUser": "your-github-login"
+  },
   "ui": {
     "theme": null,
     "themesDir": "/data/themes"

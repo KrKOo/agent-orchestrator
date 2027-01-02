@@ -116,6 +116,11 @@ describe("matrix config", () => {
     expect(cfg.matrix).toEqual({ ...MATRIX, homeserverUrl: "https://matrix.example.org", notifyRuns: false });
   });
 
+  test("takes the GitHub login whose assistant a room may show", () => {
+    expect(parseServerConfig({ matrix: { ...MATRIX, assistantUser: "octocat" } }, "/").matrix!.assistantUser).toBe("octocat");
+    expect(() => parseServerConfig({ matrix: { ...MATRIX, assistantUser: "" } }, "/")).toThrow("matrix.assistantUser");
+  });
+
   test("rejects an empty allowedUsers list without echoing the token", () => {
     let message = "";
     try {

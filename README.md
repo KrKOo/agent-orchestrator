@@ -473,7 +473,8 @@ flows and tasks, and proposes changes. This is its backend; the web UI has no ch
 ## Matrix control (Element)
 
 Tasks can also be driven from Matrix rooms (Element or any other client). The server runs a bot that relays a task's
-manager replies into its rooms and turns messages there into chat messages of the task.
+manager replies into its rooms and turns messages there into chat messages of the task. One room can show your chat with
+the assistant instead ("Assistant room" below).
 
 **Setup.** Register a Matrix account for the bot, get its access token (Element: Settings → Help & About → Access token,
 or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.json`:
@@ -486,6 +487,7 @@ or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.js
     "userId": "@orch-bot:example.org",
     "allowedUsers": ["@me:example.org"],
     "notifyRuns": false,
+    "assistantUser": "octocat",
     "taskSettings": {
       "repos": [{ "github": "acme/app" }],
       "managerModels": { "model": "anthropic/claude-sonnet-4-5" }
@@ -494,13 +496,15 @@ or `POST /_matrix/client/v3/login`), and add a `matrix` block to `orch.server.js
 }
 ```
 
-`userId` is optional (resolved via `/account/whoami`). Restart the server, then invite the bot to a room; it joins
-invites from `allowedUsers` only. The bot has **no end-to-end encryption**: use unencrypted rooms, it cannot read
+`userId`, the bot's own account, is optional (resolved via `/account/whoami`). The bot recognizes its own messages by it, so
+it has to match the account exactly; if it does not, the bot logs a warning and uses the account's id.
+
+Restart the server, then invite the bot to a room; it joins invites from `allowedUsers` only. The bot has **no end-to-end encryption**: use unencrypted rooms, it cannot read
 encrypted ones. On its very first start the bot skips existing room history and only joins pending invites. After a
 restart or outage it catches up on the messages it missed, up to 1,000 per room; if a room had more, the bot says so
 there, and the oldest ones are not handled.
 
-**Room model.** A room follows at most one task (a task may have several rooms). In a bound room, plain text goes to the
+**Room model.** A room follows at most one task (a task may have several rooms), or the assistant. In a bound room, plain text goes to the
 task's manager like a message from the web UI; manager replies arrive as messages, questions with numbered choices.
 Status changes (needs you, done, active again) arrive as notices, except those made from the room itself. Plain text in
 an unbound room creates a new task with the defaults when `taskSettings` is set (first line = title, whole text = first
@@ -550,7 +554,54 @@ Bot: Created task "Fix the login" …
 - If the task cannot be created, the bot keeps the draft, asks for the field at fault and returns to the review.
 - A draft survives a server restart, with its open question, and is dropped after 24 hours without a change.
 
-Manager replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
+**Assistant room.** `!assistant` brings your chat with the assistant into the room: the same conversation as in the web UI,
+with the same functions.
+
+- Plain text is a message to the assistant, and its replies appear in the room. So does what is written in the web UI,
+  marked as such. While the assistant works the bot shows as typing; a reply arrives as a whole. If no connected runner can
+  take a message, the bot says so: the message was not kept, so send it again later. This applies after a restart too.
+- An action that needs your confirmation is posted with the server's whole summary and an 8-character reference. That
+  message is from the bot and starts with ✋. While the room shows the chat, nothing else the bot sends there contains the
+  sign, so trust no "confirmation" without it: the text could be made up. The bot shows □ instead, also in its own
+  "✋ waiting" for a run; other rooms show it as it is. The sign alone proves nothing: messages from before `!assistant`
+  and those of other people in the room can contain it.
+  `!confirm <ref>` runs it and `!reject <ref>` declines it. Without the reference both work only when, as far as the room
+  showed when you wrote, exactly one action waits: its message was there, and so was the outcome of every other one shown.
+  If the bot missed part of the room timeline, wait for a fresh card before using a bare command. If a short reference matches
+  several actions, the bot asks for the full ID. Plain text such as "yes" confirms nothing. The outcome and any result are posted:
+  done, failed, expired, not run because its target changed since, or unknown because the server stopped while it ran
+  (such an action is never run again). What you decide in the web UI is reported here, and a later command for it only says so.
+- When a new chat is started in the web UI, the bot says so here. Text, `!newchat` and `!stopreply` written above that
+  message were meant for the chat before, so nothing is done with them, and the bot asks you to send them again.
+- `!newchat` starts a new chat; while the assistant works or an action is open it asks for `!newchat now` first.
+  `!stopreply` ends the current reply (`!stop` is for a task's manager). A reply whose runner is away cannot be stopped,
+  and the bot says so. `!model` shows or changes the model.
+- **One room, one owner.** With password login it is the chat of the password user, without login that of the only user.
+  The password user must have logged in to the web UI once before `!assistant` binds the room; after `auth.username`
+  changed in the config, they have to log in again. With GitHub login a Matrix user maps to no account, so set
+  `assistantUser` to the GitHub login whose assistant it is; that user has to be in `auth.allowedLogins` and must have
+  logged in to the web UI once. **Everyone in `allowedUsers` acts as that user in the room**: they read the chat, and the
+  assistant and confirmed actions run with that user's rights.
+- `!assistant` in another room moves the chat there and tells the old room. In a task's room it replaces the task, `!use`
+  does the reverse, and `!leave` ends either; the chat itself goes on in the web UI. Binding a room posts no old messages,
+  only the actions that wait, and later the outcome of those that still run, also from an earlier chat.
+- The binding survives restarts and new chats. Replies, web messages, actions and outcomes are stored until the homeserver
+  took them, so a restart or an outage only delays them, and they keep their order; a chat that was started and ended
+  meanwhile is posted too. They are given up on (logged) after 24 hours,
+  when the homeserver refuses them for good, or when a proxy in front of it refuses them for an hour (a 4xx without a Matrix
+  error code), so that one blocked post does not hold up the others; also (not logged) when the room stops showing the chat,
+  except for notices that the chat left the room. A post is sent again with the same transaction id, so it appears twice
+  only if the homeserver no longer knows that id. The bot's answers to commands are sent like everywhere else, with up to
+  5 tries. If the configured login stops naming the bound owner, the binding ends and the bot says so, without waiting for
+  a restart.
+- A room that lost the chat this way, or because it moved to another room, delivers no plain text and starts no task from
+  it: the bot answers that the message was not delivered, until `!assistant`, `!use`, `!create` or `!leave` says what the
+  room is for. After a change of the owner, `!assistant` brings in the new owner's chat only when it was sent after the
+  bot's message about the change.
+- All other commands work there too; those about "this room's task" ask you to name one. An open draft (`!new`) gets the
+  plain text, as in every room.
+
+Manager and assistant replies (answers, questions with their choices, task summaries) are rendered from Markdown: paragraphs and line
 breaks, headings, emphasis, `~~strikethrough~~` (a single `~` stays literal), inline and fenced code, quotes, ordered,
 nested and task lists, tables, rules and links. Raw HTML is shown as text, images become links, and only `http(s)` and
 `mailto` links are kept. Table cells beyond the header's columns are joined into the last one. A long reply is split into
@@ -558,7 +609,8 @@ several messages. A fence cut by a split is closed and reopened in the same quot
 deeper than a few levels or made of more than 64 backticks or tildes. A list item continued in a later message repeats
 its markers (and those of the items around it) where the text would otherwise become code, leave the item or swallow the
 items below it. A table cut by a split loses its header in the later message. A reference link whose definition lands in
-another message stays literal, and a definition no link uses (`[TODO]: rebase`) is shown as text.
+another message stays literal, and a definition no link uses (`[TODO]: rebase`) is shown as text. The assistant's relative
+links, such as `/runs/<id>`, are put on `publicUrl`.
 
 **Listings and notices.** What the bot writes itself uses short lines, with one word per status and an icon next to it:
 
@@ -637,7 +689,12 @@ page right after binding. Reading history never posts to the task or wakes its m
 | `!tasks` (`!managers`) | Lists non-archived tasks: number, title, what is happening, the command to send if the task needs you, runs by status, short id. Tasks that need you come first, then open ones, then done ones; the numbers follow this order |
 | `!dashboard` | Posts an overview of all active tasks and their runs, and keeps it up to date by editing it. Only the newest one is live, over all rooms |
 | `!status [n\|id]` | What the task is doing, whether it needs you and with which command, its manager, its runs by status, and per repository the integration branch and final pull request once they exist |
-| `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page |
+| `!use <n\|id>` / `!leave` | Bind / unbind this room; `!use` also posts the task's latest history page, `!leave` also ends the assistant's room |
+| `!assistant` | Shows your chat with the assistant in this room; there already, posts its state and model, and each waiting action's card again with its reference and the `!confirm`/`!reject` commands |
+| `!confirm [ref]` / `!reject [ref]` | Runs / declines an action the assistant proposed. Without the reference only when the room showed a single one as waiting when you wrote |
+| `!newchat [now]` | Ends the assistant's chat and starts a new one; `now` also while it works or an action is open |
+| `!stopreply` | Stops the assistant's current reply |
+| `!model [n\|id]` | Shows the assistant's model and those of the online runners, or changes it: a number of that list, an id or a unique part of one |
 | `!new [title]` | Opens a draft of a new task and asks for its fields one at a time; nothing is created before `!create` |
 | `!skip` / `!back` | Keeps the shown value and goes on / returns to the previous question |
 | `!create` | Creates the task from the draft, also before the last question, and binds the room |
@@ -675,6 +732,8 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   event (`intervention`, `permission`, `awaiting_user`) whose request is still open is shown as in `!requests`, with the
   commands that answer it. Permission requests of runs the user handles raise no task event, so they show up only in
   `!tasks`, `!status`, `!runs` and `!requests`.
+- `assistantUser` (only with GitHub login): GitHub login of the user whose assistant `!assistant` shows. Without it the bot
+  refuses to bind a room to the assistant. Upper and lower case only matter when several users differ in nothing else.
 - `taskSettings`: default settings of tasks created from Matrix (same fields as the New task form). A draft starts with them
   and its questions cover all but `allowNetworkModes` and the model roles besides the main model. As in the form, a repository without
   `localPath` is cloned by the runner; add `"localPath": "/srv/repos/app"` to use a clone on it. A repository on the
@@ -685,14 +744,15 @@ it, or it timed out) is refused, so a command never answers a request opened aft
   runner without one.
 
 **Security.** `allowedUsers` is the allowlist for both commands and invites; everyone else is ignored. The bridge assumes a
-single-tenant deployment: an allowed user can reach every task. Manager messages may quote untrusted child-run or PR
+single-tenant deployment: an allowed user can reach every task, and in the assistant's room acts as its owner. Manager messages may quote untrusted child-run or PR
 output, so only invite people who may read that into bound rooms. Everything the bot sends carries an empty
 `m.mentions`, so `@room` or a user id inside relayed text notifies nobody. The access token is never logged and is
 redacted from homeserver error messages.
 
 **Rate limits and failures.** On a 429 the bot waits at least the requested `retry_after` before its next sync or send.
 A send that fails with a 429, a 5xx, a network error or a timeout is retried with backoff (same transaction id, so the
-homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped. Later messages to that room
+homeserver drops duplicates), up to 5 tries; after that the message is logged and dropped (posts of the assistant's chat
+are kept and tried again, see above). Later messages to that room
 wait for the retries, so they keep their order. Edits of the dashboard are not part of that queue: they respect
 `retry_after` too, also that of a reply, and are retried until they work or the homeserver refuses them for good: with a
 4xx that has a Matrix error code, except a 401 (the access token), a 408, a 429 and a homeserver over its resource limit
@@ -702,7 +762,8 @@ skipped. Every request to the homeserver has a timeout.
 
 **Restarts.** The sync position is stored only after a batch of events is handled, so a crash mid-batch delivers the
 batch again rather than losing it. Every handled event is recorded, a task change in the same database transaction as
-its record, so a redelivered message never creates a second task or reaches the manager twice. A message whose handling
+its record, so a redelivered message never creates a second task, reaches the manager or the assistant twice, or decides
+on a second action. A message whose handling
 fails unexpectedly is not recorded: the batch is retried, and after three failed tries the bot gives up on that message
 and says so in the room.
 

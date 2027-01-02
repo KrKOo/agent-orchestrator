@@ -725,7 +725,8 @@ describe("draft errors and durability", () => {
     const idle = Promise.withResolvers<void>();
     let syncs = 0;
     const svc = new MatrixService(deps, {
-      fetch: (async (_url: unknown, init: RequestInit) => {
+      fetch: (async (url: unknown, init: RequestInit) => {
+        if (String(url).endsWith("/whoami")) return Response.json({ user_id: "@bot:ex.org" });
         if (++syncs === 1) return Response.json({ next_batch: "s1" });
         idle.resolve();
         const hang = Promise.withResolvers<Response>();
