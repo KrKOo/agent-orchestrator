@@ -223,6 +223,16 @@
   .grid3 {
     grid-template-columns: 1fr 1fr 1fr;
   }
+  /* The flow editor's grids (scoped: other `.grid2` users, such as the New Task form, keep the rules above
+     and their tracks' full width). A bare `1fr` floors the column at its content's min-content width, and an
+     input (its `size`) or a select (its longest option) is wider than a narrow panel column, which then
+     overflowed the panel. With a 0 floor the column takes its share and the control shrinks into it. */
+  .panel-body .grid2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .panel-body .grid3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 
   /* buttons */
   .btn,
@@ -627,7 +637,9 @@
     padding: var(--space-3) var(--space-2);
     background: var(--panel);
     border-right: 1px solid var(--border);
-    overflow-y: auto;
+    /* Never a scroll container: the account menu is an absolute popover in the foot, and a scrolling
+       ancestor would clip it. Only the nav scrolls (below) on short viewports; the foot stays put. */
+    overflow: visible;
   }
   .brand {
     display: flex;
@@ -646,6 +658,15 @@
     color: var(--accent);
   }
   .sidebar-nav {
+    /* Scrolls alone on short viewports, so the brand and the account menu keep their places. The
+       padding keeps the links' focus rings (4px of box-shadow outside the link) inside the scroll box
+       while the reader scrolls; a link the browser scrolls into view on focus lands at the scrollport's
+       edge, where the padding does not reach, so `scroll-padding` keeps the 4px clear there too. */
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scroll-padding: 4px;
+    padding: 4px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -700,6 +721,7 @@
     filter: brightness(1.1);
   }
   .sidebar-foot {
+    flex: none;
     margin-top: auto;
     padding-top: var(--space-2);
     border-top: 1px solid var(--border);
@@ -739,9 +761,31 @@
     flex-direction: column;
     gap: var(--space-1);
     font-size: var(--text-md);
+    /* The menu opens upward from the account button, which sits at the bottom of the sidebar in every
+       mode (full, rail, drawer), so the room it has is the viewport height less the button, the sidebar's
+       bottom padding and the gap above it, roughly 50px. A menu taller than that (a long login wraps onto
+       several lines; the theme picker and Log out follow) would start above the viewport, where nothing
+       can scroll it into view. Bounded, it scrolls inside instead.
+       The padding is the focus rings' reach (`--focus-ring` is 4px outside the element). A scroll box clips
+       at its own padding edge, so the padding has to be on this box and not only on the popover around it:
+       without it, the ring of Log out (full width, the last item) is cut off on both sides and below. The
+       padding is inside the menu's width (border-box), so the menu is no wider than before. */
+    /* The dynamic viewport height: the large one (the fallback) does not shrink with a soft keyboard on a
+       browser that resizes only the visual viewport, so the menu could still leave the screen. */
+    max-height: calc(100vh - 64px);
+    max-height: calc(100dvh - 64px);
+    overflow-y: auto;
+    /* As in the navigation: a menu item the browser scrolls into view on focus keeps its ring clear. */
+    scroll-padding: 4px;
+    padding: var(--space-1);
   }
   .user-menu-head {
     padding: var(--space-1) var(--space-2);
+    /* The login comes from the server's config with no length limit; a long unbroken one wraps inside the
+       menu instead of widening past its border (the popover is a flex column, so the head must be allowed
+       to shrink below its content). */
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .theme-picker {
     display: flex;
@@ -802,6 +846,20 @@
       width: 56px;
       align-items: center;
     }
+    /* The nav keeps scrolling in the rail (a short viewport must not push the last links under the account
+       button), but without a scrollbar's gutter: a classic one (~15px) would leave too little of the 56px
+       for a 34px link, its 4px focus ring and the badges beside it. The scroll still works by wheel, touch
+       and the keyboard (a focused link is scrolled into view), so nothing in the rail depends on the gutter.
+       The nav is a scroll box, which clips at its padding edge, so the padding also keeps the links' rings
+       (4px) and the badges with their rings inside it. The badges (the rule below) hang 4px above their
+       items, so the top has 8px: a badge on the first item keeps its ring inside the scrollport at scroll
+       position 0 too. The margin takes the extra 4px back, so the links sit where they did. A badge tabbed
+       to is scrolled in with 4px to spare on either side (the base rule's `scroll-padding`). */
+    .sidebar-nav {
+      margin: -8px 0 0;
+      padding: 8px 6px 4px 4px;
+      scrollbar-width: none;
+    }
     .sidebar .nav-label {
       position: absolute;
       width: 1px;
@@ -820,7 +878,10 @@
     }
     .attention-badge {
       top: -4px;
-      right: -6px;
+      /* 1px past the link's edge instead of 6px: the nav is a scroll box that clips at its right padding
+       * edge (6px past the link), and the badge's 4px focus ring must end inside it (1 + 4 < 6). The
+       * badge keeps hanging over the link's corner (an 18px icon ends 8px before the link does). */
+      right: -1px;
       min-width: 16px;
       padding: 0 4px;
       line-height: 16px;
@@ -831,7 +892,22 @@
     }
   }
 
+  /* The rail only (the drawer below shows its scrollbar): browsers without `scrollbar-width` (Chromium before
+     121, Safari before 18.2) know the WebKit pseudo-element instead, so they show no scrollbar in the rail
+     either. Its own query, not the block above, which matches in the drawer as well. */
+  @media (min-width: 640px) and (max-width: 1023px) {
+    .sidebar-nav::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
   @media (max-width: 639px) {
+    /* The drawer is wide enough for the nav to show its scrollbar: a phone with its keyboard up is short,
+       and the account menu must stay where it is. (The rail above hides the gutter; this must override it.) */
+    .sidebar-nav {
+      padding: 4px;
+      scrollbar-width: auto;
+    }
     .sidebar {
       position: fixed;
       inset: 0 auto 0 0;
@@ -1191,7 +1267,7 @@
   }
   .input-row {
     display: grid;
-    grid-template-columns: 1fr 1.3fr auto auto auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto auto auto;
     gap: 4px;
     align-items: center;
     margin-bottom: 4px;
@@ -1478,6 +1554,19 @@
     padding: 12px 14px;
     /* Keep content clear of the resize handle strip on the panel's left edge. */
     padding-left: 16px;
+    /* The body's own width (the panel is resizable on desktop and a share of the viewport as a drawer)
+       decides when the editor's rows stack, not the viewport's; see the @container rules further down.
+       A container lays out its contents, so it is the containing block of fixed-position descendants:
+       dialogs opened from here are portalled to <body> (Modal) to keep covering the viewport. */
+    container-type: inline-size;
+    /* The editor's hints name templates and keys in inline code (`{{steps.<id>.structured.<field>}}`,
+       `submit_output`), in mono spans (`{{inputs.<key>.diffPath}}`) and as plain text (the binding summary
+       `Sets steps.<id>.<field>`): a token has no break points of its own, and a long step id or input key
+       (the schemas set no length limit) is wider than a drawer, so the hint ran off the panel and gave it a
+       horizontal scrollbar. The panel body's text wraps anywhere instead. Scoped to the panel body: the run
+       view's transcript and the chat log keep their own rules; inputs and selects are not text containers,
+       so they are untouched. */
+    overflow-wrap: anywhere;
   }
   /* Drawer-only close button (top-right corner); invisible on wide screens where the panel is docked. */
   .panel-close {
@@ -2561,6 +2650,13 @@
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     white-space: nowrap;
   }
+  /* The step editor's heading names the step's id, which has no length limit: the pill may grow no wider
+     than the panel and wraps inside it. The canvas step pills keep the rule above. */
+  .panel-body .step-id {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
   .panel-title-text {
     min-width: 0;
   }
@@ -2605,7 +2701,11 @@
     background: var(--panel);
   }
   .template-var code {
-    flex: none;
+    /* The token may shrink and wrap rather than run off a narrow panel: `{{steps.<id>.structured.<field>}}`
+       has no break points of its own, and a long id plus a long field name is wider than a drawer. */
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
     font-size: var(--text-sm);
     background: var(--panel);
   }
@@ -2850,16 +2950,95 @@
     flex: 1;
     margin: 0;
   }
+  /* In the editor's panel the rows wrap and shrink to the panel's width (it is resizable, and a drawer
+     on small screens). Scoped to the panel: the run view's model editor shares the markup and keeps
+     the layout above. `min-width: 0` lets the model select shrink to the remaining width instead of
+     forcing a wrap on every row; `flex-basis` lets it share a line with the role name where there is
+     room. */
+  .side-panel .model-role-row {
+    flex-wrap: wrap;
+  }
+  .side-panel .model-role-row .role-name,
+  .side-panel .model-role-row .role-name-input {
+    max-width: 100%;
+  }
+  .side-panel .model-role-row .field {
+    flex: 1 1 9rem;
+    min-width: 0;
+  }
+  /* Rows of buttons (the network presets) wrap instead of running off the panel's edge, at every panel
+     width: six preset buttons are wider than the 440px panel too. */
+  .panel-body .row {
+    flex-wrap: wrap;
+  }
+  /* Choice editor rows of an intervention: id, label, remove button on one line. Before the container
+     query below, which stacks it in a narrow panel: the two rules have the same specificity, so the
+     later one wins, and the stacking must. */
+  .choice-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  /* Below this panel-body width two columns of inputs are too narrow to type into: the editor's rows stack
+     (one control per line). The viewports cannot decide this: the desktop panel is resizable. The query
+     measures the panel body's content box: the panel's width less its 1px border and the body's 30px padding,
+     less a classic scrollbar (~15px) when the panel scrolls. The default 440px panel is 409px, 394px with
+     such a scrollbar, and must keep its rows side by side; the 320px panel is 289px and stacks. 380px is
+     between them (the rows stack from a 411px panel down). */
+  @container (width < 380px) {
+    .panel-body .grid2,
+    .panel-body .grid3,
+    .input-row,
+    .choice-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    /* The remove button gets its own line under the input it removes, aligned with it. */
+    .input-row > .icon-btn,
+    .choice-row > .btn {
+      grid-column: 1;
+      justify-self: end;
+    }
+    .panel-body .row > input,
+    .panel-body .row > select {
+      flex: 1 1 8rem;
+    }
+    /* The role name and the model picker each take the whole line; the remove button follows the picker. */
+    .side-panel .model-role-row .role-name,
+    .side-panel .model-role-row .role-name-input {
+      width: 100%;
+    }
+    .side-panel .model-role-row .field {
+      flex: 1 1 100%;
+    }
+  }
 
   /* Flow parameters (#19): "set from" control under bindable fields, and the per-input default editors. */
   .bind-input {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    /* A block box is as wide as its containing block, but inside a grid column (`minmax(0, 1fr)`) or a flex
+       column it may be squeezed below the width of its content; it must be allowed to shrink, or it would
+       overflow the panel instead of wrapping. */
+    min-width: 0;
+    max-width: 100%;
   }
   .bind-select {
     align-self: flex-start;
+    /* A select is as wide as its longest option ("input <key> · <label>"); bound it to the field and let
+       the browser truncate its text, instead of running off a narrow panel. */
+    max-width: 100%;
+    min-width: 0;
     font-size: var(--text-sm);
+  }
+  /* The note under a bound field names the input's key, which is a single unbroken word with no length
+     limit (the schema is /^[a-z][a-z0-9_]*$/): a long one must wrap inside the field rather than widen
+     the panel. `anywhere` (not `break-word`) also lets the flex column's min-content width shrink. */
+  .bind-input > small {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .input-details {
     margin: 4px 0 10px 8px;
@@ -2915,13 +3094,29 @@
   .gate-choice {
     margin: 6px 0;
   }
-  /* Choice editor rows of an intervention: id, label, remove button on one line. */
-  .choice-row {
+  /* Structured-output fields of an agent step: name, description, and the remove button beside them
+     (not on a line of its own, as the third child of a two-column grid). */
+  .struct-row {
     display: grid;
-    grid-template-columns: 1fr 1fr auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
     gap: 8px;
     align-items: center;
-    margin-bottom: 6px;
+  }
+  /* The same width as the rows above (see the derivation there). */
+  @container (width < 380px) {
+    .struct-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .struct-row > input:first-child {
+      grid-column: 1;
+    }
+    .struct-row > input:nth-child(2) {
+      grid-column: 1 / -1;
+    }
+    .struct-row > .icon-btn {
+      grid-column: 2;
+      grid-row: 1;
+    }
   }
 
   /* Tasks (#34): the list uses the shared list-grid; the chat view reuses run-view's column layout. */
@@ -2950,6 +3145,13 @@
   }
   .task-header .page-header {
     margin: 0;
+  }
+  /* A title may be one word of up to TASK_TITLE_MAX characters: it wraps inside the header instead of
+     running through the actions and giving the header (a scroll box when stacked) a horizontal scrollbar.
+     The subtitle is wrapped the same way. The header's height is measured from its content
+     (useStackedHeights), so the lines the title takes are part of it. */
+  .task-header .page-header-text {
+    overflow-wrap: anywhere;
   }
   .task-body {
     flex: 1;
@@ -3015,7 +3217,11 @@
     color: var(--muted);
   }
   .task-msg-text {
+    /* `pre-wrap` keeps the message's own line breaks and repeated spaces, and only those wrap where a
+       line ends; a URL or token with no break points would otherwise run past the bubble and make the log
+       scroll sideways on a phone. */
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .task-msg-manager .task-msg-text {
     white-space: normal;
@@ -3072,12 +3278,17 @@
     padding: var(--space-3);
     border-left: 1px solid var(--border);
     background: var(--panel);
+  }
+  /* The pane is a scroll box; its content is the column, so the pane's height can be set while the
+     content's own height still tracks it (TaskView measures it there). A descendant selector, since the
+     sections are no longer the pane's direct children. */
+  .task-side-content {
     display: flex;
     flex-direction: column;
     gap: var(--space-4);
   }
   /* Child selectors here and at `.task-new`: dialogs opened from the page render inside it and keep their own styles. */
-  .task-side > section > h4 {
+  .task-side section > h4 {
     margin: 0 0 var(--space-2);
   }
   .task-run-list {
@@ -3167,15 +3378,55 @@
     flex-direction: column;
     gap: var(--space-3);
   }
+  /* Stacked: the chat keeps the available height (log scrolls inside it, composer stays above the
+     fold) and the details pane scrolls in a capped share below it, so a long pane or a short viewport
+     never squeezes the composer off screen. */
   @media (max-width: 1023px) {
     .task-body {
       flex-direction: column;
-      overflow: auto;
     }
+    /* The header's and the details pane's heights come from TaskView (useStackedHeights), which sizes
+       them from the heights the pieces actually have so that the composer stays whole and the log keeps
+       a usable height; both scroll inside the height they are given. Their padding keeps the focus rings
+       of their controls inside that scroll box. */
     .task-side {
       width: auto;
+      flex: none;
       border-left: none;
       border-top: 1px solid var(--border);
+    }
+    .task-header,
+    .task-side {
+      overflow: auto;
+      padding: var(--space-2) var(--space-4);
+      /* A control scrolled into view by focus lands at the scrollport's edge, where the padding does not
+         reach (it clips at the padding edge), so the scroll keeps the 4px of its focus ring clear. */
+      scroll-padding: 4px;
+    }
+  }
+  /* Soft keyboards: while one covers the bottom of the window on a browser that did not resize the layout
+     viewport for it, TaskView sets `--visible-height` and `--visible-top` from the visual viewport (see
+     `visibleBox` in taskLayout.ts), so the composer stays above the keyboard; otherwise the page keeps its
+     default dynamic viewport height and position, so a pinch-zoomed page is neither resized nor moved.
+     The draft does not grow: the textarea stays at its three rows and scrolls inside, so a draft at the
+     message limit is as tall as an empty one and the composer's height is known before any text is typed.
+     The cap only keeps a browser or platform that sizes the field taller from taking more than a fifth of
+     the visible height, and never below the three rows (3 lines of 14px text at the 1.45 line height, 10px
+     padding and the 2px border: 73px), which a fifth of a 320px page would cut. */
+  .app:has(.task-view) {
+    height: var(--visible-height, 100dvh);
+    /* The page also follows the view when the browser panned it down to show the focused field, so its
+       bottom edge (the composer) is against the keyboard and not that far above it. `top` on a relative
+       box and not `transform`: a transform would make this box the containing block of fixed-position
+       descendants, which would confine the dialogs (portalled to <body> they are not descendants) and
+       the mobile drawer to the page. */
+    position: relative;
+    top: var(--visible-top, 0px);
+  }
+  @media (max-width: 1023px) {
+    .task-composer textarea {
+      max-height: max(73px, calc(var(--visible-height, 100dvh) * 0.2));
+      resize: none;
     }
   }
   @media (max-width: 639px) {

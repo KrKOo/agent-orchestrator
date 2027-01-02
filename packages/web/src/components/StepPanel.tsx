@@ -600,7 +600,7 @@ export function StepPanel({
               <code>{`{{steps.${step.id || "<id>"}.structured.<field>}}`}</code>.
             </small>
             {(step.structured?.fields ?? []).map((f, i) => (
-              <div className="grid2" key={i}>
+              <div className="struct-row" key={i}>
                 <input
                   className="mono"
                   placeholder="field_name"

@@ -2,7 +2,12 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      interactive-widget=resizes-content: a soft keyboard shrinks the layout viewport (Chrome 108+), so 100dvh
+      pages keep their bottom edge above it. Pages that must stay usable with the keyboard regardless
+      (the task chat) also read the visual viewport (TaskView, taskLayout.ts).
+    -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
     <title>Agent Orchestrator</title>
     <!-- Served by the server per request (orch_theme cookie, then ui.theme); vite-ignore: it exists only at runtime. -->
