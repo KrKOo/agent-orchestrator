@@ -56,6 +56,7 @@ import {
 } from "@orch/protocol";
 import { ulid } from "ulid";
 import { AcpHarness } from "./acp-session";
+import { AttachmentStore } from "./attachments";
 import type { RunnerConfig } from "./config";
 import type { RunnerRpcMethod } from "./connection";
 import type { Gateway } from "./gateway";
@@ -120,6 +121,8 @@ export interface JobDeps {
    * loop starts are buffered. Absent (e.g. direct `runJob` calls): the loop starts with an empty one.
    */
   inbox?: ManagerInbox;
+  /** Fetch for the attachment routes (tests serve them from a loopback server); defaults to the global. */
+  fetch?: typeof fetch;
 }
 
 /** Time a user has to answer a permission or elicitation request. */
@@ -782,6 +785,31 @@ export async function runJob(
       return applied;
     });
   models.apply = () => applyModels("now");
+
+  /**
+   * The run's attachment tools' backend (`run.taskAttachments` only). One store per run, so concurrent downloads of
+   * one id share a transfer; it is made on first use, once the sandbox exists. `deps.fetch` is the test seam.
+   *
+   * Its lifetime is the sandbox's, not the job's: `signal` aborts only on cancel, while the sandbox is destroyed
+   * at the end of every run, so a transfer still in flight when the run ends normally would otherwise keep
+   * fetching and exec'ing into a destroyed sandbox. `attachmentsAbort` is aborted in the run's `finally`, before
+   * that destroy, and the job's cancellation reaches it through `signal`.
+   */
+  const attachmentsAbort = new AbortController();
+  const onAttachmentsCancel = () => attachmentsAbort.abort(signal.reason);
+  signal.addEventListener("abort", onAttachmentsCancel, { once: true });
+  /**
+   * The backend for a sandbox that exists: it is attached to the sink where the sandbox is registered, not where
+   * the sink is built (hundreds of lines before the sandbox exists), so no non-null assertion is needed.
+   */
+  const attachments = (sandbox: Sandbox): NonNullable<McpRunSink["attachments"]> => {
+    let store: AttachmentStore | undefined;
+    const get = () => (store ??= new AttachmentStore(deps.config, sandbox, runId, attachmentsAbort.signal, deps.fetch));
+    return {
+      list: () => get().list(),
+      download: (id) => get().download(id),
+    };
+  };
 
   const sink: McpRunSink = {
     submitOutput(value) {
@@ -1540,7 +1568,9 @@ export async function runJob(
 
       tail = new SubagentTail(sessionsDir, (e) => emit(e, currentStepId), { fromEnd: resume !== undefined });
       tail.start();
-      const mcp = deps.mcp.registerRun(runId, sink);
+      // Only when the assignment says the run's task has attachments: a manager or a child run gets the same two
+      // tools, and an ordinary run none. The sandbox exists here, so the backend can capture it.
+      const mcp = deps.mcp.registerRun(runId, run.taskAttachments ? { ...sink, attachments: attachments(sandbox) } : sink);
       mcpRegistered = true;
       // Slash-only flows never prompt the ACP harness; `omp -p` runs handle them inside the sandbox.
       if (def.steps.some(isAgentStep)) {
@@ -1762,10 +1792,13 @@ export async function runJob(
     deps.send({ t: "job.finished", runId, status, ...(error !== undefined ? { error } : {}) });
   } finally {
     signal.removeEventListener("abort", onCancel);
+    signal.removeEventListener("abort", onAttachmentsCancel);
     // The sandbox is going away: later switches only record the models (the server stores them for a retry).
     models.apply = null;
     pending.cancelAll();
     await (harness as AcpHarness | null)?.close().catch(() => {});
+    // Before the sandbox goes: ends a transfer still in flight, so no exec lands in a destroyed sandbox.
+    attachmentsAbort.abort(new Error("run ended"));
     await sandbox?.destroy().catch((err) => console.error(`[job ${runId}] sandbox destroy: ${errorText(err)}`));
     if (mcpRegistered) deps.mcp.unregisterRun(runId);
     if (def.workspace.kind === "github_checkout") {

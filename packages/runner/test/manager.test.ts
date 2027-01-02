@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -47,6 +48,8 @@ class FakeSandboxProvider implements SandboxProvider {
   destroyGate?: Promise<void>;
   /** Called after each `exec` spawns its process (e.g. to deliver inbox items mid-turn). */
   onExec?: (argv: string[]) => void;
+  /** Temp home the attachment scripts see as `/home/agent` (created on first use). */
+  home?: string;
 
   async create(spec: CreateSandbox): Promise<Sandbox> {
     this.specs.push(spec);
@@ -55,6 +58,12 @@ class FakeSandboxProvider implements SandboxProvider {
         this.argvs.push(argv);
         if (argv[0] === "sh") {
           const proc = Bun.spawn(["true"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+          return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
+        }
+        if (argv[0] === "/bin/sh") {
+          // The attachment scripts: the real shell, with the sandbox's `/home/agent` mapped to a temp home.
+          const home = (this.home ??= mkdtempSync(join(root, "att-home-")));
+          const proc = Bun.spawn(argv.map((a) => (a.startsWith("/home/agent") ? home + a.slice("/home/agent".length) : a)), { cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
           return { stdin: sinkToWritable(proc.stdin), stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
         }
         const proc = Bun.spawn(["bun", FAKE_AGENT], {
@@ -400,7 +409,7 @@ describe("manager loop", () => {
   test("MCP manager tool calls rpc manager.tool with {runId, call}", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events } = managerDeps(sandboxes);
-    deps.config = { ...config, ports: { ...config.ports, mcp: 7831 } };
+    deps.config = { ...config, ports: { ...config.ports, mcp: 0 } };
     deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
     const rpcCalls: { method: string; params: unknown }[] = [];
     deps.rpc = async <T>(method: string, params: unknown) => {
@@ -426,7 +435,7 @@ describe("manager loop", () => {
   test("manager runs register only manager tools; worker runs only submit_output/report_finding", async () => {
     const sandboxes = new FakeSandboxProvider();
     const { deps, events } = managerDeps(sandboxes);
-    deps.config = { ...config, ports: { ...config.ports, mcp: 7832 } };
+    deps.config = { ...config, ports: { ...config.ports, mcp: 0 } };
     deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
     const calls: { method: string; params: unknown }[] = [];
     deps.rpc = async <T>(method: string, params: unknown) => {
@@ -463,6 +472,266 @@ describe("manager loop", () => {
     } finally {
       await deps.mcp.stop();
     }
+  });
+
+  test("taskAttachments gates the attachment tools for the manager and task-child runs, not for an ordinary run", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps, events } = managerDeps(sandboxes);
+    // The loopback attachment server stands in for the runner's server; the runner (not the sandbox) reaches it
+    // over the documented WebSocket `serverUrl` (the store maps the scheme to http), so the proxy is bypassed.
+    const id = ulid();
+    const bytes = new Uint8Array([0, 255, 1, 2, 3]);
+    const requested: string[] = [];
+    const attachments = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        requested.push(new URL(req.url).pathname);
+        if (new URL(req.url).pathname.endsWith("/attachments")) return Response.json({ attachments: [{ id, name: "notes.bin", size: bytes.byteLength }] });
+        return new Response(bytes as BodyInit, { headers: { "content-length": String(bytes.byteLength) } });
+      },
+    });
+    deps.config = { ...config, serverUrl: `ws://127.0.0.1:${attachments.port}/runner/ws`, ports: { ...deps.config.ports, mcp: 0 } };
+    deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
+    process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1";
+    const worker = (over: Partial<AssignedRun>): AssignedRun => ({
+      runId: ulid(),
+      trust: "owner",
+      definition: FlowDefinition.parse({
+        name: "worker",
+        workspace: { kind: "local_path", path: repo },
+        harness: { id: "omp", model: "anthropic/claude-sonnet-4-5" },
+        steps: [{ kind: "prompt", id: "probe", name: "Probe", prompt: "probe", timeoutSec: 0 }],
+      }),
+      inputs: {},
+      ...over,
+    });
+    // The fake agent streams `tools/list` as a `probe:` line of the step's transcript (see fake-agent.ts).
+    const probeLine = (events: RunEventDraft[], stepId: string) => transcriptOf(events, stepId).split("\n").find((l) => l.startsWith("probe: ")) ?? "";
+    // The fake agent's `tool <name> <json>` prompt keyword calls an MCP tool and streams its result (`tool:` line).
+    try {
+      // The fake agent makes one `tool` call per prompt, so the manager lists in one run and downloads in another.
+      const listRun = assignedManager("probe tool list_task_attachments {}", { taskId: "task1", title: "T", brief: "B" }, { taskAttachments: true });
+      await runJob(listRun, deps, new AbortController().signal);
+      // Manager of a task with attachments: both tools offered next to the manager tools, and the listing works
+      // through the real MCP server: metadata only.
+      const managerTools = probeLine(events, "manager");
+      expect(managerTools).toContain('"list_task_attachments"');
+      expect(managerTools).toContain('"download_task_attachment"');
+      expect(managerTools).toContain('"list_flows"');
+      expect(transcriptOf(events, "manager")).not.toContain('"submit_output"');
+      expect(transcriptOf(events, "manager")).toContain(`tool: {\n  "attachments": [\n    {\n      "id": "${id}",\n      "name": "notes.bin",\n      "size": 5\n    }\n  ]\n}`);
+      expect(requested).toEqual([`/runner/runs/${listRun.runId}/attachments`]);
+
+      // The download lands in the sandbox home; the bytes are the server's, never text in the tool's result.
+      events.length = 0;
+      requested.length = 0;
+      const downloadRun = assignedManager(`probe tool download_task_attachment {"id":"${id}"}`, { taskId: "task1", title: "T", brief: "B" }, { taskAttachments: true });
+      await runJob(downloadRun, deps, new AbortController().signal);
+      expect(probeLine(events, "manager")).toContain('"download_task_attachment"');
+      expect(transcriptOf(events, "manager")).toContain(`tool: {\n  "path": "/home/agent/orch-attachments/${id}"\n}`);
+      expect(requested).toEqual([`/runner/runs/${downloadRun.runId}/attachments/${id}`]);
+      expect([...readFileSync(join(sandboxes.home!, "orch-attachments", id))]).toEqual([...bytes]);
+
+      // A task-child run of the same task: the same two tools, working the same way, with submit_output.
+      events.length = 0;
+      requested.length = 0;
+      const child = worker({ taskAttachments: true });
+      child.definition.steps = [{ ...child.definition.steps[0]!, prompt: `probe tool list_task_attachments {}` } as typeof child.definition.steps[0]];
+      await runJob(child, deps, new AbortController().signal);
+      const childTools = probeLine(events, "probe");
+      expect(childTools).toContain('"list_task_attachments"');
+      expect(childTools).toContain('"download_task_attachment"');
+      expect(childTools).toContain('"submit_output"');
+      expect(childTools).not.toContain('"list_flows"');
+      expect(transcriptOf(events, "probe")).toContain(`tool: {\n  "attachments": [\n    {\n      "id": "${id}",\n      "name": "notes.bin",\n      "size": 5\n    }\n  ]\n}`);
+      expect(requested).toEqual([`/runner/runs/${child.runId}/attachments`]);
+
+      // An ordinary run (no flag): nothing attachment-related is offered, requested or run.
+      events.length = 0;
+      requested.length = 0;
+      sandboxes.argvs.length = 0;
+      const plain = worker({});
+      plain.definition.steps = [{ ...plain.definition.steps[0]!, prompt: `probe tool list_task_attachments {}` } as typeof plain.definition.steps[0]];
+      await runJob(plain, deps, new AbortController().signal);
+      const plainTools = probeLine(events, "probe");
+      expect(plainTools).not.toContain("task_attachments");
+      expect(plainTools).toContain('"submit_output"');
+      // The gate is in the server's tool list, so the call is refused before any request: no attachment route
+      // was requested and no sandbox command ran for one.
+      expect(transcriptOf(events, "probe")).toMatch(/tool: error: [^\n]*list_task_attachments/);
+      expect(requested).toEqual([]);
+      expect(sandboxes.argvs.some((argv) => argv.includes("orch-attachment"))).toBe(false);
+    } finally {
+      await deps.mcp.stop();
+      attachments.stop(true);
+    }
+  });
+
+  test("a download in flight when the run ends normally is aborted before the sandbox is destroyed", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps } = managerDeps(sandboxes);
+    const id = ulid();
+    // A raw loopback server frames the download itself: `Bun.serve` drops a Content-Length it cannot verify for a
+    // streaming body. It sends the first byte, then holds the body open until the test releases it, so the
+    // transfer is still in flight when the run ends.
+    const release = Promise.withResolvers<void>();
+    const firstChunkSent = Promise.withResolvers<void>();
+    const sockets = new Set<Socket>();
+    const attachments = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      // The runner drops the connection when the run aborts the transfer: the server's own write then fails.
+      socket.on("error", () => {});
+      socket.on("data", async (data: Buffer) => {
+        const path = data.toString("utf8").split(" ")[1] ?? "";
+        if (path.endsWith("/attachments")) {
+          const body = Buffer.from(JSON.stringify({ attachments: [{ id, name: "big.bin", size: 4 }] }));
+          socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.byteLength}\r\nconnection: close\r\n\r\n${body.toString("latin1")}`);
+          return;
+        }
+        socket.write("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n");
+        socket.write(Buffer.from([1]));
+        firstChunkSent.resolve();
+        await release.promise;
+        socket.end(Buffer.from([2, 3, 4]));
+      });
+    });
+    await new Promise<void>((resolve) => attachments.listen(0, "127.0.0.1", resolve));
+    const { port } = attachments.address() as { port: number };
+    deps.config = { ...config, serverUrl: `ws://127.0.0.1:${port}/runner/ws` };
+    process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1";
+    // The job hands its MCP sink to `registerRun`; the test drives the run's attachment backend through it.
+    const registered = Promise.withResolvers<Parameters<typeof deps.mcp.registerRun>[1]>();
+    const registerRun = deps.mcp.registerRun;
+    deps.mcp = { ...deps.mcp, registerRun: (runId, s) => (registered.resolve(s), registerRun(runId, s)) };
+    try {
+      // The agent ends its turn at once; the run then winds down while the download below is still in flight.
+      const run = assignedManager("hello", { taskId: "task1", title: "T", brief: "B" }, { taskAttachments: true });
+      const job = runJob(run, deps, new AbortController().signal);
+      // The download starts from the test once the run registered its sink: a tool call that outlives the
+      // agent's turn.
+      const sink = await registered.promise;
+      const download = sink.attachments!.download(id);
+      const outcome = download.then(
+        () => "resolved",
+        (err: Error) => err.message,
+      );
+      await firstChunkSent.promise;
+      await job;
+      // The run's cleanup aborted the transfer (no path, nothing left behind) and released the body.
+      release.resolve();
+      expect(await outcome).toMatch(/run ended/);
+      // Nothing published and no staging file (no sandbox home at all is the stronger case: nothing was written).
+      if (sandboxes.home) {
+        expect(existsSync(join(sandboxes.home, "orch-attachments", id))).toBe(false);
+        expect(existsSync(join(sandboxes.home, "orch-attachments", `${id}.part`))).toBe(false);
+      }
+      expect(sandboxes.destroyed).toBe(1);
+    } finally {
+      release.resolve();
+      for (const s of sockets) s.destroy();
+      attachments.close();
+    }
+  });
+
+  test("a download in flight when the job is cancelled is aborted with the cancellation; nothing is left", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps } = managerDeps(sandboxes);
+    const id = ulid();
+    // As above: the first byte arrives, then the body is held open, so the transfer is in flight at the cancel.
+    const release = Promise.withResolvers<void>();
+    const firstChunkSent = Promise.withResolvers<void>();
+    const sockets = new Set<Socket>();
+    const attachments = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      socket.on("data", async (data: Buffer) => {
+        const path = data.toString("utf8").split(" ")[1] ?? "";
+        if (path.endsWith("/attachments")) {
+          const body = Buffer.from(JSON.stringify({ attachments: [{ id, name: "big.bin", size: 4 }] }));
+          socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.byteLength}\r\nconnection: close\r\n\r\n${body.toString("latin1")}`);
+          return;
+        }
+        socket.write("HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n");
+        socket.write(Buffer.from([1]));
+        firstChunkSent.resolve();
+        await release.promise;
+        socket.end(Buffer.from([2, 3, 4]));
+      });
+    });
+    await new Promise<void>((resolve) => attachments.listen(0, "127.0.0.1", resolve));
+    const { port } = attachments.address() as { port: number };
+    deps.config = { ...config, serverUrl: `ws://127.0.0.1:${port}/runner/ws` };
+    process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1";
+    const registered = Promise.withResolvers<Parameters<typeof deps.mcp.registerRun>[1]>();
+    const registerRun = deps.mcp.registerRun;
+    deps.mcp = { ...deps.mcp, registerRun: (runId, s) => (registered.resolve(s), registerRun(runId, s)) };
+    // The job's cancellation signal: `job.cancel` reaches the attachment backend through it.
+    const cancel = new AbortController();
+    const reason = new Error("cancelled by the server");
+    try {
+      const run = assignedManager("hello", { taskId: "task1", title: "T", brief: "B" }, { taskAttachments: true });
+      const job = runJob(run, deps, cancel.signal);
+      const sink = await registered.promise;
+      const outcome = sink.attachments!.download(id).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      );
+      await firstChunkSent.promise;
+      cancel.abort(reason);
+      // The transfer ends with the cancellation's reason (not a stall or a run-end), and nothing is left.
+      expect(await outcome).toBe(`Downloading attachment ${id} failed: ${reason.message}`);
+      release.resolve();
+      await job;
+      // Nothing published and no staging file; a cancel this early can land before any sandbox command ran, in
+      // which case the sandbox home was never created and nothing was written at all.
+      if (sandboxes.home) {
+        expect(existsSync(join(sandboxes.home, "orch-attachments", id))).toBe(false);
+        expect(existsSync(join(sandboxes.home, "orch-attachments", `${id}.part`))).toBe(false);
+      }
+      expect(sandboxes.destroyed).toBe(1);
+    } finally {
+      release.resolve();
+      for (const s of sockets) s.destroy();
+      attachments.close();
+    }
+  });
+
+  test("a non-AttachmentError from the store is logged with the run id; the call ends as a tool error", async () => {
+    const sandboxes = new FakeSandboxProvider();
+    const { deps, events } = managerDeps(sandboxes);
+    // The real MCP server: the tool call must reach the handler for the handler's own error path to run.
+    deps.config = { ...config, ports: { ...deps.config.ports, mcp: 0 } };
+    deps.mcp = await startMcpServer(deps.config, "host.docker.internal");
+    process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1";
+    // A programming fault in the store's path: the Response's `status` throws a plain Error (not an
+    // AttachmentError), as a broken Response object would.
+    deps.fetch = (async () =>
+      ({
+        get status() {
+          throw new Error("boom");
+        },
+      }) as unknown as Response) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const error = console.error;
+    console.error = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    const run = assignedManager("probe tool list_task_attachments {}", { taskId: "task1", title: "T", brief: "B" }, { taskAttachments: true });
+    try {
+      await runJob(run, deps, new AbortController().signal);
+    } finally {
+      console.error = error;
+      await deps.mcp.stop();
+    }
+    // Logged once, with the run id and the message only: no token, no server address, no file bytes.
+    expect(lines).toEqual([`[job ${run.runId}] attachment tool: boom`]);
+    // The agent's call ended as an error result carrying the message (the SDK turns a thrown handler error into
+    // one), and nothing ran in the sandbox.
+    expect(transcriptOf(events, "manager")).toContain("tool: error: boom");
+    expect(sandboxes.argvs.some((argv) => argv.includes("orch-attachment"))).toBe(false);
   });
 });
 
