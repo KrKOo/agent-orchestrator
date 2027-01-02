@@ -533,4 +533,39 @@ describe("Scheduler.kick", () => {
     expect(link.of("job.assign").find((m) => m.run.runId === withOverrides)!.run.overrides).toEqual(overrides);
     expect(link.of("job.assign").find((m) => m.run.runId === plain)!.run.overrides).toBeUndefined();
   });
+
+  test("taskAttachments is true only for owner manager and worker task runs, including retries", () => {
+    const deps = testDeps();
+    const link = connectRunner(deps, "r1", caps({ maxConcurrentJobs: 10, maxManagers: 5, acceptUntrusted: true }));
+    const task = addTask(deps);
+    deps.scheduler.managerContext = (id) => ({ taskId: id, title: "Test task", brief: "brief" });
+    const overrides = { baseBranch: "orch/task-x", pushBranch: "orch/task-x", forcePush: true };
+    const manager = addRun(deps, { taskId: task, role: "manager", createdAt: 1 });
+    const workerWithOverrides = addRun(deps, { taskId: task, role: "worker", overrides, createdAt: 2 });
+    const workerNoOverrides = addRun(deps, { taskId: task, role: "worker", createdAt: 3 });
+    const ordinary = addRun(deps, { createdAt: 4 });
+    const roleWithoutTask = addRun(deps, { taskId: null, role: "worker", createdAt: 5 });
+    const taskWithoutRole = addRun(deps, { taskId: task, role: null, createdAt: 6 });
+    const untrustedWorker = addRun(deps, { taskId: task, role: "worker", trust: "untrusted", createdAt: 7 });
+
+    deps.scheduler.kick();
+
+    const assigned = (id: string) => link.of("job.assign").find((m) => m.run.runId === id)!.run;
+    for (const id of [manager, workerWithOverrides, workerNoOverrides]) {
+      expect(assigned(id).taskAttachments).toBe(true);
+    }
+    expect(assigned(workerWithOverrides).overrides).toEqual(overrides);
+    expect(assigned(workerNoOverrides).overrides).toBeUndefined();
+    for (const id of [ordinary, roleWithoutTask, taskWithoutRole, untrustedWorker]) {
+      expect(deps.runs.get(id)).toMatchObject({ status: "assigned", runnerId: "r1" });
+      expect(Object.hasOwn(assigned(id), "taskAttachments")).toBe(false);
+    }
+
+    // A retry derives the flag again from the stored run, not from the previous assignment.
+    deps.runs.terminate(workerWithOverrides, "failed", "test");
+    expect(deps.runs.retry(workerWithOverrides, 0)).toEqual({ ok: true });
+    deps.scheduler.kick();
+    const retried = link.of("job.assign").filter((m) => m.run.runId === workerWithOverrides).at(-1)!.run;
+    expect(retried.taskAttachments).toBe(true);
+  });
 });

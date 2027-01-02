@@ -261,6 +261,10 @@ export class Scheduler {
         run.role === "worker" && run.taskId !== null
           ? db.select({ settings: tasks.settings }).from(tasks).where(eq(tasks.id, run.taskId)).get()?.settings
           : undefined;
+      // Attachments belong to the task and are fetched by the runner on demand, so only an owner-trust manager or
+      // worker with a taskId gets the flag. Ordinary, role-less, taskId-less and untrusted runs leave it absent.
+      const taskAttachments =
+        run.trust === "owner" && run.taskId !== null && (run.role === "manager" || run.role === "worker");
       const sent = hub.sendToRunner(target.id, {
         t: "job.assign",
         run: {
@@ -273,6 +277,7 @@ export class Scheduler {
           ...(prior !== undefined ? { seqFrom: this.runService.maxSeq(run.id) + 1 } : {}),
           ...(run.role === "manager" && run.taskId !== null && context !== null ? { manager: { taskId: run.taskId, context } } : {}),
           ...(run.role === "worker" && run.overrides !== null ? { overrides: run.overrides } : {}),
+          ...(taskAttachments ? { taskAttachments: true } : {}),
           ...(settings?.modelPolicy !== undefined ? { strictModels: true } : {}),
           ...(run.pushedHead !== null ? { pushedHead: run.pushedHead } : {}),
           // Agent naming happens on the runner (it owns the model gateway) before step 1; retried

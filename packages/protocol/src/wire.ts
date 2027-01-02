@@ -100,6 +100,11 @@ export const AssignedRun = z.object({
    */
   strictModels: z.boolean().optional(),
   /**
+   * The task has attachments the runner may fetch on demand (issue #157): only owner-trust manager or worker runs
+   * with a taskId carry it. Additive and optional, so older runners drop it and still run the task without files.
+   */
+  taskAttachments: z.literal(true).optional(),
+  /**
    * Last `run.pushed` of the run: what it left on its own branch. A retry from step 0 may land on a runner without
    * the previous attempt's run dir, and needs the sha as the lease for replacing that branch.
    */

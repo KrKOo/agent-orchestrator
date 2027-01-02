@@ -233,3 +233,28 @@ describe("wire v7", () => {
     expect(run.manager?.context.brief).toBe("state");
   });
 });
+
+describe("AssignedRun.taskAttachments", () => {
+  const base = {
+    runId: "r1",
+    trust: "owner",
+    definition: {
+      name: "Manager",
+      workspace: { kind: "local_path", path: "/src/app", isolation: "direct", access: "ro" },
+      harness: { id: "omp", model: "m" },
+      steps: [{ id: "manager", name: "Manager", kind: "prompt", prompt: "manage", timeoutSec: 0 }],
+    },
+    inputs: {},
+  };
+
+  test("is absent on older assignments and parses as literal true", () => {
+    expect(AssignedRun.parse(base).taskAttachments).toBeUndefined();
+    expect(AssignedRun.parse({ ...base, taskAttachments: true }).taskAttachments).toBe(true);
+  });
+
+  test("rejects false and every other value", () => {
+    for (const taskAttachments of [false, 1, "true", null, {}]) {
+      expect(AssignedRun.safeParse({ ...base, taskAttachments }).success).toBe(false);
+    }
+  });
+});
